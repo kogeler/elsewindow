@@ -12,9 +12,10 @@ make check
 `make check` covers formatting, lint, strict package typing, Bandit, coverage,
 normalized package build, two-clean-tree wheel/sdist reproducibility, strict
 documentation rendering and offline site audit, syntax, ShellCheck,
-lock/version/snapshot policy, actionlint, network denial, and container
-confinement. `make ci` adds online lock re-resolution and advisory audit plus
-the full Python 3.13 compatibility container.
+`uv.lock` currency and lock/version policy, the repository-boundary and
+workflow validators, actionlint, network denial, and container confinement.
+`make ci` adds the advisory audit and the full Python 3.13 compatibility
+container, which installs the same universal lock for the minimum Python.
 
 Parallel coverage data is confined to ignored `.artifacts/` state so xdist
 workers cannot race repository-boundary inventory checks. `make clean` removes
@@ -43,7 +44,7 @@ wheel without an index, exercises module and console routes, verifies bundled
 YAML and `py.typed`, and type-checks a consumer against the installed package.
 
 `make standalone` builds only the native host architecture. The verifier
-checks its exact name, ELF machine, executable mode, source/lock provenance,
+checks its exact name, ELF machine, executable mode, source and `uv.lock` provenance,
 and absence of private paths. `make smoke-standalone` exercises help, version,
 resources, dependency identity, invalid configuration, and missing OpenSSH/
 Xpra diagnostics from an unrelated directory. PyInstaller output is not

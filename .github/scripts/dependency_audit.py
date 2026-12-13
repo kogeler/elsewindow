@@ -1,29 +1,34 @@
 # Copyright (c) 2026 kogeler
 # SPDX-License-Identifier: MIT
 
-"""Audit every frozen dependency audience against exact exceptions."""
+"""Audit every locked dependency graph against exact vulnerability exceptions.
+
+The audited graphs are every group of the universal ``uv.lock``, including the
+Xpra groups the product ships as exported hash locks, and the hash-pinned uv. Without a baseline
+the audit is strict: every advisory needs an exact reviewed exception. With a
+baseline tree, the pull-request base, only advisories the change introduces
+fail; an advisory that already affects the same package in the base is
+reported as a warning, because the change neither caused it nor can be
+expected to fix it. Stale exceptions are warnings in both modes, so an update
+that removes a vulnerable package is never blocked by a file only a person can
+edit.
+"""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_EXCEPTIONS = DEFAULT_ROOT / ".github" / "dependency-audit-exceptions.json"
-DEFAULT_LOCKS = (
-    DEFAULT_ROOT / "requirements.txt",
-    DEFAULT_ROOT / "requirements-quality.txt",
-    DEFAULT_ROOT / "requirements-test.txt",
-    DEFAULT_ROOT / "requirements-package.txt",
-    DEFAULT_ROOT / "requirements-standalone.txt",
-    DEFAULT_ROOT / "requirements-docs.txt",
-    DEFAULT_ROOT / "elsewindow/requirements-xpra.txt",
-    DEFAULT_ROOT / "elsewindow/requirements-xpra-build.txt",
-)
+UV_LOCK = "uv.lock"
+REQUIREMENT_LOCKS = ("tools/uv/requirements.txt",)
 Finding = tuple[str, str, str]
 
 
@@ -124,57 +129,98 @@ def _allowed_findings(config: object) -> frozenset[Finding]:
     return frozenset(allowed)
 
 
-def _run_pip_audit(locks: tuple[Path, ...] = DEFAULT_LOCKS) -> frozenset[Finding]:
-    """Strictly audit every complete hash-locked audience."""
+def _pip_audit(label: str, arguments: list[str]) -> frozenset[Finding]:
+    """Run one strict pip-audit pass and return its findings."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip_audit",
+            "--strict",
+            "--progress-spinner",
+            "off",
+            "--format",
+            "json",
+            *arguments,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode not in (0, 1):
+        detail = result.stderr.strip() or "no diagnostic output"
+        raise AuditError(f"pip-audit failed for {label}: {detail}")
+    try:
+        report = json.loads(result.stdout)
+    except json.JSONDecodeError as err:
+        # pip-audit also exits 1 for fatal errors, reported only on stderr.
+        detail = result.stderr.strip() or f"invalid JSON report: {err}"
+        raise AuditError(f"pip-audit failed for {label}: {detail}") from err
+    return _audit_findings(report)
+
+
+def _export_lock(uv: str, project: Path, output: Path, *, frozen: bool) -> None:
+    """Export every locked group of one project without running package code."""
+    result = subprocess.run(
+        [
+            uv,
+            "export",
+            "--quiet",
+            "--project",
+            str(project),
+            "--frozen" if frozen else "--locked",
+            "--all-groups",
+            "--no-emit-project",
+            "--format",
+            "pylock.toml",
+            "--output-file",
+            str(output / "pylock.toml"),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip() or "no diagnostic output"
+        raise AuditError(f"uv export failed: {detail}")
+
+
+def _tree_findings(root: Path, uv: str, *, baseline: bool) -> frozenset[Finding]:
+    """Audit every graph a tree has; a baseline may predate some of them."""
     findings: set[Finding] = set()
-    for lock in locks:
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pip_audit",
-                "--strict",
-                "--no-deps",
-                "--disable-pip",
-                "--requirement",
-                str(lock),
-                "--format",
-                "json",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
+    if (root / UV_LOCK).is_file():
+        with tempfile.TemporaryDirectory(prefix="dependency-audit-") as temporary:
+            exported = Path(temporary)
+            _export_lock(uv, root, exported, frozen=baseline)
+            findings.update(_pip_audit(UV_LOCK, ["--locked", str(exported)]))
+    elif not baseline:
+        raise AuditError(f"{UV_LOCK} is missing")
+    for name in REQUIREMENT_LOCKS:
+        lock = root / name
+        if not lock.is_file():
+            if baseline:
+                continue
+            raise AuditError(f"{name} is missing")
+        findings.update(
+            _pip_audit(name, ["--no-deps", "--disable-pip", "--requirement", str(lock)])
         )
-        if result.returncode not in (0, 1):
-            detail = result.stderr.strip() or "no diagnostic output"
-            raise AuditError(f"pip-audit failed for {lock.name}: {detail}")
-        try:
-            findings.update(_audit_findings(json.loads(result.stdout)))
-        except json.JSONDecodeError as err:
-            raise AuditError(
-                f"pip-audit returned invalid JSON for {lock.name}: {err}"
-            ) from err
     return frozenset(findings)
 
 
-def _baseline_findings(args: argparse.Namespace) -> frozenset[Finding]:
-    """Return findings the pull-request base already has, if one was given."""
-    if args.baseline_report is not None:
-        return _audit_findings(
-            _load_json(args.baseline_report, source="pip-audit baseline report")
-        )
-    if args.baseline_root is None:
-        return frozenset()
-    locks = tuple(
-        args.baseline_root / lock.relative_to(DEFAULT_ROOT) for lock in DEFAULT_LOCKS
-    )
-    return _run_pip_audit(tuple(lock for lock in locks if lock.is_file()))
+def _warn(message: str) -> None:
+    """Report a non-blocking finding, as an annotation inside GitHub Actions."""
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::warning title=Dependency audit::{message}")
+    else:
+        print(f"warning: {message}", file=sys.stderr)
 
 
 def _build_parser() -> argparse.ArgumentParser:
     """Build the command-line parser."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exceptions", type=Path, default=DEFAULT_EXCEPTIONS)
+    parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
+    parser.add_argument("--uv", default="uv", help="uv executable for lock export")
     parser.add_argument(
         "--report",
         type=Path,
@@ -193,33 +239,64 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _baseline(args: argparse.Namespace) -> frozenset[Finding] | None:
+    """Return the base tree's findings, or None for the strict audit."""
+    if args.baseline_report is not None:
+        return _audit_findings(
+            _load_json(args.baseline_report, source="baseline pip-audit report")
+        )
+    if args.baseline_root is None:
+        return None
+    if not args.baseline_root.is_dir():
+        raise AuditError("the baseline tree is missing")
+    return _tree_findings(args.baseline_root, args.uv, baseline=True)
+
+
 def _run(args: argparse.Namespace) -> None:
-    """Compare actual findings with the exact reviewed exception set."""
+    """Compare actual findings with reviewed exceptions and the base graph."""
     actual = (
         _audit_findings(_load_json(args.report, source="pip-audit report"))
         if args.report is not None
-        else _run_pip_audit()
+        else _tree_findings(args.root, args.uv, baseline=False)
     )
     allowed = _allowed_findings(_load_json(args.exceptions, source="exception config"))
-    inherited = sorted((actual - allowed) & _baseline_findings(args))
-    unexpected = sorted(actual - allowed - set(inherited))
-    stale = sorted(allowed - actual)
-    if inherited:
-        details = "\n".join(f"- {_format_finding(item)}" for item in inherited)
-        print(f"Findings inherited from the base, strict on main:\n{details}")
-    if unexpected:
-        details = "\n".join(f"- {_format_finding(item)}" for item in unexpected)
-        raise AuditError(f"unexpected vulnerabilities:\n{details}")
-    if stale:
-        details = "\n".join(f"- {_format_finding(item)}" for item in stale)
-        raise AuditError(f"stale vulnerability exceptions:\n{details}")
-    print(f"Dependency audit accepted {len(actual)} exact reviewed findings")
+    base = _baseline(args)
+    unexpected = actual - allowed
+    inherited: frozenset[Finding] = frozenset()
+    if base is not None:
+        # An advisory already affecting the same package in the base is not
+        # caused by this change, even when the change moves to another
+        # still-affected version.
+        known = {(package, advisory) for package, _version, advisory in base}
+        inherited = frozenset(
+            finding for finding in unexpected if (finding[0], finding[2]) in known
+        )
+    introduced = sorted(unexpected - inherited)
+
+    for finding in sorted(inherited):
+        _warn(f"inherited from the base, strict on main: {_format_finding(finding)}")
+    for finding in sorted(allowed - actual):
+        _warn(f"stale vulnerability exception: {_format_finding(finding)}")
+    if introduced:
+        details = "\n".join(f"- {_format_finding(item)}" for item in introduced)
+        label = (
+            "vulnerabilities introduced by this change"
+            if base is not None
+            else "unexpected vulnerabilities"
+        )
+        raise AuditError(f"{label}:\n{details}")
+    summary = (
+        f"Dependency audit accepted {len(actual & allowed)} exact reviewed findings"
+    )
+    if base is not None:
+        summary += f" and {len(inherited)} inherited from the base"
+    print(summary)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     """Run the audit helper and return its process status."""
     try:
-        _run(_build_parser().parse_args())
+        _run(_build_parser().parse_args(argv))
     except AuditError as err:
         print(f"dependency audit error: {err}", file=sys.stderr)
         return 1

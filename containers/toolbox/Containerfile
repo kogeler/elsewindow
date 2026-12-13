@@ -1,5 +1,31 @@
 # Disposable Debian client for the remote Xpra SSH lifecycle test.
 
+# The export stage turns the committed universal lock into the hashed runtime
+# and Xpra requirement sets, exactly as the product build exports them. uv
+# comes from its one hash-pinned owner file and never reaches the client;
+# reading the lock runs no package code.
+FROM docker.io/library/python:3.13-slim@sha256:8fef26df932191825664e4957ff488c96dfe64918327634a357a55facbc994d3 AS runtime-export
+
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_ROOT_USER_ACTION=ignore \
+    PYTHONDONTWRITEBYTECODE=1
+
+COPY tools/uv/requirements.txt /tmp/uv-requirements.txt
+RUN python -m pip install --quiet --require-hashes \
+        --only-binary=:all: --no-deps \
+        --requirement /tmp/uv-requirements.txt
+COPY pyproject.toml uv.lock /export/
+RUN uv export --quiet --project /export --frozen --no-default-groups \
+        --no-emit-project --format requirements.txt \
+        --output-file /export/requirements.txt \
+    && uv export --quiet --project /export --frozen --only-group xpra \
+        --no-emit-project --format requirements.txt \
+        --output-file /export/requirements-xpra.txt \
+    && uv export --quiet --project /export --frozen --only-group xpra-build \
+        --no-emit-project --format requirements.txt \
+        --output-file /export/requirements-xpra-build.txt
+
 FROM docker.io/library/python:3.13-slim@sha256:8fef26df932191825664e4957ff488c96dfe64918327634a357a55facbc994d3 AS xpra-client
 
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
@@ -23,7 +49,7 @@ RUN useradd --create-home --uid 1000 --shell /bin/bash box \
         xvfb \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt /tmp/requirements.txt
+COPY --from=runtime-export /export/requirements.txt /tmp/requirements.txt
 RUN python -m pip install --quiet --require-hashes \
         --only-binary=:all: --requirement /tmp/requirements.txt \
     && python -m pip check \
@@ -45,8 +71,8 @@ RUN chmod 0755 /usr/local/libexec/container-payload \
     && /usr/bin/python3 /usr/local/libexec/install-release.py \
     && rm -f /usr/local/libexec/install-release.py
 
-COPY elsewindow/requirements-xpra.txt /usr/local/share/elsewindow/requirements-xpra.txt
-COPY elsewindow/requirements-xpra-build.txt /usr/local/share/elsewindow/requirements-xpra-build.txt
+COPY --from=runtime-export /export/requirements-xpra.txt /usr/local/share/elsewindow/requirements-xpra.txt
+COPY --from=runtime-export /export/requirements-xpra-build.txt /usr/local/share/elsewindow/requirements-xpra-build.txt
 RUN python -m pip download --quiet --require-hashes --only-binary=:all: \
         --no-deps --dest /usr/local/share/elsewindow/xpra-wheels \
         --requirement /usr/local/share/elsewindow/requirements-xpra.txt \

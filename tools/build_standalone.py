@@ -70,7 +70,7 @@ def _source_digest(root: Path) -> str:
     paths = [
         root / ".version",
         root / "pyproject.toml",
-        root / "requirements-standalone.txt",
+        root / "uv.lock",
         root / "tools/build_standalone.py",
         root / "tools/standalone_entry.py",
         *sorted(
@@ -198,7 +198,7 @@ def build(
         raise StandaloneBuildError(f"PyInstaller did not create {artifact.name}")
     artifact.chmod(0o755)
     document = {
-        "schema": 1,
+        "schema": 2,
         "artifact": {
             "name": artifact.name,
             "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
@@ -209,9 +209,7 @@ def build(
         "pyinstaller": importlib.metadata.version("pyinstaller"),
         "source_date_epoch": epoch,
         "source_sha256": _source_digest(root),
-        "standalone_lock_sha256": hashlib.sha256(
-            (root / "requirements-standalone.txt").read_bytes()
-        ).hexdigest(),
+        "lock_sha256": hashlib.sha256((root / "uv.lock").read_bytes()).hexdigest(),
     }
     provenance.write_text(
         json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8"

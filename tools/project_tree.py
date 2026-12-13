@@ -35,6 +35,14 @@ ROOT_GENERATED_DIRECTORIES = frozenset(
 GENERATED_DIRECTORY_NAMES = frozenset({"__pycache__"})
 ROOT_GENERATED_FILES = frozenset({".coverage", "coverage.xml", ".venv-xpra.lock"})
 GENERATED_SUFFIXES = frozenset({".pyc", ".pyo"})
+# Exported from uv.lock by `make xpra-requirements` for the routes that ship or
+# prepare them; a stale export must never enter a gate input or payload.
+GENERATED_FILES = frozenset(
+    {
+        Path("elsewindow/requirements-xpra.txt"),
+        Path("elsewindow/requirements-xpra-build.txt"),
+    }
+)
 
 
 class ProjectTreeError(ValueError):
@@ -53,6 +61,7 @@ def _excluded_directory(relative: Path) -> bool:
 def _excluded_file(relative: Path) -> bool:
     return (
         (len(relative.parts) == 1 and relative.name in ROOT_GENERATED_FILES)
+        or relative in GENERATED_FILES
         or relative.name.startswith(".coverage.")
         or relative.suffix in GENERATED_SUFFIXES
     )

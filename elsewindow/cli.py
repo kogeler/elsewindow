@@ -20,7 +20,7 @@ from importlib.resources import files
 
 from ssh_wrapper.errors import SSHError
 
-from . import __version__
+from . import __version__, xpra_runtime
 from .config import (
     DEFAULT_CLIPBOARD_POLICY,
     DEFAULT_CONNECT_TIMEOUT,
@@ -153,14 +153,8 @@ def _diagnose() -> int:
         ("session_bus.py", files("elsewindow").joinpath("session_bus.py")),
         ("desktop.py", files("elsewindow").joinpath("desktop.py")),
         ("log_transport.py", files("elsewindow").joinpath("log_transport.py")),
-        (
-            "requirements-xpra.txt",
-            files("elsewindow").joinpath("requirements-xpra.txt"),
-        ),
-        (
-            "requirements-xpra-build.txt",
-            files("elsewindow").joinpath("requirements-xpra-build.txt"),
-        ),
+        (xpra_runtime.LOCK_PATH.name, xpra_runtime.LOCK_PATH),
+        (xpra_runtime.BUILD_LOCK_PATH.name, xpra_runtime.BUILD_LOCK_PATH),
     ):
         try:
             digest = hashlib.sha256(path.read_bytes()).hexdigest()

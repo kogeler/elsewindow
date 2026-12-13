@@ -1,4 +1,4 @@
-# Disposable resolver and confinement images for project governance.
+# Confinement and minimum-Python compatibility images for project governance.
 
 FROM docker.io/library/python:3.13-slim@sha256:8fef26df932191825664e4957ff488c96dfe64918327634a357a55facbc994d3 AS base
 
@@ -16,19 +16,6 @@ RUN chmod 0755 /usr/local/sbin/toolbox-entrypoint \
 USER box
 WORKDIR /work
 ENTRYPOINT ["/usr/local/sbin/toolbox-entrypoint"]
-
-FROM base AS lock
-USER root
-RUN python -m pip install --quiet --only-binary=:all: \
-        pip==26.1.1 \
-        setuptools==84.0.0 \
-        pip-tools==7.5.3 \
-        build==1.5.0 \
-        click==8.4.2 \
-        packaging==26.3 \
-        pyproject-hooks==1.2.0 \
-        wheel==0.48.0
-USER box
 
 FROM base AS confinement
 USER root
@@ -50,16 +37,14 @@ RUN apt-get update \
         --no-install-recommends make python3 dbus-daemon \
     && rm -rf /var/lib/apt/lists/*
 
+# uv installs the committed universal lock for this minimum Python at run
+# time. It comes from the same hash-pinned owner file as the host tools.
+COPY tools/uv/requirements.txt /tmp/uv-requirements.txt
 RUN useradd --create-home --uid 1000 --shell /bin/bash box \
-    && python -m pip install --quiet --only-binary=:all: \
-        pip==26.1.1 \
-        setuptools==84.0.0 \
-        pip-tools==7.5.3 \
-        build==1.5.0 \
-        click==8.4.2 \
-        packaging==26.3 \
-        pyproject-hooks==1.2.0 \
-        wheel==0.48.0
+    && python -m pip install --quiet --require-hashes \
+        --only-binary=:all: --no-deps \
+        --requirement /tmp/uv-requirements.txt \
+    && rm -f /tmp/uv-requirements.txt
 COPY containers/toolbox/entrypoint.sh /usr/local/sbin/toolbox-entrypoint
 COPY tools/container_payload.py /usr/local/libexec/container-payload
 RUN chmod 0755 /usr/local/sbin/toolbox-entrypoint \

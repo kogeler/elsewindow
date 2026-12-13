@@ -1,11 +1,14 @@
 # Development
 
-[`requirements.in`](../requirements.in) alone pins the published `ssh-wrapper`
-distribution. Environment, package, standalone and live checks derive the expected
-version from that input instead of maintaining version constants of their own.
-Runtime and development environments install its PyPI wheel through the
-project-owned hash locks. Unit tests import that installed distribution;
-pytest never adds an alternate source directory to its import path.
+[`pyproject.toml`](../pyproject.toml) `project.dependencies` alone pins the
+published `ssh-wrapper` distribution. Environment, package, standalone and live
+checks derive the expected version from that pin instead of maintaining
+version constants of their own. Runtime and development environments install
+its PyPI wheel through the universal [`uv.lock`](../uv.lock), synced by the
+hash-pinned uv that Make installs from
+[`tools/uv/requirements.txt`](../tools/uv/requirements.txt). Unit tests import
+that installed distribution; pytest never adds an alternate source directory
+to its import path.
 
 Prepare and run the complete local suite:
 
@@ -35,7 +38,9 @@ of selecting a common directory. Cloned systems must have distinct OS machine
 IDs. Old root-level venvs are neither reused nor migrated or deleted.
 
 The five maintainer environments are separated by responsibility, while
-`venv-runtime` contains only production requirements:
+`venv-runtime` contains only production requirements. Each one syncs the
+runtime pin plus exactly one dependency group of the same lock, and
+`venv-uv` holds only the pinned uv:
 
 - `venv-quality` for Ruff, mypy, Bandit, audit, and licenses;
 - `venv-test` for pytest and coverage;
@@ -61,10 +66,11 @@ location before testing an exact explicit override and stale-environment repair.
 The CPython 3.13 compatibility image includes Make and the distribution's
 `/usr/bin/python3` to exercise the real pre-venv launcher bootstrap as well.
 
-`make runtime-venv` and `make dev-venv` revalidate the installed wrapper and
-its distribution version, not just the lock marker. If a Python transition makes an existing
-environment unable to import its packages, the owning target rebuilds that
-environment from the hash lock.
+`make runtime-venv` and `make dev-venv` sync every environment against the
+current lock on each run and then revalidate the installed wrapper and its
+distribution version. uv recreates an environment whose interpreter changed,
+and the repository launcher refuses a runtime whose recorded `uv.lock` differs
+from the current one.
 
 The unit suite covers public configuration, strict profile parsing, complete
 YAML-to-argv assembly, lifecycle failures and cleanup, public Xpra command

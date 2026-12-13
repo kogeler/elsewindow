@@ -13,6 +13,7 @@ import re
 import secrets
 import shlex
 import signal
+import sys
 from pathlib import Path
 
 from ssh_wrapper.connection import OpenSSHMaster, SSHMasterSettings
@@ -1144,7 +1145,23 @@ class XpraSession:
                 await self.remote.close()
             for channel in reversed(self._remote_logs):
                 await channel.close()
-            await self.master.close()
+            close_error = await self._close_master()
             self.journal.flush()
-            self.journal.emit(PRIORITIES["info"], "local session resources closed")
+            if close_error is None:
+                self.journal.emit(PRIORITIES["info"], "local session resources closed")
             self.journal.close()
+            # An error or cancellation already propagating keeps precedence;
+            # the close failure is in the journal either way.
+            if close_error is not None and sys.exc_info()[1] is None:
+                raise close_error
+
+    async def _close_master(self) -> ReportedSSHError | None:
+        """Close the owned master and journal a path-free close failure."""
+        try:
+            await self.master.close()
+        except SSHError as error:
+            # The master still ends closed; only its private runtime directory
+            # could not be removed.
+            self.journal.emit(PRIORITIES["error"], f"{error.code}: {error.message}")
+            return ReportedSSHError(error.code, error.message, error.details)
+        return None

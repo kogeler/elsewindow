@@ -41,31 +41,46 @@ application's source tree.
 - `tests/` contains unit, policy, package, installer, and the single automatic
   ephemeral-key live topology.
 - `.github/workflows/` contains active root-native CI, documentation, PR
-  metadata, dependency submission, and release automation.
-- `.github/scripts/` owns standard-library dependency, changelog-to-PR,
-  version, and release policy. `doc/maintenance/` owns maintainer procedures.
-- `pyproject.toml` owns package metadata, typing, security scanning, and
-  coverage policy. Published runtime metadata reads `requirements.in`
-  dynamically and must not duplicate its versions.
+  metadata, scheduled audit, and release automation.
+- `.github/scripts/` owns standard-library dependency, lock, changelog-to-PR,
+  version, and release policy, the GitHub API client, and every workflow
+  decision (`github_api.py`, `github_workflows.py`). `make/github.mk` exposes
+  those decisions as `make github-*` targets. `doc/maintenance/` owns
+  maintainer procedures.
+- `pyproject.toml` owns package metadata, the exact runtime pin, the
+  lower-bounded maintainer dependency groups, typing, security scanning, and
+  coverage policy. Only the version is dynamic metadata.
 - `.version` is the only human-maintained version. Dynamic package metadata,
   `elsewindow.__version__`, the changelog section, `vX.Y.Z` tag, release name,
   and notes must resolve from it.
 - Ordinary pull requests keep the published `.version` and accumulate
   release-worthy entries under `CHANGELOG.md` `## Unreleased`. Only deliberate
   release preparation advances the version and creates its dated section.
-- `requirements.in` and the five `requirements-*.in` files own exact direct
-  dependency versions and are the native Dependabot inputs. Their matching
-  `requirements*.txt` files are generated hash locks. Never hand-edit a lock.
-- `requirements.in` is the only maintained SSH runtime version authority.
+- `uv.lock` is the only universal lock: it binds the runtime pin and the
+  `quality`, `test`, `package`, `standalone`, `docs`, `xpra`, and `xpra-build`
+  groups with hashes. Every Make environment syncs the runtime pin plus one
+  maintainer group with `uv sync --locked --no-build --no-install-project`.
+  Never hand-edit a lock.
+- `tools/uv/requirements.txt` is the only owner of the hash-pinned uv that Make
+  and the disposable images install. uv never downloads or prefers its own
+  interpreters.
+- `pyproject.toml` `project.dependencies` is the only maintained SSH runtime
+  version authority: exactly one exact `ssh-wrapper` pin.
   `tools/runtime_dependency.py` reads its current pin for environment and
   artifact/live checks; do not copy that version into code, tests, or documentation.
-- `elsewindow/requirements-xpra.in` and its generated hash lock own the separate
-  local Xpra environment's matched PyOpenGL additions. Ship this lock in every
-  artifact; never install these dependencies into the Elsewindow runtime.
-- `elsewindow/requirements-xpra-build.in` and its generated hash lock own only
-  temporary accelerator build tools. A missing binary wheel may use the
-  hash-verified accelerator source archive without unpinned build isolation;
-  remove the builder packages before activating the runtime environment.
+- The `xpra` group pins the separate local Xpra environment's matched
+  PyOpenGL pair exactly, and the `xpra-build` group owns only temporary
+  accelerator build tools. The installed product feeds both to pip on hosts
+  without uv, so `make xpra-requirements` exports them from `uv.lock` into
+  `elsewindow/requirements-xpra.txt` and `requirements-xpra-build.txt` on every
+  route that ships or prepares them. Never commit or hand-edit these exports.
+  Ship them in every artifact; never install these dependencies into the
+  Elsewindow runtime. A missing binary wheel may use the hash-verified
+  accelerator source archive without unpinned build isolation; remove the
+  builder packages before activating the runtime environment.
+- `tools/tree_policy.py`, `.github/scripts/workflow_policy.py`, and
+  `.github/scripts/lock_validation.py` own the repository-boundary, workflow,
+  and lock rules that `make check` enforces on the real tree.
 
 ## Required runtime contracts
 
@@ -202,25 +217,42 @@ matrix reaches its end. Then run one complete `make live-test` without
 the same resume procedure from the failed case and finish with another
 complete run.
 
+Workflows are triggers: every step is an external action pinned to one full
+commit SHA or one `make` target, and every decision is tested,
+standard-library-only Python under `.github/scripts/` behind a `make github-*`
+target. Never add a script, a multi-line `run` block, `actions/github-script`,
+or a copied lock list to a workflow. Only a step that calls the GitHub API
+receives the job token, as `GITHUB_TOKEN`, and the scripts refuse every
+repository except `kogeler/elsewindow`. Default workflow permission is
+read-only; write permission and `id-token: write` belong only to the smallest
+trusted job that requires them.
+
 The `main` ruleset requires one status check, the `CI gate` job in `ci.yml`,
-which needs every other job. Add each new CI job to its `needs`. Never add
-`paths`, `paths-ignore`, `branches`, or `branches-ignore` filters to a
-`pull_request` trigger; a filtered required check never reports and blocks the
-pull request indefinitely. Keep the gate name stable and update the `main`
-ruleset in the same change when renaming it.
+which needs every other job and decides through `make github-ci-result`. Add
+each new CI job to its `needs`. Never add `paths`, `paths-ignore`, `branches`,
+or `branches-ignore` filters to a `pull_request` trigger that can carry a
+required check; a filtered required check never reports and blocks the pull
+request indefinitely. Keep the gate name stable and update the `main` ruleset
+in the same change when renaming it.
 
 The required exact-lock audit rejects on a pull request only findings absent
 from its base commit, because an advisory published against `main` would
 otherwise block every pull request, including the updates that fix it. `main`
 pushes, releases, and the scheduled `dependency-audit.yml` stay strict.
 
-The privileged PR metadata workflow executes only trusted default-branch code.
-Treat the pull-request head `CHANGELOG.md` as bounded inert data and replace
-only the single marker-delimited body section. A populated `## Unreleased`
+No workflow uses `pull_request_target`, which GitHub blocks in public
+repositories. The PR metadata workflow runs on `pull_request` and writes only
+for branches of this repository, so its `pull-requests: write` token never
+reaches fork code and a fork's body stays unchanged. Through
+`make github-pr-body` it renders the exact head's bounded `CHANGELOG.md`,
+replaces only the single marker-delimited body section, and refuses to
+overwrite a concurrent edit. A populated `## Unreleased`
 section must be rendered without requiring a `.version` change. Release
 automation must decide from exact external publication state: an existing
 complete release for the current version skips reusable release CI and all
-publication jobs even as unreleased changes accumulate.
+publication jobs even as unreleased changes accumulate. Release candidates
+are kept for 30 days, the longest time the `pypi` Environment can await
+approval.
 
 Agents must never author, edit, or replace a pull-request body in this
 repository; the PR metadata workflow generates it from `CHANGELOG.md`
@@ -238,9 +270,11 @@ untracked maintained files. Never select inputs from the Git index, require a
 commit, derive normalization from commit metadata, or persist a successful
 gate result as authority for a later run. Dependency environments may cache
 installed tools only when their complete current lock is revalidated before
-use. Dependabot updates only the eight maintained requirements inputs and their
-matching pip-compile locks; keep `pyproject.toml` excluded from its pip
-manifests and both local resolver stages aligned with Dependabot's resolver.
+use. Dependabot uses the native `uv` ecosystem for the whole universal graph,
+including transitive packages and both Xpra groups, and a `pip` ecosystem for
+the hash-pinned uv, with at most one open version update per ecosystem, a
+seven-day cooldown, and one grouped security update. The coordinated
+`ssh-wrapper` pin stays manual.
 When the operator supplies a local reference checkout, inspect that checkout
 directly and do not substitute an internet copy.
 
@@ -255,15 +289,27 @@ make live-preflight
 make live-test
 ```
 
-`make ci` adds online lock re-resolution, audit, and CPython 3.13
-compatibility. Run
+`make check` includes `make lock-check`, which proves `uv.lock` current
+without rewriting it. `make ci` adds the vulnerability audit and CPython 3.13
+compatibility from the same lock. Run
 `make runtime-venv` before the repository launcher. Run destructive installer
 acceptance only through `make xpra-installer-test`; it uses disposable
 containers and never changes host package inventory.
 
-After changing a direct dependency in any requirements input, run `make lock` and
-review all eight generated locks. Use `make refresh-dependencies` only for an
-intentional whole-tree upgrade.
+After changing a dependency in `pyproject.toml`, run `make lock` and review
+the `uv.lock` diff. Use `make refresh-dependencies` only for an intentional
+whole-graph upgrade.
+
+Tests exercise code: public functions, command lines, and Make targets, with
+fixtures. Never write a test that asserts the literal text, values, counts, or
+inventory of another maintained file, such as the Makefile, `make/*.mk`, a
+workflow, a Containerfile, `dependabot.yml`, `pyproject.toml`, `MANIFEST.in`,
+`AGENTS.md`, `CHANGELOG.md`, or documentation. Such a test only mirrors the
+file and must be edited with every change to it. Enforce a rule about those
+files in the validator that owns it (`tools/tree_policy.py`,
+`.github/scripts/workflow_policy.py`, `.github/scripts/lock_validation.py`, or
+a new one behind a Make target in `make check`) and test that validator with
+fixture files.
 
 Use `apply_patch` for source edits and preserve unrelated work. Never create a
 commit unless the user explicitly requests one in the current conversation.

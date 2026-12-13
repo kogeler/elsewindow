@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "elsewindow"
-dynamic = ["version", "dependencies"]
+dynamic = ["version"]
 description = "Run one remote Linux GUI application through Xpra over one owned OpenSSH master"
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.13,<3.15"
@@ -27,6 +27,10 @@ classifiers = [
     "Typing :: Typed",
 ]
 
+# The one exact runtime pin and its only maintained version authority. uv.lock
+# binds it to hashes; Dependabot leaves this coordinated contract to a person.
+dependencies = ["ssh-wrapper==0.2.0"]
+
 [project.scripts]
 elsewindow = "elsewindow.cli:main"
 
@@ -37,15 +41,51 @@ Repository = "https://github.com/kogeler/elsewindow"
 Issues = "https://github.com/kogeler/elsewindow/issues"
 Changelog = "https://github.com/kogeler/elsewindow/blob/main/CHANGELOG.md"
 
+# Every Make environment syncs the runtime dependency plus exactly one
+# maintainer group from the same universal lock; none is published as an extra.
+[dependency-groups]
+quality = [
+    "bandit[toml]>=1.9.4",
+    "mypy>=2.4.1",
+    "pip-audit>=2.10.1",
+    "pip-licenses>=6.0.2",
+    "ruff>=0.17.7",
+]
+test = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "pytest-cov>=7.1.0",
+    "pytest-xdist>=3.9.0",
+]
+package = [
+    "build>=1.6.1",
+    "pip>=26.3.1",
+    "setuptools>=84.2.1",
+    "wheel>=0.48.0",
+]
+standalone = ["pyinstaller>=6.22.3"]
+docs = ["mkdocs-material>=9.8.2"]
+# The isolated local Xpra additions, installed by pip on user hosts from a
+# hash lock exported out of uv.lock at build time. Keep the pair on the same
+# upstream release; never install either group into the Elsewindow runtime.
+xpra = ["PyOpenGL==3.1.10", "PyOpenGL-accelerate==3.1.10"]
+# Temporary tools that build the accelerator from its verified sdist when no
+# wheel exists, removed from the Xpra environment after preparation.
+xpra-build = ["Cython>=3.3.2", "numpy>=2.5.5", "setuptools>=84.2.1"]
+
+[tool.uv]
+required-version = ">=0.13"
+default-groups = []
+
 [tool.setuptools.packages.find]
 include = ["elsewindow*"]
 
 [tool.setuptools.package-data]
-elsewindow = ["live-cli.yml", "profiles.yml", "py.typed", "requirements-xpra.in", "requirements-xpra.txt", "requirements-xpra-build.in", "requirements-xpra-build.txt"]
+# The Xpra hash locks are exported from uv.lock by make xpra-requirements.
+elsewindow = ["live-cli.yml", "profiles.yml", "py.typed", "requirements-xpra.txt", "requirements-xpra-build.txt"]
 
 [tool.setuptools.dynamic]
 version = { file = ".version" }
-dependencies = { file = ["requirements.in"] }
 
 [tool.mypy]
 files = ["elsewindow"]

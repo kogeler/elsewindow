@@ -25,23 +25,25 @@ from tools.normalize_sdist import normalize as normalize_sdist
 from tools.normalize_wheel import normalize as normalize_wheel
 
 
-def test_dependency_wheel_selection_follows_current_requirements(
+def test_dependency_wheel_selection_follows_current_project_pin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(smoke_distribution, "ROOT", tmp_path)
     wheels = tmp_path / "wheels"
     wheels.mkdir()
+    project = tmp_path / "pyproject.toml"
     for version in ("42.3.7", "43.0rc1"):
-        (tmp_path / "requirements.in").write_text(f"ssh-wrapper=={version}\n")
+        project.write_text(f'[project]\ndependencies = ["ssh-wrapper=={version}"]\n')
         wheel = wheels / f"ssh_wrapper-{version}-py3-none-any.whl"
         wheel.touch()
         assert smoke_distribution._dependency_wheel(wheels) == wheel
-    (tmp_path / "requirements.in").write_text("ssh-wrapper==44.0\n")
-    with pytest.raises(smoke_distribution.SmokeError, match="requirements.in"):
+    project.write_text('[project]\ndependencies = ["ssh-wrapper==44.0"]\n')
+    with pytest.raises(smoke_distribution.SmokeError, match="pyproject.toml"):
         smoke_distribution._dependency_wheel(wheels)
 
 
-def _sdist(path: Path, *, timestamp: int, owner: int) -> None:
+def _sdist(path: Path, *, timestamp: int, owner: int, user: str | None = None) -> None:
+    user = user or str(owner)
     with (
         path.open("wb") as raw,
         gzip.GzipFile(
@@ -54,7 +56,8 @@ def _sdist(path: Path, *, timestamp: int, owner: int) -> None:
         directory.mode = 0o775
         directory.mtime = timestamp
         directory.uid = directory.gid = owner
-        directory.uname = directory.gname = str(owner)
+        directory.uname = user
+        directory.gname = str(owner)
         directory.pax_headers = {"mtime": f"{timestamp}.25"}
         target.addfile(directory)
         data = b"same contents\n"
@@ -63,6 +66,8 @@ def _sdist(path: Path, *, timestamp: int, owner: int) -> None:
         member.size = len(data)
         member.mtime = timestamp
         member.uid = member.gid = owner
+        member.uname = user
+        member.gname = str(owner)
         target.addfile(member, io.BytesIO(data))
 
 
@@ -93,6 +98,33 @@ def test_normalization_makes_equivalent_archives_byte_identical(tmp_path: Path) 
     normalize_wheel(first_wheel, epoch=epoch)
     normalize_wheel(second_wheel, epoch=epoch)
     assert first_wheel.read_bytes() == second_wheel.read_bytes()
+
+
+def test_sdist_normalization_drops_builder_identity_pax_records(
+    tmp_path: Path,
+) -> None:
+    epoch = 1_600_000_000
+    ordinary = tmp_path / "ordinary.tar.gz"
+    directory_account = tmp_path / "directory-user.tar.gz"
+    _sdist(ordinary, timestamp=1_700_000_001, owner=1000)
+    # Large IDs and long names are stored as PAX records, which take priority
+    # over the ordinary header fields when the archive is read.
+    _sdist(
+        directory_account,
+        timestamp=1_700_000_001,
+        owner=1_234_567_890,
+        user="first.last.with-a-long-directory-name@corp.example.com",
+    )
+    with tarfile.open(directory_account, mode="r:gz") as archive:
+        assert {"uid", "gid", "uname"} <= set(archive.getmembers()[1].pax_headers)
+    normalize_sdist(ordinary, epoch=epoch)
+    normalize_sdist(directory_account, epoch=epoch)
+    assert ordinary.read_bytes() == directory_account.read_bytes()
+    with tarfile.open(directory_account, mode="r:gz") as archive:
+        for member in archive.getmembers():
+            assert member.pax_headers == {}
+            assert member.uid == member.gid == 0
+            assert member.uname == member.gname == ""
 
 
 def test_normalizers_reject_pre_zip_epoch(tmp_path: Path) -> None:

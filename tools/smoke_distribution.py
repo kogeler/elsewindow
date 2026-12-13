@@ -86,7 +86,7 @@ def _dependency_wheel(directory: Path) -> Path:
     matches = tuple(directory.glob(f"ssh_wrapper-{version}-*.whl"))
     if len(matches) != 1 or not matches[0].is_file():
         raise SmokeError(
-            "expected one ssh-wrapper dependency wheel matching requirements.in"
+            "expected one ssh-wrapper dependency wheel matching pyproject.toml"
         )
     return matches[0].resolve()
 

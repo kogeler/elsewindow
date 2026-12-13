@@ -148,6 +148,10 @@ def test_setup_diagnosis_and_session_share_symlinked_xpra(
     xpra, directory, calls = setup
     commands = directory.parent / "commands"
     commands.mkdir()
+    # Diagnosis requires OpenSSH on PATH; the test supplies its own instead of
+    # depending on the host, so the minimal compatibility image passes too.
+    (commands / "ssh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (commands / "ssh").chmod(0o755)
     if alias == "file":
         (commands / "xpra").symlink_to(xpra)
     else:

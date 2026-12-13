@@ -61,25 +61,16 @@ def require_dynamic_metadata(root: Path) -> None:
         dynamic = document["tool"]["setuptools"]["dynamic"]
     except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError) as error:
         raise VersionError(f"cannot read dynamic version metadata: {error}") from error
-    if not isinstance(project, dict) or project.get("dynamic") != [
-        "version",
-        "dependencies",
-    ]:
-        raise VersionError(
-            "pyproject.toml must declare dynamic project version and dependencies"
-        )
+    if not isinstance(project, dict) or project.get("dynamic") != ["version"]:
+        raise VersionError("pyproject.toml must declare only a dynamic project version")
     if "version" in project:
         raise VersionError("pyproject.toml must not contain a static project.version")
     if not isinstance(dynamic, dict) or dynamic.get("version") != {"file": ".version"}:
         raise VersionError("setuptools dynamic version must read only .version")
 
 
-def changelog_body(root: Path, version: Version) -> str:
-    """Extract exactly one non-empty dated changelog section."""
-    try:
-        content = (root / "CHANGELOG.md").read_text(encoding="utf-8")
-    except OSError as error:
-        raise VersionError(f"cannot read CHANGELOG.md: {error}") from error
+def changelog_section(content: str, version: Version) -> str:
+    """Extract exactly one non-empty dated changelog section from text."""
     heading = re.compile(
         rf"^## \[{re.escape(str(version))}\] - [0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$",
         re.MULTILINE,
@@ -94,6 +85,27 @@ def changelog_body(root: Path, version: Version) -> str:
     if not body or re.search(r"^- ", body, re.MULTILINE) is None:
         raise VersionError(f"CHANGELOG.md section {version} has no release entries")
     return body
+
+
+def changelog_body(root: Path, version: Version) -> str:
+    """Extract the current version's section from the root changelog."""
+    try:
+        content = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    except OSError as error:
+        raise VersionError(f"cannot read CHANGELOG.md: {error}") from error
+    return changelog_section(content, version)
+
+
+def release_notes(
+    changelog: str, version: Version, repository: str = DEFAULT_REPOSITORY
+) -> str:
+    """Render the exact GitHub release body for one version."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+        raise VersionError("--repository must be an owner/name pair")
+    return (
+        f"{changelog_section(changelog, version)}\n\nFull changelog: "
+        f"https://github.com/{repository}/blob/v{version}/CHANGELOG.md\n"
+    )
 
 
 def validate(root: Path) -> Version:
@@ -152,14 +164,13 @@ def _run(arguments: argparse.Namespace) -> None:
         print(version)
         return
     if arguments.command == "notes":
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", arguments.repository):
-            raise VersionError("--repository must be an owner/name pair")
-        arguments.output.parent.mkdir(parents=True, exist_ok=True)
-        arguments.output.write_text(
-            f"{changelog_body(root, version)}\n\nFull changelog: "
-            f"https://github.com/{arguments.repository}/blob/v{version}/CHANGELOG.md\n",
-            encoding="utf-8",
+        notes = release_notes(
+            (root / "CHANGELOG.md").read_text(encoding="utf-8"),
+            version,
+            arguments.repository,
         )
+        arguments.output.parent.mkdir(parents=True, exist_ok=True)
+        arguments.output.write_text(notes, encoding="utf-8")
         print(version)
         return
     raise AssertionError(arguments.command)

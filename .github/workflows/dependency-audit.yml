@@ -23,10 +23,5 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
-          cache: pip
-          cache-dependency-path: |
-            requirements.in
-            requirements-quality.in
-            requirements-quality.txt
       - name: Enforce reviewed advisory exceptions
         run: make audit SYSTEM_PYTHON=python

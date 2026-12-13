@@ -960,3 +960,82 @@ async def test_run_cleans_remote_and_master_after_success(
         "log-close",
         "master-close",
     ]
+
+
+async def test_master_close_failure_is_journaled_and_reported_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = XpraSession(_config(tmp_path))
+    emitted: list[str] = []
+    closed: list[bool] = []
+    monkeypatch.setattr(
+        session.journal, "emit", lambda _priority, message: emitted.append(message)
+    )
+    monkeypatch.setattr(session.journal, "close", lambda: closed.append(True))
+
+    async def fail_start() -> None:
+        raise SSHError("connection_failed", "authentication failed")
+
+    async def fail_close() -> None:
+        # ssh-wrapper 0.2.0 ends the master closed and reports a path-free code.
+        raise SSHError("connection_close_failed", "cannot remove the runtime")
+
+    async def skip_local() -> None:
+        return None
+
+    async def skip_desktop(_side: str) -> None:
+        return None
+
+    monkeypatch.setattr(session, "_check_local_capabilities", skip_local)
+    monkeypatch.setattr(session, "_check_desktop_prerequisites", skip_desktop)
+    monkeypatch.setattr(session.master, "close", fail_close)
+    monkeypatch.setattr(session.master, "start", fail_start)
+
+    # The earlier session failure keeps precedence over the close failure.
+    with pytest.raises(session_module.ReportedSSHError) as raised:
+        await session.run()
+    assert raised.value.code == "connection_failed"
+    assert "connection_close_failed: cannot remove the runtime" in emitted
+    assert "local session resources closed" not in emitted
+    assert closed == [True]
+
+    async def no_start() -> None:
+        return None
+
+    async def subscribe(_key: str) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(session.master, "start", no_start)
+    monkeypatch.setattr(session.master, "create_mux_wrapper", lambda _name: tmp_path)
+    monkeypatch.setattr(session, "_subscribe_logs", subscribe)
+    # Cancellation is never replaced by a cleanup failure.
+    with pytest.raises(asyncio.CancelledError):
+        await session.run()
+
+    async def lifecycle() -> int:
+        return 0
+
+    async def nothing(*_arguments: object) -> None:
+        return None
+
+    monkeypatch.setattr(session, "_subscribe_logs", nothing)
+    monkeypatch.setattr(session, "_check_remote_capabilities", nothing)
+    monkeypatch.setattr(session, "_wait_ready", nothing)
+    monkeypatch.setattr(session, "_start_client", nothing)
+    monkeypatch.setattr(session, "_wait_lifecycle", lifecycle)
+
+    class FakeRemote:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        async def start(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(session_module, "OwnedRemoteProcess", FakeRemote)
+    # A session that otherwise succeeded reports the close failure exactly once.
+    with pytest.raises(session_module.ReportedSSHError) as raised:
+        await session.run()
+    assert raised.value.code == "connection_close_failed"

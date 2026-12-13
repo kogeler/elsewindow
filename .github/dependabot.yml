@@ -1,26 +1,37 @@
 # Copyright (c) 2026 kogeler
 # SPDX-License-Identifier: MIT
 
+# One open update per ecosystem and one grouped security update keep updates
+# from conflicting: no two Dependabot branches rewrite the same lock at the same
+# time, and every security fix for a graph arrives together instead of one
+# advisory per pull request.
 version: 2
 updates:
-  # Native requirements inputs own direct versions and pip-compile owns their
-  # generated locks. Keep the coordinated runtime dependency manual and group
-  # every other Python version update into one resolver change. Security fixes
-  # get their own group so one pull request clears all of them together.
-  - package-ecosystem: pip
-    directories:
-      - /
-      - /elsewindow
+  # uv owns pyproject.toml and the universal uv.lock, including transitive
+  # packages and the Xpra groups whose hash locks the build exports. The exact
+  # ssh-wrapper runtime pin is a coordinated contract that a person moves
+  # together with the live lifecycle matrix.
+  - package-ecosystem: uv
+    directory: /
+    # Maintainer groups are lower-bounded; an in-range release updates the lock
+    # alone, and a release outside a bound raises that bound in the same update.
+    versioning-strategy: increase-if-necessary
+    # Grouping alone does not opt transitive lock entries into version updates.
+    allow:
+      - dependency-type: all
+    ignore:
+      - dependency-name: "ssh-wrapper"
     schedule:
       interval: weekly
       day: monday
       time: "05:00"
       timezone: Etc/UTC
     open-pull-requests-limit: 1
-    exclude-paths:
-      - pyproject.toml
-    ignore:
-      - dependency-name: "ssh-wrapper"
+    rebase-strategy: auto
+    # A release younger than a week is not proposed: compromised releases are
+    # usually found and pulled within days. Security updates are not delayed.
+    cooldown:
+      default-days: 7
     groups:
       python-dependencies:
         patterns:
@@ -30,6 +41,20 @@ updates:
         patterns:
           - "*"
 
+  # The hash-pinned uv that Make installs into every host environment and image.
+  - package-ecosystem: pip
+    directory: /tools/uv
+    schedule:
+      interval: weekly
+      day: monday
+      time: "05:20"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 1
+    rebase-strategy: auto
+    cooldown:
+      default-days: 7
+
+  # Every action is pinned to a full commit SHA.
   - package-ecosystem: github-actions
     directory: /
     schedule:
@@ -38,6 +63,9 @@ updates:
       time: "05:30"
       timezone: Etc/UTC
     open-pull-requests-limit: 1
+    rebase-strategy: auto
+    cooldown:
+      default-days: 7
     groups:
       github-actions:
         patterns:
