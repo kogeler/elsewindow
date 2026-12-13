@@ -6,12 +6,12 @@ repository_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 venv_root="$(/usr/bin/python3 -I "${repository_dir}/elsewindow/machine.py")"
 venv_dir="${repository_dir}/${venv_root}/venv-runtime"
 venv_python="${venv_dir}/bin/python"
-requirements_file="${repository_dir}/requirements.txt"
-requirements_state="${venv_dir}/.requirements.txt"
+lock_file="${repository_dir}/uv.lock"
+lock_state="${venv_dir}/.uv.lock"
 module_entry="${repository_dir}/elsewindow/__main__.py"
 
-if [[ ! -f "${requirements_file}" ]]; then
-    printf 'Requirements file is missing: %s\n' "${requirements_file}" >&2
+if [[ ! -f "${lock_file}" ]]; then
+    printf 'Dependency lock is missing: %s\n' "${lock_file}" >&2
     exit 1
 fi
 if [[ ! -f "${module_entry}" ]]; then
@@ -22,8 +22,8 @@ if [[ ! -x "${venv_python}" ]]; then
     printf 'Runtime environment is not installed; run: make runtime-venv\n' >&2
     exit 1
 fi
-if [[ ! -f "${requirements_state}" ]] ||
-    ! cmp -s "${requirements_file}" "${requirements_state}"; then
+if [[ ! -f "${lock_state}" ]] ||
+    ! cmp -s "${lock_file}" "${lock_state}"; then
     printf 'Runtime environment is stale; run: make runtime-venv\n' >&2
     exit 1
 fi

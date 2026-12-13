@@ -17,9 +17,8 @@ HELPER = ROOT / ".github/scripts/version.py"
 def _repository(path: Path, version: str = "1.2.3") -> None:
     (path / ".version").write_text(f"{version}\n", encoding="utf-8")
     (path / "pyproject.toml").write_text(
-        '[project]\ndynamic = ["version", "dependencies"]\n'
-        '[tool.setuptools.dynamic]\nversion = { file = ".version" }\n'
-        'dependencies = { file = ["requirements.in"] }\n',
+        '[project]\ndynamic = ["version"]\ndependencies = ["ssh-wrapper==1.0.0"]\n'
+        '[tool.setuptools.dynamic]\nversion = { file = ".version" }\n',
         encoding="utf-8",
     )
     (path / "CHANGELOG.md").write_text(

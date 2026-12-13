@@ -21,10 +21,20 @@ container acceptance target from [Development](development.md). Changes to
 Xpra arguments require a fresh comparison with both canonical fork YAML files
 and tests of the complete assembled argv.
 
-Direct Python pins belong in the matching `requirements*.in` file. Each tool
-input extends `requirements.in`; the two packaged Xpra inputs are independent.
-Run `make lock` and review all eight generated
-`.txt` locks after changing a direct dependency. Do not hand-edit a lock.
+The exact runtime pin, the lower-bounded maintainer dependency groups, and
+the `xpra` and `xpra-build` groups belong in
+[`pyproject.toml`](../pyproject.toml). Run `make lock` and review the `uv.lock`
+diff after changing a dependency. Do not hand-edit the lock or the Xpra hash
+locks that `make xpra-requirements` exports from it.
+
+Tests exercise code: public functions, command lines, and Make targets, with
+fixtures. A test never asserts the literal text, values, counts, or inventory
+of another maintained file such as the Makefile, a workflow, a Containerfile,
+`pyproject.toml`, `AGENTS.md`, or documentation. Put such a rule into the
+validator that owns it, [`tools/tree_policy.py`](../tools/tree_policy.py),
+[`workflow_policy.py`](../.github/scripts/workflow_policy.py), or
+[`lock_validation.py`](../.github/scripts/lock_validation.py), which
+`make check` runs on the real tree, and test the validator with fixtures.
 
 ## Changelog and release intent
 

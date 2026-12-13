@@ -12,13 +12,13 @@ on:
       - "doc/**"
       - "mkdocs.yml"
       - "pyproject.toml"
-      - "requirements.in"
-      - "requirements-docs.in"
-      - "requirements-docs.txt"
+      - "uv.lock"
+      - "tools/uv/requirements.txt"
       - "tools/audit_docs_site.py"
       - "tests/test_docs_site_audit.py"
       - "tests/test_project_policy.py"
       - "Makefile"
+      - "make/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -43,11 +43,6 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
-          cache: pip
-          cache-dependency-path: |
-            requirements.in
-            requirements-docs.in
-            requirements-docs.txt
       - name: Build current documentation and validate every local route
         run: make docs-audit SYSTEM_PYTHON=python
       - name: Preserve the rendered Pages artifact

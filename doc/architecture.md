@@ -62,14 +62,15 @@ feeds a validated release into the Ubuntu target and Debian client build
 contexts, verifies labels and installed capabilities, and publishes immutable
 image IDs to a private atomic descriptor.
 
-No application code is imported from another project tree. The six root
-`requirements*.in` files own the exact direct Python versions and their
-generated same-stem locks bind the complete graphs. Published package metadata
-reads the runtime input directly, and every tool input includes it so all
-maintainer environments bind the exact published `ssh-wrapper` wheel obtained
-from PyPI. Separate packaged inputs and locks under `elsewindow/` own the
-local Xpra PyOpenGL additions and their temporary build tools; they are not
-Elsewindow import dependencies.
+No application code is imported from another project tree. `pyproject.toml`
+declares the one exact runtime pin, the lower-bounded maintainer dependency
+groups, and the `xpra` and `xpra-build` groups; the universal `uv.lock` binds
+the complete graph with hashes. Every maintainer environment syncs the runtime
+pin plus one group, so all of them bind the exact published `ssh-wrapper`
+wheel obtained from PyPI. The local Xpra PyOpenGL additions and their
+temporary build tools are not Elsewindow import dependencies: every route that
+ships or prepares them exports their hashed requirement sets from the lock
+into the package.
 
 `elsewindow.machine` is a standard-library-only namespace selector. Make and the
 repository launcher execute it with isolated system Python before selecting
@@ -79,7 +80,7 @@ including tooling and the Xpra additions. Installed and standalone commands
 reuse that key in their default XDG Xpra environment location. Explicit Xpra
 directory overrides remain exact operator-owned locations.
 
-The repository launcher validates its hash-lock marker before execution. It
+The repository launcher validates its recorded `uv.lock` before execution. It
 replaces inherited `PYTHONPATH` with the repository root: `elsewindow` comes
 from that reviewed source tree and `ssh_wrapper` comes from the prepared
 runtime environment. Launcher startup never installs or repairs either
@@ -178,10 +179,10 @@ application delegation to another instance are outside the survival guarantee.
 
 PyPI receives one normalized pure-Python wheel and one normalized sdist. Both
 contain only the package, metadata, license, README, version source, and build
-inputs required by their format. Both package the local Xpra inputs and hash locks.
-The sdist carries `requirements.in` because
-it is an input to dynamic runtime metadata; internal tool inputs remain outside
-the public archive. Clean smoke installs the exact published `ssh-wrapper`
+inputs required by their format. Both package the two Xpra hash locks exported
+from `uv.lock` at build time.
+Runtime metadata is static in `pyproject.toml`; `uv.lock` and the maintainer
+groups remain outside the public archive and are never published as extras. Clean smoke installs the exact published `ssh-wrapper`
 wheel separately and proves that imports do not resolve from the checkout.
 
 GitHub additionally receives native amd64 and arm64 PyInstaller one-file ELF

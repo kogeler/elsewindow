@@ -36,7 +36,8 @@ elsewindow --diagnose
 
 The published distribution resolves the exact reviewed
 [`ssh-wrapper`](https://pypi.org/project/ssh-wrapper/) release pinned only in
-[`requirements.in`](requirements.in).
+[`pyproject.toml`](pyproject.toml) and locked with hashes in
+[`uv.lock`](uv.lock).
 For a source checkout, prepare the hash-locked runtime and use the repository
 launcher from any working directory:
 

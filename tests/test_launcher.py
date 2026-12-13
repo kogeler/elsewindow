@@ -73,7 +73,7 @@ def isolated_launcher(
         encoding="utf-8",
     )
     monkeypatch.setattr(machine, "MACHINE_ID_FILE", identity)
-    (repository / "requirements.txt").write_text("dependency==1\n", encoding="utf-8")
+    (repository / "uv.lock").write_text("version = 1\n", encoding="utf-8")
     write_executable(fake_bin / "python3", FORBIDDEN_SYSTEM_PYTHON)
     environment = os.environ.copy()
     environment.update(
@@ -92,9 +92,7 @@ def install_fake_runtime(repository: Path) -> None:
     runtime = repository / machine.repository_venv_root() / "venv-runtime"
     (runtime / "bin").mkdir(parents=True)
     write_executable(runtime / "bin/python", FAKE_RUNTIME_PYTHON)
-    (runtime / ".requirements.txt").write_bytes(
-        (repository / "requirements.txt").read_bytes()
-    )
+    (runtime / ".uv.lock").write_bytes((repository / "uv.lock").read_bytes())
 
 
 def run_launcher(
@@ -128,9 +126,7 @@ def test_launcher_rejects_missing_entry_point_runtime_and_lock_state(
     missing_runtime = run_launcher(launcher, tmp_path, environment)
     assert "Runtime environment is not installed" in missing_runtime.stderr
     install_fake_runtime(repository)
-    (
-        repository / machine.repository_venv_root() / "venv-runtime/.requirements.txt"
-    ).unlink()
+    (repository / machine.repository_venv_root() / "venv-runtime/.uv.lock").unlink()
     missing_state = run_launcher(launcher, tmp_path, environment)
     assert "Runtime environment is stale" in missing_state.stderr
     assert not (tmp_path / "python.log").exists()
@@ -141,7 +137,16 @@ def test_make_clean_preserves_other_machine_and_legacy_environments(
 ) -> None:
     _launcher, repository, environment = isolated_launcher
     first = machine.repository_venv_root()
-    roles = ("runtime", "xpra", "quality", "test", "package", "standalone", "docs")
+    roles = (
+        "runtime",
+        "xpra",
+        "quality",
+        "test",
+        "package",
+        "standalone",
+        "docs",
+        "uv",
+    )
     for role in roles:
         directory = repository / first / f"venv-{role}"
         directory.mkdir(parents=True)
@@ -179,11 +184,9 @@ def test_launcher_rejects_stale_runtime(
 ) -> None:
     launcher, repository, environment = isolated_launcher
     install_fake_runtime(repository)
-    marker = (
-        repository / machine.repository_venv_root() / "venv-runtime/.requirements.txt"
-    )
+    marker = repository / machine.repository_venv_root() / "venv-runtime/.uv.lock"
     old_marker = marker.read_bytes()
-    (repository / "requirements.txt").write_text("dependency==2\n", encoding="utf-8")
+    (repository / "uv.lock").write_text("version = 2\n", encoding="utf-8")
     stale = run_launcher(launcher, tmp_path, environment)
     assert "Runtime environment is stale" in stale.stderr
     assert marker.read_bytes() == old_marker
@@ -237,7 +240,7 @@ def test_shared_checkout_selects_only_current_machine_and_keeps_legacy_env(
     install_fake_runtime(repository)
     first = machine.repository_venv_root()
     original_id = machine.MACHINE_ID_FILE.read_bytes()
-    marker = repository / first / "venv-runtime/.requirements.txt"
+    marker = repository / first / "venv-runtime/.uv.lock"
     original_lock = marker.read_bytes()
     legacy = repository / "venv-runtime/bin/python"
     legacy.parent.mkdir(parents=True)

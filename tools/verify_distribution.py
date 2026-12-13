@@ -42,9 +42,7 @@ PACKAGE_FILES = {
     "session.py",
     "session_bus.py",
     "xpra_runtime.py",
-    "requirements-xpra.in",
     "requirements-xpra.txt",
-    "requirements-xpra-build.in",
     "requirements-xpra-build.txt",
 }
 PROJECT_URLS = {
@@ -90,37 +88,28 @@ def _normalize_package(value: str) -> str:
     return re.sub(r"[-_.]+", "-", value).casefold()
 
 
-def _direct_input(
-    data: bytes, *, source: str, expected_include: str | None = None
+def _runtime_requirements(
+    project: dict[str, object], *, source: str
 ) -> dict[str, tuple[str, str]]:
-    """Read exact direct pins and one optional runtime include."""
-    try:
-        content = data.decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise DistributionError(f"{source} is not UTF-8") from error
+    """Read the exact static runtime pins from project metadata."""
+    dependencies = project.get("dependencies")
+    if not isinstance(dependencies, list) or not dependencies:
+        raise DistributionError(f"{source} runtime dependencies are missing")
     direct: dict[str, tuple[str, str]] = {}
-    includes: list[str] = []
-    for line_number, line in enumerate(content.splitlines(), start=1):
-        requirement = line.strip()
-        if not requirement or requirement.startswith("#"):
-            continue
-        if requirement.startswith("-r "):
-            includes.append(requirement.removeprefix("-r "))
-            continue
-        match = DIRECT_REQUIREMENT.fullmatch(requirement)
+    for requirement in dependencies:
+        match = (
+            DIRECT_REQUIREMENT.fullmatch(requirement)
+            if isinstance(requirement, str)
+            else None
+        )
         if match is None:
             raise DistributionError(
-                f"{source}:{line_number}: dependency is not one exact PyPI pin"
+                f"{source} runtime dependency is not one exact PyPI pin"
             )
         name = _normalize_package(match.group(1))
         if name in direct:
             raise DistributionError(f"{source}: duplicate direct dependency: {name}")
         direct[name] = (requirement, match.group(2))
-    if not direct:
-        raise DistributionError(f"{source} contains no direct dependency pins")
-    expected = [] if expected_include is None else [expected_include]
-    if includes != expected:
-        raise DistributionError(f"{source} requirements include differs")
     return direct
 
 
@@ -128,23 +117,29 @@ def _project(document: dict[str, object], *, source: str) -> dict[str, object]:
     project = document.get("project")
     if not isinstance(project, dict):
         raise DistributionError(f"{source} project metadata is missing")
-    if project.get("dynamic") != ["version", "dependencies"]:
+    if project.get("dynamic") != ["version"]:
         raise DistributionError(f"{source} dynamic metadata fields differ")
-    if (
-        "version" in project
-        or "dependencies" in project
-        or ("optional-dependencies" in project)
-    ):
+    if "version" in project or "optional-dependencies" in project:
         raise DistributionError(f"{source} duplicates dynamic metadata")
     tool = document.get("tool")
     setuptools = tool.get("setuptools") if isinstance(tool, dict) else None
     dynamic = setuptools.get("dynamic") if isinstance(setuptools, dict) else None
-    if not isinstance(dynamic, dict) or dynamic != {
-        "version": {"file": ".version"},
-        "dependencies": {"file": ["requirements.in"]},
-    }:
+    if not isinstance(dynamic, dict) or dynamic != {"version": {"file": ".version"}}:
         raise DistributionError(f"{source} setuptools dynamic metadata differs")
     return project
+
+
+def _locked_version(root: Path, package: str) -> str:
+    """Return the version uv.lock pins for one maintainer tool."""
+    document = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8"))
+    versions = {
+        entry.get("version")
+        for entry in document.get("package", [])
+        if isinstance(entry, dict) and entry.get("name") == package
+    }
+    if len(versions) != 1 or not isinstance(version := versions.pop(), str):
+        raise DistributionError(f"uv.lock does not pin exactly one {package}")
+    return version
 
 
 def _metadata(
@@ -251,9 +246,7 @@ def verify_wheel(path: Path, *, root: Path, version: str, epoch: int) -> None:
             (root / "pyproject.toml").read_text(encoding="utf-8")
         )
         project = _project(project_document, source="source")
-        runtime_requirements = _direct_input(
-            (root / "requirements.in").read_bytes(), source="requirements.in"
-        )
+        runtime_requirements = _runtime_requirements(project, source="source")
         _metadata(
             archive.read(f"{dist_info}/METADATA"),
             version=version,
@@ -264,9 +257,7 @@ def verify_wheel(path: Path, *, root: Path, version: str, epoch: int) -> None:
         for resource in (
             "live-cli.yml",
             "profiles.yml",
-            "requirements-xpra.in",
             "requirements-xpra.txt",
-            "requirements-xpra-build.in",
             "requirements-xpra-build.txt",
         ):
             if (
@@ -287,22 +278,14 @@ def verify_wheel(path: Path, *, root: Path, version: str, epoch: int) -> None:
             b"[console_scripts]\nelsewindow = elsewindow.cli:main\n"
         ):
             raise DistributionError("wheel console entry point differs")
-        package_requirements = _direct_input(
-            (root / "requirements-package.in").read_bytes(),
-            source="requirements-package.in",
-            expected_include="requirements.in",
-        )
-        setuptools = package_requirements.get("setuptools", ("", ""))[1]
+        setuptools = _locked_version(root, "setuptools")
         expected_wheel = (
             "Wheel-Version: 1.0\n"
             f"Generator: setuptools ({setuptools})\n"
             "Root-Is-Purelib: true\n"
             "Tag: py3-none-any\n\n"
         )
-        if (
-            setuptools is None
-            or archive.read(f"{dist_info}/WHEEL").decode() != expected_wheel
-        ):
+        if archive.read(f"{dist_info}/WHEEL").decode() != expected_wheel:
             raise DistributionError("wheel generator or tag differs")
         record_path = f"{dist_info}/RECORD"
         rows = list(csv.reader(io.StringIO(archive.read(record_path).decode())))
@@ -345,7 +328,6 @@ def verify_sdist(path: Path, *, root: Path, version: str, epoch: int) -> None:
         "PKG-INFO",
         "README.md",
         "pyproject.toml",
-        "requirements.in",
         "setup.cfg",
         *(f"elsewindow/{name}" for name in PACKAGE_FILES),
         *egg_info,
@@ -381,6 +363,12 @@ def verify_sdist(path: Path, *, root: Path, version: str, epoch: int) -> None:
                 key in member.pax_headers for key in ("atime", "ctime", "mtime")
             ):
                 raise DistributionError(f"sdist timestamp differs: {member.name}")
+            if any(
+                key in member.pax_headers for key in ("uid", "gid", "uname", "gname")
+            ):
+                raise DistributionError(
+                    f"sdist builder identity remains: {member.name}"
+                )
             relative = "/".join(parts[1:])
             if member.isdir():
                 if member.mode != 0o755:
@@ -412,7 +400,6 @@ def verify_sdist(path: Path, *, root: Path, version: str, epoch: int) -> None:
             "MANIFEST.in",
             "README.md",
             "pyproject.toml",
-            "requirements.in",
         ):
             if files[name] != (root / name).read_bytes():
                 raise DistributionError(f"sdist {name} differs from source")
@@ -423,9 +410,10 @@ def verify_sdist(path: Path, *, root: Path, version: str, epoch: int) -> None:
             raise DistributionError("sdist PKG-INFO copies differ")
         if files["elsewindow.egg-info/dependency_links.txt"] != b"\n":
             raise DistributionError("sdist dependency links differ")
-        runtime_requirements = _direct_input(
-            files["requirements.in"], source="sdist requirements.in"
+        project = _project(
+            tomllib.loads(files["pyproject.toml"].decode()), source="sdist"
         )
+        runtime_requirements = _runtime_requirements(project, source="sdist")
         expected_requires = "".join(
             f"{requirement}\n"
             for requirement, _version in runtime_requirements.values()
@@ -446,9 +434,6 @@ def verify_sdist(path: Path, *, root: Path, version: str, epoch: int) -> None:
             actual_sources
         ) != expected_files - {"PKG-INFO", "setup.cfg"}:
             raise DistributionError("sdist SOURCES.txt inventory differs")
-        project = _project(
-            tomllib.loads(files["pyproject.toml"].decode()), source="sdist"
-        )
         _metadata(
             files["PKG-INFO"],
             version=version,

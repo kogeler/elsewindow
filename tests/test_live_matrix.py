@@ -33,17 +33,10 @@ def test_matrix_order_and_resumed_tails() -> None:
         resumed_cases("scenario")
 
 
-def test_harness_and_make_expose_one_resume_point() -> None:
+def test_harness_exposes_one_resume_point() -> None:
     arguments = ("--target-image", "target", "--client-image", "client")
     assert parse_arguments(list(arguments)).from_case is None
     resumed = parse_arguments([*arguments, "--from-case", "abrupt"])
     assert resumed.from_case == "abrupt"
     with pytest.raises(SystemExit):
         parse_arguments([*arguments, "--from-case", "unknown"])
-    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
-    assert "$(if $(strip $(LIVE_FROM)),--from-case '$(strip $(LIVE_FROM))')" in (
-        makefile
-    )
-    agents = " ".join((ROOT / "AGENTS.md").read_text(encoding="utf-8").split())
-    assert "resume at the failed case with `make live-test LIVE_FROM=<case>`" in agents
-    assert "only that complete run validates the change" in agents

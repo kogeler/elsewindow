@@ -31,8 +31,8 @@ produce byte-identical normalized wheel and sdist bytes. Each native
 PyInstaller build instead carries checked provenance because the tool does not
 promise a portable byte-reproducible one-file executable.
 
-On every direct `main` push, the state job first inspects PyPI and GitHub
-independently. Release need is determined by that external state, never merely
+On every direct `main` push, the state job (`make github-release-state`) first
+inspects PyPI and GitHub independently. Release need is determined by that external state, never merely
 by whether `.version` changed. Existing project, version, tag, tagged source
 commit, notes, filename, type, size, SHA-256, yanked state, executable
 inventory, and checksum bytes must all match. A complete published match is a
@@ -45,9 +45,13 @@ overwrite.
 
 PyPI publication uses the pinned official action, one GitHub Environment named
 `pypi`, and job-scoped `id-token: write`. No API token or password is accepted.
-GitHub publication starts only after PyPI succeeds or is already an exact
-match. It creates or recovers an exact draft, verifies every existing and new
-asset, then publishes the immutable `vX.Y.Z` release.
+The reusable CI keeps the release candidates for 30 days, the longest time the
+`pypi` Environment can await approval, so a late approval still finds them.
+GitHub publication (`make github-release-publish`) starts only after PyPI
+succeeds or is already an exact match. It first requires the downloaded wheel
+and sdist to equal PyPI byte for byte, then creates or recovers an exact draft,
+verifies every existing and new asset, uploads `SHA256SUMS.txt` last, and
+publishes the immutable `vX.Y.Z` release.
 
 Before the first push, the operator must:
 

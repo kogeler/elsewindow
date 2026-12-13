@@ -25,6 +25,7 @@ def _run(tmp_path: Path, changelog: str, body: str = "") -> tuple[int, str, str]
         [
             sys.executable,
             str(SCRIPT),
+            "render",
             "--changelog",
             str(changelog_path),
             "--existing-body",

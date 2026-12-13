@@ -68,11 +68,10 @@ def normalize(path: Path, *, epoch: int) -> None:
                     member.gname = ""
                     member.mtime = epoch
                     member.mode = 0o755 if member.isdir() else 0o644
-                    member.pax_headers = {
-                        key: value
-                        for key, value in member.pax_headers.items()
-                        if key not in {"atime", "ctime", "mtime"}
-                    }
+                    # Inherited PAX records take priority over the fields above
+                    # and may carry builder times, IDs, names, or attributes;
+                    # tarfile regenerates only what the normalized member needs.
+                    member.pax_headers = {}
                     data = (
                         io.BytesIO(contents[member.name]) if member.isfile() else None
                     )

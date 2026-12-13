@@ -64,7 +64,7 @@ def verify(
         "pyinstaller",
         "source_date_epoch",
         "source_sha256",
-        "standalone_lock_sha256",
+        "lock_sha256",
     }
     if not isinstance(document, dict) or set(document) != expected_keys:
         raise StandaloneError("standalone provenance shape differs")
@@ -73,7 +73,7 @@ def verify(
         "sha256": hashlib.sha256(data).hexdigest(),
         "size": len(data),
     }
-    if document["schema"] != 1 or document["artifact"] != expected_artifact:
+    if document["schema"] != 2 or document["artifact"] != expected_artifact:
         raise StandaloneError("standalone provenance artifact differs")
     if (
         document["architecture"] != architecture
@@ -82,10 +82,8 @@ def verify(
         raise StandaloneError("standalone provenance target differs")
     if document["source_sha256"] != _source_digest(root):
         raise StandaloneError("standalone provenance source digest differs")
-    lock_digest = hashlib.sha256(
-        (root / "requirements-standalone.txt").read_bytes()
-    ).hexdigest()
-    if document["standalone_lock_sha256"] != lock_digest:
+    lock_digest = hashlib.sha256((root / "uv.lock").read_bytes()).hexdigest()
+    if document["lock_sha256"] != lock_digest:
         raise StandaloneError("standalone provenance lock digest differs")
     if not isinstance(document["python"], str) or not isinstance(
         document["pyinstaller"], str

@@ -6,6 +6,8 @@ All notable changes to Elsewindow are documented here.
 
 ## Unreleased
 
+## [0.3.0] - 2026-12-13
+
 ### Added
 
 - Add `make xpra-opengl-check` to show the public OpenGL check's complete result
@@ -18,6 +20,57 @@ All notable changes to Elsewindow are documented here.
 
 ### Changed
 
+- Replace all eight pip-compile `requirements*.in`/`.txt` pairs with one
+  universal `uv.lock`. `pyproject.toml` now holds the one exact `ssh-wrapper`
+  pin, lower-bounded `quality`, `test`, `package`, `standalone`, and `docs`
+  dependency groups, and the `xpra` and `xpra-build` groups; Make installs a
+  hash-pinned uv from `tools/uv/requirements.txt` and syncs every
+  machine-scoped environment with `uv sync --locked --no-build`, third-party
+  wheels only. The installed product still gives pip a hashed requirement set
+  for the local Xpra environment, now exported from `uv.lock` when the wheel,
+  sdist, or executable is built, so it can never drift from the lock. Run
+  `elsewindow --prepare-xpra` (or `make runtime-venv` in a checkout) once after
+  upgrading, because the bundled Xpra lock changed format; the repository
+  launcher also checks the recorded `uv.lock` now.
+- Update `ssh-wrapper` to 0.2.0. Closing during startup can no longer report a
+  ready master or launch a remote supervisor, cancellation always wins over a
+  cleanup failure, a child killed by signal N reports status 128 + N, and a
+  runtime directory that cannot be removed raises a path-free
+  `connection_close_failed` error.
+- Refresh every locked dependency, including Ruff 0.17.7, pytest-xdist 3.9.0,
+  pip-licenses 6.0.2, pip 26.3.1, filelock 4.5.3, msgpack 1.2.4, uv 0.13.15,
+  and the CodeQL action 4.39.6, and set the pytest-asyncio fixture loop scope
+  explicitly.
+- Make every workflow a trigger: each step is a pinned action or one `make`
+  target. Version progression, the `CI gate` decision, release-state
+  inspection, GitHub release publication, and the pull-request changelog body
+  moved from inline `actions/github-script` and `jq` code into tested,
+  standard-library-only Python behind `make github-*` targets, and the pip
+  caches keyed on copied lock lists are gone.
+- Switch Dependabot to the native `uv` ecosystem with transitive updates,
+  including the Xpra groups, plus `pip` updates for the hash-pinned uv. Every
+  ecosystem
+  opens at most one version update, rebases it automatically, skips releases
+  younger than seven days, and groups its security updates, so dependency
+  updates no longer conflict with each other.
+- Remove the custom dependency-graph snapshot submission: GitHub reads
+  `uv.lock` natively.
+- Enforce the repository-boundary, workflow, and lock rules in validators that
+  `make check` runs (`tools/tree_policy.py`,
+  `.github/scripts/workflow_policy.py`, `.github/scripts/lock_validation.py`)
+  instead of tests that copied literal text from the Makefile, workflows,
+  project metadata, and documentation; the validators are tested with
+  fixtures.
+- Move the workflow that copies `CHANGELOG.md` into pull-request descriptions
+  from `pull_request_target`, which GitHub blocks in public repositories, to
+  `pull_request`. It writes only for branches of this repository and renders
+  the exact head's changelog; a pull request from a fork keeps its
+  description unchanged.
+- Audit the hash-pinned uv too, report a stale audit exception as a warning
+  instead of failing, and treat an advisory that already affects the same
+  package in the pull-request base as inherited even at another affected
+  version. Dependency review now starts for every pull request and skips only
+  its review step for a fork.
 - Require one `CI gate` status check that depends on every other CI job, and
   run the documentation workflow only for deployment because the CI quality job
   already audits documentation on pull requests.
@@ -33,6 +86,18 @@ All notable changes to Elsewindow are documented here.
 
 ### Fixed
 
+- Record a failure to remove the SSH master's private runtime directory in the
+  session journal and exit with an error. The journal was previously left
+  unflushed, and an earlier failure or cancellation still takes precedence.
+- The normalized sdist no longer keeps the builder's user and group IDs or
+  names when they were stored as PAX records, as happens with large directory
+  service IDs or long user names; such builds were not byte-identical across
+  builders.
+- `make audit` now reports pip-audit's own diagnostic, such as a vulnerability
+  service connection error, instead of an unrelated invalid-JSON message.
+- Keep the release candidates for 30 days, the longest time the protected
+  `pypi` Environment can await approval; a later approval previously failed
+  because the one-day artifacts had expired.
 - Include the public Xpra OpenGL failure reason in the H.264 fallback warning,
   so an Xpra check regression is visible instead of only package setup advice.
 - Update `filelock`, `msgpack`, and `setuptools` in the maintainer locks past
@@ -45,10 +110,6 @@ All notable changes to Elsewindow are documented here.
   and its path filter left pull requests that did not touch documentation
   inputs, including Dependabot updates, waiting forever for it. A unit test now
   rejects path or branch filters on any `pull_request` trigger.
-- Submit the two Xpra environment locks together with the other six to the
-  GitHub dependency graph. Since 0.2.0 the push-only submission job rejected the
-  generated snapshot; a unit test now keeps its accepted manifest list equal to
-  the generator's output.
 
 ## [0.2.1] - 2026-09-08
 

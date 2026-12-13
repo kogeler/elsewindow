@@ -6,7 +6,7 @@
 - GNU Make, OpenSSH, and `false` locally;
 - access to the published
   [`ssh-wrapper`](https://pypi.org/project/ssh-wrapper/) wheel pinned in
-  [`requirements.in`](../requirements.in) when preparing the runtime;
+  [`pyproject.toml`](../pyproject.toml) when preparing the runtime;
 - the reviewed maintained-fork Xpra packages locally and remotely;
 - local system Python venv support (`python3-venv` on the supported systems);
 - a local graphical session and a remote Linux account capable of running the
