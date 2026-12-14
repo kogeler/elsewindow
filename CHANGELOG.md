@@ -6,6 +6,55 @@ All notable changes to Elsewindow are documented here.
 
 ## Unreleased
 
+### Added
+
+- Give every `elsewindow` option an `ELSEWINDOW_*` environment alias, named
+  after the long option in upper case with dashes as underscores. An explicit
+  option wins over its alias, and the alias wins over the built-in default.
+  Options and aliases are validated while the command line is parsed, and an
+  invalid alias is reported with its name and the reason. `ELSEWINDOW_ENV`
+  takes one `--env` entry per line, and `ELSEWINDOW_QUIC_BIND` a comma-separated
+  list. Naming the remote host on the command line with any of `--ssh-alias`,
+  `--host`, `--user`, `--port`, `--quic-host` or `--quic-bind` ignores all six
+  aliases. `--diagnose` and `--prepare-xpra` do not read session aliases.
+  Elsewindow still reads no configuration file.
+- Add `--no-persistent` to override `ELSEWINDOW_PERSISTENT` on the command
+  line.
+- Add `--xpra-venv DIRECTORY` for the exact local Xpra environment that
+  `ELSEWINDOW_XPRA_VENV` already selected. The repository launcher now keeps an
+  operator's `ELSEWINDOW_XPRA_VENV` instead of replacing it.
+- Add the opt-in `--transport=quic`, which carries the Xpra data stream over a
+  QUIC listener of the remote server instead of the SSH master. SSH stays the
+  default and still authenticates, supervises and controls every session; a
+  QUIC failure is an error, never a silent fallback.
+  - Each listener takes the first free UDP port of `--quic-ports` (default
+    `14600-14615`) and retries the next one only when another socket took its
+    port. It listens on every IPv4 and IPv6 address unless `--quic-bind`
+    restricts it; addresses the remote host cannot use, or that a wildcard
+    already covers, are refused before the server starts.
+  - The client connects to `--quic-host`, or to the `HostName` that OpenSSH
+    resolves for the SSH target, and refuses targets behind `ProxyJump` or
+    `ProxyCommand`.
+  - The client trusts only the listener's self-signed certificate, received
+    over SSH, and authenticates with a one-time secret per attach that a newer
+    attach replaces and only its own attach removes. Xpra's HTTP info scripts
+    are disabled.
+  - Persistent sessions keep the transport they were started with; a
+    QUIC-started session can also be resumed over SSH, with a warning that its
+    listener stays open. `--diagnose` reports local QUIC support.
+  - Known limitations of the Xpra QUIC code in the maintained fork: it has no
+    send backpressure, so heavy updates, such as large repaints with the `rgb`
+    profile, can exhaust the remote server's memory; and it mishandles
+    WebTransport requests from unauthenticated peers, which can crash the
+    server. Use SSH for such workloads and restrict who can reach the port.
+- The Xpra installer now installs `python3-aioquic` and verifies aioquic 1.2 or
+  newer together with Xpra's QUIC modules.
+
+### Changed
+
+- Persistent services record a QUIC listener in record schema 2; services
+  without one keep schema 1, which earlier releases can still resume.
+
 ## [0.3.0] - 2026-12-13
 
 ### Added

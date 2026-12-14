@@ -11,10 +11,10 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from ssh_wrapper.connection import ConnectionSpec, resolve_program
+from ssh_wrapper.connection import ConnectionSpec, resolve_program, validate_ssh_host
 from ssh_wrapper.errors import SSHError
 
-from . import live_config
+from . import live_config, quic
 from .desktop import validate_application_environment
 from .journal import DEFAULT_LOG_LEVEL, LOG_LEVELS
 from .xpra_runtime import XpraRuntimeError, prepared_launcher
@@ -26,6 +26,7 @@ DEFAULT_POLL_INTERVAL = 1.0
 DEFAULT_HEARTBEAT_INTERVAL = 10.0
 DEFAULT_LEASE_TIMEOUT = 45.0
 DEFAULT_GRACE_TIMEOUT = 5.0
+MIN_TIMEOUT = 0.1
 MAX_TIMEOUT = 900.0
 MAX_APPLICATION_ARGUMENTS = 256
 MAX_APPLICATION_BYTES = 16 * 1024
@@ -37,7 +38,7 @@ SUPPORTED_ENCODING_PROFILES = live_config.encoding_profile_names()
 SUPPORTED_NETWORK_PROFILES = live_config.network_profile_names()
 
 
-def _bounded_float(name: str, value: float, minimum: float = 0.1) -> float:
+def _bounded_float(name: str, value: float, minimum: float = MIN_TIMEOUT) -> float:
     if not math.isfinite(value) or not minimum <= value <= MAX_TIMEOUT:
         raise SSHError(
             "invalid_configuration",
@@ -46,9 +47,9 @@ def _bounded_float(name: str, value: float, minimum: float = 0.1) -> float:
     return value
 
 
-def _local_xpra() -> Path:
+def _local_xpra(directory: Path | None) -> Path:
     try:
-        return prepared_launcher(resolve_program("xpra"))
+        return prepared_launcher(resolve_program("xpra"), directory)
     except XpraRuntimeError as error:
         raise SSHError("xpra_environment_unprepared", str(error)) from error
 
@@ -94,6 +95,10 @@ class XpraConfig:
     log_level: str = DEFAULT_LOG_LEVEL
     persistent: bool = False
     application_environment: tuple[tuple[str, str], ...] = ()
+    transport: str = quic.DEFAULT_TRANSPORT
+    quic_ports: tuple[int, ...] = quic.parse_ports(quic.DEFAULT_PORTS)
+    quic_binds: tuple[str, ...] = ()
+    quic_host: str | None = None
 
     @classmethod
     def from_namespace(cls, args: argparse.Namespace) -> XpraConfig:
@@ -156,6 +161,30 @@ class XpraConfig:
             )
         if args.log_level not in LOG_LEVELS:
             raise SSHError("invalid_configuration", "the log level is invalid")
+        if args.transport not in quic.TRANSPORTS:
+            raise SSHError(
+                "invalid_configuration",
+                f"transport must be one of: {', '.join(quic.TRANSPORTS)}",
+            )
+        # QUIC settings are validated even for SSH, where they stay unused, so
+        # globally exported aliases fail early instead of on a later switch.
+        try:
+            quic_ports = (
+                args.quic_ports
+                if isinstance(args.quic_ports, tuple)
+                else quic.parse_ports(args.quic_ports)
+            )
+            quic_binds = quic.parse_binds(args.quic_bind or ())
+            if args.quic_host is not None and "%" in args.quic_host:
+                raise ValueError("a scoped IPv6 address cannot be reached over QUIC")
+            quic_host = (
+                None if args.quic_host is None else validate_ssh_host(args.quic_host)
+            )
+        except (SSHError, ValueError) as error:
+            raise SSHError(
+                "invalid_configuration",
+                error.message if isinstance(error, SSHError) else str(error),
+            ) from error
         heartbeat_interval = _bounded_float(
             "heartbeat interval", args.heartbeat_interval
         )
@@ -180,10 +209,14 @@ class XpraConfig:
             grace_timeout=_bounded_float("cleanup grace", args.cleanup_grace),
             ssh_path=resolve_program("ssh"),
             false_path=resolve_program("false"),
-            xpra_path=_local_xpra(),
+            xpra_path=_local_xpra(args.xpra_venv),
             log_level=args.log_level,
             persistent=args.persistent,
             application_environment=application_environment,
+            transport=args.transport,
+            quic_ports=quic_ports,
+            quic_binds=quic_binds,
+            quic_host=quic_host,
         )
 
     @property

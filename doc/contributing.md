@@ -36,6 +36,12 @@ validator that owns it, [`tools/tree_policy.py`](../tools/tree_policy.py),
 [`lock_validation.py`](../.github/scripts/lock_validation.py), which
 `make check` runs on the real tree, and test the validator with fixtures.
 
+Elsewindow has no configuration files. Every parameter of the `elsewindow`
+command is a flag with one `ELSEWINDOW_*` environment-variable alias (the
+long flag name in upper case, dashes as underscores); an explicit flag wins
+over its alias, and the alias wins over the built-in default. Add a flag, its
+alias, its default, and its [CLI reference](cli.md) entry together.
+
 ## Changelog and release intent
 
 Add release-worthy changes to the existing `## Unreleased` section in
@@ -58,6 +64,7 @@ Review for these properties:
 
 - no secondary authentication or reconnect path;
 - no forwarding or Xpra TCP listener;
+- no configuration file; every parameter is a flag with its environment alias;
 - cleanup targets only recorded owned resources;
 - errors remain bounded and path-free;
 - profile values have one YAML authority;

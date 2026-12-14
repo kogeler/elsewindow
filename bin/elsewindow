@@ -38,6 +38,7 @@ if ! PYTHONPATH="${repository_dir}" \
     exit 1
 fi
 
+# The checkout's environment is only the default: an operator alias still wins.
 PYTHONPATH="${repository_dir}" \
-ELSEWINDOW_XPRA_VENV="${repository_dir}/${venv_root}/venv-xpra" \
+ELSEWINDOW_XPRA_VENV="${ELSEWINDOW_XPRA_VENV-${repository_dir}/${venv_root}/venv-xpra}" \
 exec "${venv_python}" -m elsewindow "$@"

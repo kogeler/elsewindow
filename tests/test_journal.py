@@ -262,6 +262,173 @@ def test_remote_payload_preserves_display_exit_and_separate_journal_records(
     assert b"status 23" in text
 
 
+def _quic_relay(
+    receiver: socket.socket, tmp_path: Path, program: str, prefix: str = ""
+) -> tuple[subprocess.Popen[bytes], Path]:
+    from elsewindow import quic
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    directory = runtime / quic.MATERIAL_ROOT / ("a" * 32)
+    request = {"ports": [14600], "binds": ["::"], "directory": str(directory)}
+    main = (
+        "from elsewindow import journal as j, quic as q\n"
+        "q.busy_udp_ports=lambda proc=None: set()\n"
+        f"{prefix}"
+        f"j.JOURNAL_SOCKET={receiver.getsockname()!r}\n"
+        "raise SystemExit(j.remote_main(sys.argv[2:]))"
+    )
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            journal.REMOTE_LOADER,
+            journal.remote_source(main),
+            "warning",
+            "a" * 32,
+            base64.b64encode(
+                json.dumps([sys.executable, "-c", program]).encode()
+            ).decode(),
+            base64.b64encode(json.dumps(request).encode()).decode(),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    return process, directory
+
+
+def test_remote_relay_removes_the_key_as_soon_as_it_is_stopped(
+    receiver: socket.socket, tmp_path: Path
+) -> None:
+    from elsewindow import quic
+
+    started = tmp_path / "started"
+    # A server that ignores the stop for a while, as Xpra shuts down slowly.
+    program = (
+        "import signal,time;from pathlib import Path;"
+        "signal.signal(signal.SIGTERM,signal.SIG_IGN);"
+        f"Path({str(started)!r}).touch();time.sleep(30)"
+    )
+    process, directory = _quic_relay(receiver, tmp_path, program)
+    try:
+        deadline = time.monotonic() + 10
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert (directory / quic.KEY_NAME).is_file()
+        process.send_signal(signal.SIGTERM)
+        deadline = time.monotonic() + 2
+        while directory.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        # Gone well before the owner's grace period could end in SIGKILL.
+        assert not directory.exists()
+        assert process.poll() is None
+    finally:
+        process.kill()
+        process.communicate(timeout=10)
+
+
+def test_remote_relay_reports_a_certificate_it_cannot_create(
+    receiver: socket.socket, tmp_path: Path
+) -> None:
+    process, _directory = _quic_relay(
+        receiver,
+        tmp_path,
+        "raise SystemExit(0)",
+        prefix="def fail(_directory): raise OSError('read-only')\nq.create_material=fail\n",
+    )
+    _stdout, stderr = process.communicate(timeout=30)
+    assert process.returncode == 1
+    assert b"cannot create the remote QUIC certificate" in stderr
+    assert message(receiver)[1] == b"cannot create the remote QUIC certificate"
+
+
+@pytest.mark.parametrize("scenario", ("lost-then-bound", "exhausted", "not-a-port"))
+def test_remote_relay_retries_only_a_port_taken_by_another_socket(
+    receiver: socket.socket, tmp_path: Path, scenario: str
+) -> None:
+    from elsewindow import quic
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    directory = runtime / quic.MATERIAL_ROOT / ("a" * 32)
+    observed = tmp_path / "observed"
+    taken = tmp_path / "taken"
+    # The fake server fails like Xpra; when the scenario is a lost race, it
+    # also records its port as taken, as another socket would have done.
+    program = (
+        "import json,os,sys;from pathlib import Path;"
+        f"d=Path({str(directory)!r});"
+        "assert (d/'cert.pem').is_file() and (d/'key.pem').is_file();"
+        "binds=[a for a in sys.argv if a.startswith('--bind-quic=')];"
+        f"Path({str(observed)!r}).open('a').write(json.dumps(binds)+'\\n');"
+        "port=binds[0].rsplit(':',1)[1].split(',')[0];"
+        f"lost={scenario != 'not-a-port'!r};"
+        f"done={scenario == 'lost-then-bound'!r} and port=='14602';"
+        f"lost and not done and Path({str(taken)!r}).open('a').write(port+'\\n');"
+        "sys.exit(0 if done else 22) if not done else print('wayland-4',flush=True)"
+    )
+    request = {
+        "ports": [14600, 14601, 14602],
+        "binds": ["::"],
+        "directory": str(directory),
+    }
+    main = (
+        "from pathlib import Path\nfrom elsewindow import journal as j, quic as q\n"
+        f"t=Path({str(taken)!r})\n"
+        "q.busy_udp_ports=lambda proc=None: {14601} | "
+        "({int(x) for x in t.read_text().split()} if t.exists() else set())\n"
+        f"j.JOURNAL_SOCKET={receiver.getsockname()!r}\n"
+        "raise SystemExit(j.remote_main(sys.argv[2:]))"
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            journal.REMOTE_LOADER,
+            journal.remote_source(main),
+            "warning",
+            "a" * 32,
+            base64.b64encode(
+                json.dumps([sys.executable, "-c", program]).encode()
+            ).decode(),
+            base64.b64encode(json.dumps(request).encode()).decode(),
+        ],
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    attempts = [json.loads(line) for line in observed.read_text().splitlines()]
+    assert not directory.exists()
+    messages = []
+    while True:
+        try:
+            messages.append(message(receiver)[1])
+        except TimeoutError:
+            break
+    if scenario == "not-a-port":
+        # Another cause must not walk the whole range or blame the ports.
+        assert attempts == [["--bind-quic=[::]:14600,retry=yes"]]
+        assert result.returncode == quic.SOCKET_CREATION_ERROR
+        assert any(text.startswith(b"quic_listener_failed") for text in messages)
+        return
+    assert attempts == [
+        ["--bind-quic=[::]:14600,retry=yes"],
+        ["--bind-quic=[::]:14602,retry=yes"],
+    ]
+    assert (
+        b"QUIC UDP port 14600 was taken by another socket; trying the next port"
+        in messages
+    )
+    if scenario == "exhausted":
+        assert result.returncode == quic.PORTS_EXHAUSTED
+        assert any(text.startswith(b"quic_ports_exhausted") for text in messages)
+    else:
+        assert result.returncode == 0
+        assert result.stdout == b"wayland-4\n"
+
+
 @pytest.mark.parametrize("level", journal.LOG_LEVELS)
 @pytest.mark.parametrize("side", ("client", "server"))
 def test_every_level_has_one_filter_for_both_destinations(

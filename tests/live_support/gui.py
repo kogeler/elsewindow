@@ -107,8 +107,10 @@ async def focus_dialog(session: XpraSession, marker: str) -> bool:
 
 
 async def verify_gui_defaults(
-    session: XpraSession, marker: str, notifications: Path
+    session: XpraSession, marker: str, notifications: Path, *, windows: bool = True
 ) -> dict:
+    """Exercise ordinary GUI behaviour; ``windows`` adds the new-dialog steps."""
+
     async def command(*argv: str) -> bytes:
         status, output, _stderr = await session._run_local(list(argv), 5)
         if status:
@@ -227,6 +229,8 @@ async def verify_gui_defaults(
         )
 
     await wait("a portal notification on the local desktop bus", portal_notified)
+    if not windows:
+        return state["bus"]
     await point("portal_dialog", click=True)
 
     async def portal_dialog_open() -> bool:
