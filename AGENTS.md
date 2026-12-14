@@ -209,7 +209,9 @@ aliases.
   Its same systemd-backed target covers ordinary cleanup and persistent
   linger consent, disconnect/resume identity, and application-exit cleanup.
   An operator-shaped persistent case resumes a lightweight probe of Zed's
-  agent-notification windows under a real local window manager.
+  agent-notification windows under a real local window manager. Every
+  lifecycle case runs over both transports (`CASE@ssh`, `CASE@quic`), and a
+  `quic` case covers the listener's refusals and protections.
 - Live tests are autonomous Podman runs that work on any host with rootless
   Podman. Never depend on software installed on the operator's machine. To
   cover a third-party application, reproduce its relevant public protocol flow

@@ -78,9 +78,10 @@ elsewindow -- xterm
 elsewindow --encoding-profile rgb -- xterm
 ```
 
-An alias is validated exactly like its option; an invalid value, including an
-empty one, is an error that names the variable. A set alias is never treated as
-absent.
+An alias is validated exactly like its option, while the command line is
+parsed: an invalid value, including an empty one, is an error that names the
+variable and the reason. A set alias is never treated as absent. `--help` also
+describes the alias rule.
 
 - `ELSEWINDOW_PERSISTENT` accepts `true`, `yes`, or `1` and `false`, `no`, or
   `0`. `--persistent` and `--no-persistent` override it.
@@ -89,11 +90,13 @@ absent.
   the whole alias instead of adding to it.
 - `ELSEWINDOW_QUIC_BIND` holds one or more `--quic-bind` addresses separated
   by commas. Any `--quic-bind` option replaces the whole alias.
-- The SSH authority is replaced as a whole: if any of `--ssh-alias`, `--host`,
-  `--user`, or `--port` is given, all four aliases are ignored.
-- `--diagnose` and `--prepare-xpra` ignore aliased authorities and application
-  variables, so a globally exported session alias does not block them. They
-  still use `ELSEWINDOW_XPRA_VENV`.
+- The remote host is replaced as a whole: if any of `--ssh-alias`, `--host`,
+  `--user`, `--port`, `--quic-host`, or `--quic-bind` is given, the aliases of
+  all six are ignored, so an exported QUIC host or address for one host never
+  applies to another.
+- `--diagnose` and `--prepare-xpra` do not read the aliases of those six
+  options or `ELSEWINDOW_ENV`, so an exported session alias, even an invalid
+  one, does not block them. They still use `ELSEWINDOW_XPRA_VENV`.
 
 The repository launcher supplies its checkout's Xpra environment as
 `ELSEWINDOW_XPRA_VENV` only when that variable is unset.
@@ -199,7 +202,9 @@ elsewindow --host host.example --user desktop-user --port 2222 -- xterm
 ```
 
 Both forms perform one deliberate authentication and use only channels backed
-by the owned master. They never reconnect automatically after master loss.
+by the owned master; only the opt-in [QUIC transport](#data-transport) carries
+the Xpra data stream outside it. They never reconnect automatically after
+master loss.
 See the [security model](security.md) for the fixed SSH isolation policy.
 
 ## Profiles And Clipboard
@@ -273,9 +278,9 @@ peers. The default is bidirectional `both`.
 | `to-server` | Local client to remote server only. |
 | `both` | Bidirectional. |
 
-Clipboard contents cross the owned SSH mux as Xpra protocol data; no
-forwarding socket is opened. Use a narrower policy when data must not cross
-that trust boundary. See the [security model](security.md) and
+Clipboard contents cross the owned SSH mux as Xpra protocol data, or the TLS
+QUIC connection with `--transport=quic`; no forwarding socket is opened. Use a
+narrower policy when data must not cross that trust boundary. See the [security model](security.md) and
 [clipboard logging](#log-level) before debugging with sensitive data.
 
 ```bash
@@ -313,6 +318,7 @@ Both hosts need Python `aioquic` 1.2 or newer, from the Debian/Ubuntu
 `python3-aioquic` package, which the
 [Xpra installer](getting-started.md) installs. Elsewindow checks both hosts
 before starting the server and names the package when it is missing.
+`--diagnose` reports local support as `optional-local-quic`.
 
 Each new QUIC session starts its own listener on the remote host:
 
@@ -320,39 +326,54 @@ Each new QUIC session starts its own listener on the remote host:
   `14600-14615` by default, so the range can be opened in a firewall in
   advance. The value is `PORT` or `FIRST-LAST` within 1025-32767, below the
   Linux ephemeral port range, with at most 64 ports. Port 14500, used by the
-  system Xpra service, is refused. Ports that are already bound are skipped,
-  and a port lost to a concurrent process is retried with the next one.
-  Concurrent sessions therefore use different ports. When no port of the range
-  can be bound, the session fails with `quic_ports_exhausted`.
+  system Xpra service, is refused. Ports that are already bound are skipped.
+  When a port is taken by another socket between that check and the bind, the
+  next port is tried; concurrent sessions therefore use different ports. When
+  every port of the range is in use, the session fails with
+  `quic_ports_exhausted`. Any other bind failure is not retried and fails with
+  `quic_listener_failed` and the server's diagnostic.
 - **Addresses.** By default the listener accepts every IPv4 and IPv6 address of
   the remote host: one dual-stack `[::]` socket, separate `0.0.0.0` and `[::]`
   sockets when the host sets `net.ipv6.bindv6only=1`, or `0.0.0.0` alone when
   the host has no IPv6. Repeat `--quic-bind ADDRESS` to listen only on literal
-  addresses instead; all of them use the same port.
-- **Client host.** The client connects to `--quic-host` when it is given,
-  otherwise to the `--host` value, or to the `HostName` that OpenSSH resolves
-  for `--ssh-alias` (`ssh -G`, which does not connect). An alias that uses
-  `ProxyJump` or `ProxyCommand` reaches its host through another machine, so it
-  requires `--quic-host`; otherwise the session fails with
-  `quic_host_required`.
+  addresses instead; all of them use the same port. Up to 8 unicast addresses
+  without an IPv6 scope are accepted, each once. Before the server starts, the
+  remote host must be able to listen on each of them, and no wildcard may cover
+  another one (`[::]` covers IPv4 too unless `bindv6only=1`); otherwise the
+  session fails with `quic_bind_unavailable`.
+- **Client host.** The client connects to `--quic-host` when it is given.
+  Otherwise it connects to the `HostName` that OpenSSH resolves for the SSH
+  target (`ssh -G`, which does not connect), for `--ssh-alias` and `--host`
+  alike, because OpenSSH configuration applies to both. A target that OpenSSH
+  reaches through `ProxyJump` or `ProxyCommand`, or whose `HostName` is not a
+  plain unscoped address or name, requires `--quic-host`; otherwise the
+  session fails with `quic_host_required` before authenticating.
 
 The listener is protected in three ways:
 
 - **Pinned certificate.** The remote host generates a new ECDSA P-256 key and
   self-signed certificate for each listener; the key never leaves it. The
   client receives the certificate over the authenticated SSH master and
-  accepts only that certificate, for a fixed `.invalid` server name.
+  accepts only that certificate, for a fixed `.invalid` server name. Its
+  validity starts in 2000, so clock differences between the hosts never reject
+  it.
 - **One-time secret.** For each attach, the client generates a new 256-bit
   secret and sends it to the remote listener over the SSH master, never in a
-  command line. The listener removes it as soon as the client is attached or
-  the attach fails, and at the latest after 120 seconds. Without a pending
+  command line. A listener holds one pending secret: a newer attach to the
+  same persistent session replaces it, as Xpra's newest client replaces an
+  older one, so an attach cut off with its SSH connection never blocks the
+  next one. The secret is removed as soon as `xpra info` lists the new client
+  or the attach fails, and at the latest after two minutes. Without a pending
   secret, nobody can authenticate.
 - **No anonymous services.** The Xpra HTTP pages and info scripts are
   disabled on the QUIC port.
 
-Elsewindow verifies that the remote server listens on exactly the requested
-UDP sockets and on no TCP socket before it attaches. QUIC keepalive packets
-travel every 10 seconds, so an idle session is not closed.
+Before it attaches, Elsewindow requires the remote account's UDP sockets on the
+listener's port to be exactly the planned addresses; the verified server
+command binds no TCP port. QUIC keepalive packets travel every 10 seconds, so
+an idle session is not closed. Waiting for the attach to be listed uses
+`--ready-timeout`, `--probe-timeout` for each `xpra info` query, and
+`--poll-interval` between queries.
 
 QUIC needs UDP from the client to the selected remote port, through every
 firewall and NAT between the hosts. If the client cannot complete the QUIC
@@ -369,6 +390,12 @@ profile, the remote Xpra server's memory grows until the system ends it. Use
 `--transport=ssh` for such workloads until the maintained fork bounds these
 writes.
 
+**Known limitation: WebTransport requests.** The listener also accepts
+WebTransport requests, which the maintained fork handles incorrectly: such a
+request from an unauthenticated peer raises errors in the server and has been
+seen to crash it. See the [security model](security.md#quic-transport) and
+restrict who can reach the port.
+
 `--quic-ports`, `--quic-bind`, and `--quic-host` are validated with
 `--transport=ssh` too, but are not used then, so globally exported aliases do
 not get in the way of SSH sessions.
@@ -376,14 +403,19 @@ not get in the way of SSH sessions.
 A [persistent](#persistent) session keeps the transport it was started with:
 
 - A session started with `--transport=quic` keeps its listener, port and
-  certificate until the application exits. Resume it with either transport;
-  each QUIC attach gets a new one-time secret, and the certificate must match
-  the one recorded when the session started. The QUIC ports and addresses of a
-  resumed session are those it was started with.
+  certificate until the application exits, also while no client is attached.
+  Resume it with either transport; each QUIC attach gets a new one-time secret,
+  and the certificate must match the one recorded when the session started.
+  The QUIC ports and addresses of a resumed session are those it was started
+  with: Elsewindow warns when `--quic-bind` or `--quic-ports` differ, and when
+  an SSH attach leaves the listener open.
 - A session started with `--transport=ssh` has no listener and cannot gain
   one, so resuming it with `--transport=quic` fails with
   `quic_transport_mismatch`. Resume it with `--transport=ssh`, or exit the
   application first.
+- When a new service cannot bring its listener up, the client reports
+  `quic_ports_exhausted` or `quic_listener_failed`, as for an ordinary
+  session.
 
 See the [security model](security.md#quic-transport) for the exposed network
 surface.

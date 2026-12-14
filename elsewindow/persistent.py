@@ -16,6 +16,7 @@ from typing import Any
 from ssh_wrapper.errors import SSHError
 
 from . import _persistent_agent as agent
+from . import quic
 from .journal import DEFAULT_LOG_LEVEL, PRIORITIES, Journal, remote_source
 
 MuxCommand = Callable[[str, float], Awaitable[tuple[int, bytes, bytes]]]
@@ -135,6 +136,8 @@ class PersistentSession:
         )
         self.record: dict[str, Any] = {}
         self.identity: dict[str, str] = {}
+        # Why the service ended before its QUIC listener was up, if known.
+        self.outcome: str | None = None
         self._prepared = False
 
     def command(self, action: str, request: dict[str, Any]) -> str:
@@ -343,8 +346,12 @@ class PersistentSession:
                 )
             )
             # A new QUIC service may retry ports, so its server is fixed only
-            # once its display is published.
-            or self.record.get("display") is not None
+            # once its display is published; an SSH-only server never changes.
+            or bool(self.record)
+            and (
+                self.record.get("display") is not None
+                or self.record.get("transport", "ssh") == "ssh"
+            )
             and self.record.get("argv_sha256") != result.get("argv_sha256")
         ):
             raise SSHError(
@@ -357,6 +364,8 @@ class PersistentSession:
             "status", {name: self.record[name] for name in ("key", "token")}
         )
         if result.get("ended") is True:
+            outcome = result.get("outcome")
+            self.outcome = outcome if outcome in quic.OUTCOMES else None
             return False
         if result.get("ended") is not False:
             raise SSHError(

@@ -45,12 +45,20 @@ ANY_IPV6 = "::"
 SERVER_NAME = "quic.elsewindow.invalid"
 # aioquic closes a connection after 60 s without packets and sends no keepalive.
 PING_INTERVAL = 10
-# Xpra's public exit status when a listener cannot be created.
+# Xpra's public exit status when a listener cannot be created, for any reason.
 SOCKET_CREATION_ERROR = 22
+# The remote relay's status when every candidate port was taken by another socket.
+PORTS_EXHAUSTED = 75
+# Outcomes a persistent service records when it ends before its listener is up.
+OUTCOMES = frozenset({"quic_ports_exhausted", "quic_listener_failed"})
 MINIMUM_AIOQUIC = (1, 2)
 SECRET_BYTES = 32
-# The one-time secret only has to outlive one QUIC handshake and authentication.
-SECRET_LIFETIME = 120.0
+# Seconds a pending one-time secret may exist: one QUIC handshake and
+# authentication. The owning remote process removes an older one.
+ATTACH_WINDOW = 120.0
+# Trust comes from pinning, not from dates: never let clock skew between the
+# hosts reject the pinned certificate.
+CERTIFICATE_NOT_BEFORE = datetime.datetime(2000, 1, 1, tzinfo=datetime.UTC)
 CERTIFICATE_DAYS = 3650
 MATERIAL_ROOT = "elsewindow-quic"
 CERTIFICATE_NAME = "cert.pem"
@@ -76,6 +84,9 @@ CLIENT_OPTION_NAMES = (
     "--password-file",
     "--pings",
 )
+# The environment of every Xpra process drops these: the reviewed transport is
+# one reliable stream with Xpra's defaults.
+XPRA_QUIC_VARIABLES = ("XPRA_QUIC_", "XPRA_MAX_DATAGRAM_FRAME_SIZE")
 # Run by the local Xpra environment's Python; prints the aioquic version.
 LOCAL_PROBE = "import aioquic, cryptography; print(aioquic.__version__)"
 # Xpra client exit statuses that end an attach before it is confirmed.
@@ -91,7 +102,9 @@ CLIENT_FAILURES = {
 def parse_ports(value: str) -> tuple[int, ...]:
     """Return the ordered UDP ports of ``PORT`` or ``FIRST-LAST``."""
     first, separator, last = value.partition("-")
-    if not first.isdigit() or (separator and not last.isdigit()):
+    if re.fullmatch(r"[0-9]+", first) is None or (
+        separator and re.fullmatch(r"[0-9]+", last) is None
+    ):
         raise ValueError("QUIC ports must be PORT or FIRST-LAST")
     start, end = int(first), int(last if separator else first)
     if not MIN_PORT <= start <= end <= MAX_PORT:
@@ -111,7 +124,12 @@ def parse_ports(value: str) -> tuple[int, ...]:
 
 
 def format_ports(ports: tuple[int, ...]) -> str:
-    return str(ports[0]) if len(ports) == 1 else f"{ports[0]}-{ports[-1]}"
+    """Render ports as the PORT or FIRST-LAST range they came from, or a list."""
+    if len(ports) == 1:
+        return str(ports[0])
+    if list(ports) == list(range(ports[0], ports[-1] + 1)):
+        return f"{ports[0]}-{ports[-1]}"
+    return ", ".join(str(port) for port in ports)
 
 
 def parse_binds(values: Iterable[str]) -> tuple[str, ...]:
@@ -136,6 +154,25 @@ def parse_binds(values: Iterable[str]) -> tuple[str, ...]:
     return tuple(selected)
 
 
+def bind_conflict(binds: tuple[str, ...], bindv6only: bool) -> str | None:
+    """Name two addresses that cannot listen on one port together, if any.
+
+    A wildcard address takes the port for its whole family, and a dual-stack
+    ``::`` (``bindv6only=0``) takes it for IPv4 too.
+    """
+    for wildcard in (ANY_IPV4, ANY_IPV6):
+        if wildcard not in binds:
+            continue
+        family = ipaddress.ip_address(wildcard).version
+        for address in binds:
+            version = ipaddress.ip_address(address).version
+            if address != wildcard and (
+                version == family or wildcard == ANY_IPV6 and not bindv6only
+            ):
+                return f"{_host(wildcard)} and {_host(address)}"
+    return None
+
+
 def bind_plan(
     explicit: tuple[str, ...], ipv6: bool, bindv6only: bool
 ) -> tuple[str, ...]:
@@ -151,6 +188,11 @@ def bind_plan(
 
 def _host(address: str) -> str:
     return f"[{address}]" if ":" in address else address
+
+
+def material_name(directory: str | Path) -> bool:
+    """Whether a path names one material directory in its owned root."""
+    return IDENTITY.fullmatch(Path(directory).name) is not None
 
 
 def material_directory(runtime: str, identity: str) -> str:
@@ -198,6 +240,18 @@ def attempts(
         if port in (busy_udp_ports() if busy is None else busy):
             continue
         yield port, [*server, *server_options(binds, port, request["directory"])]
+
+
+def lost_port(status: int | None, port: int, busy: set[int] | None = None) -> bool:
+    """Whether Xpra failed only because another socket took its port.
+
+    Xpra reports every listener failure with the same status. Retry with the
+    next port only when the port is now bound by someone else; any other cause,
+    such as an address the host lacks, must not walk the whole range.
+    """
+    return status == SOCKET_CREATION_ERROR and port in (
+        busy_udp_ports() if busy is None else busy
+    )
 
 
 def certificate_sha256(pem: str) -> str:
@@ -250,9 +304,9 @@ def runtime_root() -> Path:
     return _owned_directory(runtime)
 
 
-def _proc_entries(proc: Path, protocol: str) -> Iterator[tuple[str, int, int]]:
-    """Yield each socket's local address, port and owner from the kernel tables."""
-    for family in (protocol, f"{protocol}6"):
+def _udp_entries(proc: Path) -> Iterator[tuple[str, int, int]]:
+    """Yield each UDP socket's local address, port and owner from the kernel."""
+    for family in ("udp", "udp6"):
         try:
             lines = (proc / "net" / family).read_text().splitlines()[1:]
         except FileNotFoundError:
@@ -275,11 +329,11 @@ def _proc_entries(proc: Path, protocol: str) -> Iterator[tuple[str, int, int]]:
 
 
 def busy_udp_ports(proc: Path = Path("/proc")) -> set[int]:
-    return {port for _address, port, _uid in _proc_entries(proc, "udp")}
+    return {port for _address, port, _uid in _udp_entries(proc)}
 
 
-def udp_sockets(port: int | None, proc: Path = Path("/proc")) -> list[list[Any]]:
-    """Return this account's bound UDP sockets, on one port or on every port.
+def udp_sockets(port: int, proc: Path = Path("/proc")) -> list[list[Any]]:
+    """Return this account's bound UDP sockets on one port.
 
     The hardened Xpra server is not dumpable, so its descriptors cannot be read;
     the kernel's socket tables still name each socket's owner.
@@ -287,13 +341,26 @@ def udp_sockets(port: int | None, proc: Path = Path("/proc")) -> list[list[Any]]
     uid = os.getuid()
     return sorted(
         [address, bound]
-        for address, bound, owner in _proc_entries(proc, "udp")
-        if owner == uid and port in {None, bound}
+        for address, bound, owner in _udp_entries(proc)
+        if owner == uid and bound == port
     )
 
 
-def host_facts(proc: Path = Path("/proc")) -> dict[str, Any]:
-    """Report QUIC prerequisites and address facts of the remote host."""
+def unusable_binds(binds: Iterable[str]) -> list[str]:
+    """Return the literal addresses this host cannot listen on at all."""
+    unusable = []
+    for address in binds:
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as trial:
+                trial.bind((address, 0))
+        except OSError:
+            unusable.append(address)
+    return unusable
+
+
+def host_facts(proc: Path = Path("/proc"), binds: Iterable[str] = ()) -> dict[str, Any]:
+    """Report QUIC prerequisites, address facts, and unusable explicit binds."""
     facts: dict[str, Any] = {"aioquic": None, "cryptography": False}
     try:
         import aioquic  # type: ignore[import-not-found, unused-ignore]
@@ -323,6 +390,7 @@ def host_facts(proc: Path = Path("/proc")) -> dict[str, Any]:
         bindv6only=bindv6only,
         runtime=str(runtime),
         busy=sorted(busy_udp_ports(proc)),
+        unusable=unusable_binds(binds),
     )
     return facts
 
@@ -364,11 +432,21 @@ def prune_material(runtime: Path, proc: Path = Path("/proc")) -> None:
             continue
         try:
             _owned_directory(directory)
+        except FileNotFoundError:
+            continue  # its owner removed it meanwhile
+        except PermissionError:
+            continue  # not owned material: never touch it
+        try:
             pid, start = (directory / OWNER_NAME).read_text().split()
             alive = process_start(int(pid), proc) == start
+        except FileNotFoundError:
+            # Not complete yet while its owner is still writing it.
+            try:
+                alive = time.time() - directory.lstat().st_mtime < ATTACH_WINDOW
+            except FileNotFoundError:
+                continue
         except (OSError, ValueError):
-            # Material is complete only once its owner is recorded.
-            alive = time.time() - directory.lstat().st_mtime < SECRET_LIFETIME
+            alive = False
         if not alive:
             remove_material(directory)
 
@@ -418,7 +496,7 @@ def create_material(directory: Path) -> str:
         .issuer_name(name)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_before(CERTIFICATE_NOT_BEFORE)
         .not_valid_after(now + datetime.timedelta(days=CERTIFICATE_DAYS))
         .add_extension(x509.SubjectAlternativeName([x509.DNSName(SERVER_NAME)]), False)
         # The pinned certificate is its own and only trust anchor.
@@ -455,10 +533,20 @@ def read_certificate(directory: Path) -> str:
     return data.decode("ascii")
 
 
-def write_secret(directory: Path, secret: bytes) -> None:
-    """Atomically replace the one-time secret; it never appears in argv."""
+def _valid_secret(secret: bytes) -> bytes:
     if re.fullmatch(rb"[a-f0-9]{%d}" % (SECRET_BYTES * 2), secret) is None:
         raise ValueError("invalid QUIC secret")
+    return secret
+
+
+def write_secret(directory: Path, secret: bytes) -> None:
+    """Publish this attach's one-time secret, replacing any pending one.
+
+    The secret never appears in argv and is published complete by a rename.
+    The newest attach wins, as Xpra's newest client replaces an older one: an
+    attach that lost its SSH master can never block the next one.
+    """
+    _valid_secret(secret)
     _owned_directory(directory)
     temporary = directory / f".{SECRET_NAME}-{os.getpid()}"
     with contextlib.suppress(FileNotFoundError):
@@ -471,16 +559,30 @@ def write_secret(directory: Path, secret: bytes) -> None:
             temporary.unlink()
 
 
-def remove_secret(directory: Path) -> None:
+def remove_secret(directory: Path, secret: bytes | None = None) -> None:
+    """Remove the pending secret, only if it is this attach's own when given."""
+    path = directory / SECRET_NAME
     with contextlib.suppress(FileNotFoundError):
-        (directory / SECRET_NAME).unlink()
+        if secret is not None:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            with os.fdopen(descriptor, "rb") as stream:
+                if stream.read(SECRET_BYTES * 2 + 1) != _valid_secret(secret):
+                    return
+        path.unlink()
 
 
-def expire_secret(directory: Path, lifetime: float = SECRET_LIFETIME) -> None:
+def expire_secret(directory: Path, lifetime: float = ATTACH_WINDOW) -> None:
     """Let the owning remote process drop a secret whose attach never finished."""
     with contextlib.suppress(FileNotFoundError):
         if time.time() - (directory / SECRET_NAME).lstat().st_mtime > lifetime:
             remove_secret(directory)
+
+
+def _material(value: str) -> Path:
+    material = Path(value)
+    if material.parent != runtime_root() / MATERIAL_ROOT or not material_name(material):
+        raise ValueError("invalid QUIC material location")
+    return _owned_directory(material)
 
 
 def main(arguments: list[str]) -> int:
@@ -488,28 +590,34 @@ def main(arguments: list[str]) -> int:
     try:
         action, *values = arguments
         result: dict[str, Any]
-        if action == "facts" and not values:
-            result = host_facts()
+        if action == "facts" and len(values) <= 1:
+            binds = json.loads(values[0]) if values else []
+            if not isinstance(binds, list) or list(parse_binds(binds)) != binds:
+                raise ValueError("invalid QUIC binds")
+            result = host_facts(binds=binds)
         elif action == "inspect" and len(values) == 2:
             directory, port = values
-            material = Path(directory)
-            if material.parent != runtime_root() / MATERIAL_ROOT:
-                raise ValueError("invalid QUIC material location")
-            if not port.isdigit():
+            if re.fullmatch(r"[0-9]+", port) is None:
                 raise ValueError("invalid QUIC port")
             result = {
                 "udp": udp_sockets(int(port)),
-                "certificate": read_certificate(_owned_directory(material)),
+                "certificate": read_certificate(_material(directory)),
             }
-        elif action in {"secret-write", "secret-remove"} and len(values) == 1:
-            material = Path(values[0])
-            if material.parent != runtime_root() / MATERIAL_ROOT:
-                raise ValueError("invalid QUIC material location")
-            if action == "secret-write":
-                write_secret(material, sys.stdin.buffer.read(SECRET_BYTES * 2 + 1))
-            else:
-                remove_secret(material)
+        elif action == "secret-write" and len(values) == 1:
+            material = _material(values[0])
+            secret = sys.stdin.buffer.read(SECRET_BYTES * 2 + 1)
+            write_secret(material, secret)
             result = {}
+        elif action == "secret-remove" and len(values) == 1:
+            secret = sys.stdin.buffer.read(SECRET_BYTES * 2 + 1)
+            result = {}
+            try:
+                material = _material(values[0])
+            except FileNotFoundError:
+                # The stopped server already removed its material and secret.
+                material = None
+            if material is not None:
+                remove_secret(material, secret)
         else:
             raise ValueError("invalid QUIC operation")
     except (OSError, ValueError, UnicodeDecodeError):

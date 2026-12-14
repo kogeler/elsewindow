@@ -18,11 +18,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from ssh_wrapper.connection import ConnectionSpec
 from ssh_wrapper.errors import SSHError
 
 import elsewindow.session as session_module
-from elsewindow.config import DEFAULT_CLIPBOARD_POLICY, XpraConfig
 from elsewindow.desktop import application_argv
 from elsewindow.journal import xpra_environment
 from elsewindow.live_config import (
@@ -38,6 +36,7 @@ from elsewindow.live_config import (
 )
 from elsewindow.session import XpraSession, build_xpra_command_argv
 from tests.live_xpra_e2e import verify_no_remote_tcp_listener
+from tests.session_fixtures import session_config as _config
 
 
 @pytest.mark.asyncio
@@ -56,31 +55,6 @@ async def test_live_listener_failure_identifies_unexpected_ports() -> None:
 
     with pytest.raises(RuntimeError, match=r"127\.0\.0\.1:5353"):
         await verify_no_remote_tcp_listener(Session(), 22)
-
-
-def _config(
-    tmp_path: Path,
-) -> XpraConfig:
-    executable = tmp_path / "executable"
-    executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    executable.chmod(0o755)
-    return XpraConfig(
-        connection=ConnectionSpec.from_alias("workstation"),
-        application=("spotify", "--profile", "value with spaces", "semi;colon"),
-        encoding_profile=DEFAULT_ENCODING_PROFILE,
-        network_profile=load_network_profiles()[0],
-        clipboard=DEFAULT_CLIPBOARD_POLICY,
-        connect_timeout=2,
-        ready_timeout=0.2,
-        probe_timeout=0.1,
-        poll_interval=0.01,
-        heartbeat_interval=0.05,
-        lease_timeout=0.2,
-        grace_timeout=0.05,
-        ssh_path=executable,
-        false_path=executable,
-        xpra_path=executable,
-    )
 
 
 def _native_video_profile() -> str:
@@ -781,6 +755,8 @@ class _WaitProcess:
         ((23, 1), (0, 0), (0, 1), None),
         ((0, 1), (23, 0), (0, 1), "remote Xpra exited"),
         ((0, 1), (0, 1), (255, 0), "SSH master was lost"),
+        # A QUIC client leaves normally when master loss stops the server.
+        ((0, 0), (0, 1), (255, 0), "SSH master was lost"),
     ],
 )
 async def test_first_lifecycle_exit_controls_result(

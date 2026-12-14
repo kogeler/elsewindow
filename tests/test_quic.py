@@ -166,6 +166,9 @@ def runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def test_material_is_private_pinned_and_accepted_by_aioquic(runtime: Path) -> None:
     directory = runtime / quic.MATERIAL_ROOT / ("a" * 32)
     digest = quic.create_material(directory)
+    loaded = x509.load_pem_x509_certificate(quic.read_certificate(directory).encode())
+    # Clock skew between the hosts never makes the pinned certificate invalid.
+    assert loaded.not_valid_before_utc == quic.CERTIFICATE_NOT_BEFORE
     assert stat.S_IMODE(directory.parent.stat().st_mode) == 0o700
     assert stat.S_IMODE(directory.stat().st_mode) == 0o700
     for name in (quic.KEY_NAME, quic.CERTIFICATE_NAME):
@@ -204,38 +207,80 @@ def test_material_of_a_dead_owner_is_pruned_and_a_live_one_kept(
     unrecorded.mkdir(mode=0o700)
     stale = root / ("4" * 32)
     stale.mkdir(mode=0o700)
-    old = time.time() - quic.SECRET_LIFETIME - 1
+    old = time.time() - quic.ATTACH_WINDOW - 1
     os.utime(stale, (old, old))
     unrelated = root / "not-material"
     unrelated.mkdir(mode=0o700)
+    # Material whose ownership check fails is never touched.
+    unsafe = root / ("5" * 32)
+    unsafe.mkdir(mode=0o755)
+    (unsafe / quic.OWNER_NAME).write_text("1 0\n")
     quic.prune_material(runtime)
     assert live.is_dir() and unrecorded.is_dir() and unrelated.is_dir()
+    assert (unsafe / quic.OWNER_NAME).exists()
     assert not dead.exists() and not stale.exists()
     quic.prune_material(runtime / "missing")
 
 
-def test_secret_is_atomic_bounded_and_expires(runtime: Path) -> None:
+def test_the_newest_secret_is_published_whole_and_removed_only_by_its_owner(
+    runtime: Path,
+) -> None:
     directory = runtime / quic.MATERIAL_ROOT / ("b" * 32)
     directory.mkdir(parents=True, mode=0o700)
-    secret = b"c" * 64
-    quic.write_secret(directory, secret)
+    first, second = b"c" * 64, b"d" * 64
+    quic.write_secret(directory, first)
     path = directory / quic.SECRET_NAME
-    assert path.read_bytes() == secret
+    assert path.read_bytes() == first
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    quic.write_secret(directory, b"d" * 64)
-    assert path.read_bytes() == b"d" * 64
+    # A newer attach replaces a pending secret, even one whose attach lost
+    # its SSH master and can no longer remove it.
+    quic.write_secret(directory, second)
+    assert path.read_bytes() == second
     for invalid in (b"", b"c" * 63, b"C" * 64, b"c" * 65):
         with pytest.raises(ValueError):
             quic.write_secret(directory, invalid)
     assert sorted(item.name for item in directory.iterdir()) == [quic.SECRET_NAME]
+    # The replaced attach's cleanup leaves the newer secret alone.
+    quic.remove_secret(directory, first)
+    assert path.read_bytes() == second
+    quic.remove_secret(directory, second)
+    assert not path.exists()
+    quic.write_secret(directory, first)
     quic.expire_secret(directory)
     assert path.exists()
-    old = time.time() - quic.SECRET_LIFETIME - 1
+    old = time.time() - quic.ATTACH_WINDOW - 1
     os.utime(path, (old, old))
     quic.expire_secret(directory)
     assert not path.exists()
     quic.expire_secret(directory)
     quic.remove_secret(directory)
+
+
+def test_address_rules() -> None:
+    assert quic.format_ports((14600,)) == "14600"
+    assert quic.format_ports((14600, 14601, 14602)) == "14600-14602"
+    assert quic.format_ports((14600, 14602)) == "14600, 14602"
+    with pytest.raises(ValueError):
+        quic.parse_ports("\u0661\u0664\u0666\u0660\u0660")
+    assert quic.bind_conflict(("0.0.0.0", "::"), bindv6only=False) == "[::] and 0.0.0.0"
+    assert quic.bind_conflict(("0.0.0.0", "::"), bindv6only=True) is None
+    assert quic.bind_conflict(("::", "192.0.2.1"), bindv6only=False)
+    assert quic.bind_conflict(("::", "192.0.2.1"), bindv6only=True) is None
+    assert quic.bind_conflict(("0.0.0.0", "192.0.2.1"), bindv6only=True)
+    assert quic.bind_conflict(("::", "2001:db8::1"), bindv6only=True)
+    assert quic.bind_conflict(("192.0.2.1", "2001:db8::1"), bindv6only=False) is None
+    assert quic.unusable_binds(["127.0.0.1"]) == []
+    assert quic.unusable_binds(["192.0.2.123"]) == ["192.0.2.123"]
+    assert quic.lost_port(quic.SOCKET_CREATION_ERROR, 14600, busy={14600})
+    assert not quic.lost_port(quic.SOCKET_CREATION_ERROR, 14600, busy=set())
+    assert not quic.lost_port(1, 14600, busy={14600})
+
+
+def test_xpra_environment_drops_quic_tuning(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XPRA_QUIC_DATAGRAM_PACKET_TYPES", "draw")
+    monkeypatch.setenv("XPRA_MAX_DATAGRAM_FRAME_SIZE", "1200")
+    environment = journal.xpra_environment("warning")
+    assert not any(name.startswith(quic.XPRA_QUIC_VARIABLES) for name in environment)
 
 
 def _proc(root: Path) -> Path:
@@ -271,13 +316,10 @@ def test_kernel_socket_tables_report_owned_listeners_and_busy_ports(
     proc = _proc(tmp_path / "proc")
     assert quic.busy_udp_ports(proc) == {0x3908, 0x3909, 0x390A, 0x35}
     assert quic.udp_sockets(0x3908, proc) == [["0.0.0.0", 0x3908], ["::", 0x3908]]
+    assert quic.udp_sockets(0x3909, proc) == [["2001:db8::1", 0x3909]]
     assert quic.udp_sockets(0x390A, proc) == []
-    assert quic.udp_sockets(None, proc) == [
-        ["0.0.0.0", 0x3908],
-        ["2001:db8::1", 0x3909],
-        ["::", 0x3908],
-    ]
-    facts = quic.host_facts(proc)
+    facts = quic.host_facts(proc, binds=["127.0.0.1", "192.0.2.123"])
+    assert facts["unusable"] == ["192.0.2.123"]
     assert facts["ipv6"] is socket.has_ipv6
     assert facts["bindv6only"] is True
     assert facts["runtime"] == str(runtime)
@@ -315,10 +357,18 @@ def test_remote_operations_are_confined_to_owned_material(
     assert status == 0 and facts["runtime"] == str(runtime)
     directory = runtime / quic.MATERIAL_ROOT / ("e" * 32)
     quic.create_material(directory)
+    assert _remote("secret-write", str(directory), data=b"e" * 64) == (0, {})
     assert _remote("secret-write", str(directory), data=b"f" * 64) == (0, {})
     assert (directory / quic.SECRET_NAME).read_bytes() == b"f" * 64
-    assert _remote("secret-remove", str(directory)) == (0, {})
+    assert _remote("secret-remove", str(directory), data=b"e" * 64) == (0, {})
+    assert (directory / quic.SECRET_NAME).exists()
+    assert _remote("secret-remove", str(directory), data=b"f" * 64) == (0, {})
     assert not (directory / quic.SECRET_NAME).exists()
+    # A stopped server's material is gone, and its secret with it.
+    gone = directory.parent / ("d" * 32)
+    assert _remote("secret-remove", str(gone), data=b"f" * 64) == (0, {})
+    status, facts = _remote("facts", json.dumps(["127.0.0.1", "192.0.2.123"]))
+    assert status == 0 and facts["unusable"] == ["192.0.2.123"]
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as bound:
         bound.bind(("127.0.0.1", 0))
         port = bound.getsockname()[1]
@@ -331,7 +381,11 @@ def test_remote_operations_are_confined_to_owned_material(
     outside = tmp_path / quic.MATERIAL_ROOT / ("e" * 32)
     failure = (1, {"error": "quic_operation_failed"})
     assert _remote("secret-write", str(outside), data=b"f" * 64) == failure
+    assert _remote("secret-remove", str(outside), data=b"f" * 64) == failure
     assert _remote("inspect", str(outside), "14600") == failure
     assert _remote("inspect", str(directory), "-1") == failure
+    assert _remote("inspect", str(directory.parent / ".."), "14600") == failure
+    assert _remote("facts", json.dumps(["host.example"])) == failure
+    assert _remote("facts", json.dumps(["0:0::0"])) == failure
     assert _remote("secret-write", str(directory), data=b"short") == failure
     assert _remote("unknown") == failure

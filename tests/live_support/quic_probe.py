@@ -5,8 +5,11 @@
 
 Run with the client's Xpra environment, which provides the system aioquic:
 ``quic_probe.py HOST PORT CAFILE SERVER_NAME``. It trusts only the pinned
-certificate, requests Xpra's HTTP info scripts, then opens a WebTransport
-session, and prints one JSON object describing every answer.
+certificate, requests every Xpra HTTP info script over HTTP/3, and prints one
+JSON object with each answer's status and the start of its body.
+
+It sends no WebTransport request: the maintained fork's WebTransport handling
+fails on such requests from unauthenticated peers, a documented limitation.
 """
 
 from __future__ import annotations
@@ -23,15 +26,25 @@ from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.events import ConnectionTerminated, QuicEvent, StreamReset
 
-SCRIPTS = ("/Info", "/Sessions", "/Displays", "/Status")
-MAX_DATAGRAM_FRAME_SIZE = 65536
+# Every script Xpra can serve: info, sessions, displays, status and menus.
+PATHS = (
+    "/Info",
+    "/Sessions",
+    "/Displays",
+    "/Status",
+    "/Menu",
+    "/MenuIcon",
+    "/DesktopMenu",
+    "/DesktopMenuIcon",
+)
 TIMEOUT = 5.0
+BODY_PREFIX = 64
 
 
 class Probe(QuicConnectionProtocol):
     def __init__(self, *arguments: Any, **options: Any) -> None:
         super().__init__(*arguments, **options)
-        self.http = H3Connection(self._quic, enable_webtransport=True)
+        self.http = H3Connection(self._quic)
         self.answers: dict[int, dict[str, Any]] = {}
         self.waiters: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self.closed: int | None = None
@@ -59,25 +72,31 @@ class Probe(QuicConnectionProtocol):
                 )
             elif isinstance(http_event, DataReceived):
                 answer = self.answers.setdefault(http_event.stream_id, {})
-                answer["body"] = answer.get("body", 0) + len(http_event.data)
+                body = answer.get("body", "") + http_event.data.decode(
+                    "utf-8", errors="replace"
+                )
+                answer["body"] = body[:BODY_PREFIX]
             else:
                 continue
-            if (
-                http_event.stream_ended
-                or "status" in answer
-                and answer["status"] != "200"
-            ):
+            if http_event.stream_ended:
                 self._finish(http_event.stream_id)
 
-    async def request(
-        self, headers: list[tuple[bytes, bytes]], *, end: bool
-    ) -> dict[str, Any]:
+    async def get(self, authority: bytes, path: str) -> dict[str, Any]:
         if self.closed is not None:
             return {"closed": self.closed}
         stream_id = self._quic.get_next_available_stream_id()
         waiter = asyncio.get_running_loop().create_future()
         self.waiters[stream_id] = waiter
-        self.http.send_headers(stream_id, headers, end_stream=end)
+        self.http.send_headers(
+            stream_id,
+            [
+                (b":method", b"GET"),
+                (b":scheme", b"https"),
+                (b":authority", authority),
+                (b":path", path.encode()),
+            ],
+            end_stream=True,
+        )
         self.transmit()
         try:
             return dict(await asyncio.wait_for(waiter, TIMEOUT))
@@ -86,13 +105,8 @@ class Probe(QuicConnectionProtocol):
 
 
 async def main(host: str, port: int, cafile: str, server_name: str) -> dict[str, Any]:
-    # WebTransport needs HTTP/3 datagrams, which need QUIC datagrams; without
-    # them the server refuses the HTTP/3 settings before any request.
     configuration = QuicConfiguration(
-        alpn_protocols=H3_ALPN,
-        is_client=True,
-        server_name=server_name,
-        max_datagram_frame_size=MAX_DATAGRAM_FRAME_SIZE,
+        alpn_protocols=H3_ALPN, is_client=True, server_name=server_name
     )
     configuration.load_verify_locations(cafile)
     authority = f"{server_name}:{port}".encode()
@@ -103,26 +117,8 @@ async def main(host: str, port: int, cafile: str, server_name: str) -> dict[str,
         assert isinstance(probe, Probe)
         await probe.wait_connected()
         report["connected"] = True
-        for path in SCRIPTS:
-            report[path] = await probe.request(
-                [
-                    (b":method", b"GET"),
-                    (b":scheme", b"https"),
-                    (b":authority", authority),
-                    (b":path", path.encode()),
-                ],
-                end=True,
-            )
-        report["webtransport"] = await probe.request(
-            [
-                (b":method", b"CONNECT"),
-                (b":protocol", b"webtransport"),
-                (b":scheme", b"https"),
-                (b":authority", authority),
-                (b":path", b"/"),
-            ],
-            end=False,
-        )
+        for path in PATHS:
+            report[path] = await probe.get(authority, path)
     return report
 
 

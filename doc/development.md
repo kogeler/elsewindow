@@ -198,35 +198,57 @@ remote application, so the same command over both transports would share one ID
 and mix the two cases' journal records.
 
 Client and target share the internal Podman network, so QUIC needs no
-published port. In each SSH case the remote Xpra server must own no UDP or TCP
-socket; in each QUIC case it must own exactly the planned UDP sockets on one
-port and no TCP socket, and every QUIC key, certificate and secret must be gone
-when the case ends. `detach@quic` gives its concurrent session a different
-port. `persistent@quic` resumes the QUIC-started service once over SSH, and
-`persistent@ssh` proves that a QUIC resume of an SSH-started service fails
-with `quic_transport_mismatch` without touching it.
+published port. Listener checks use `ss` on the target, independently of the
+product's own check. In each SSH case the remote account must own no UDP
+socket; in each QUIC case it must own exactly the planned addresses on the
+session's port and UDP sockets only within its port range. Only SSH may listen
+on TCP. Every QUIC key, certificate and secret must be gone when the case ends;
+when logind has already removed the account's runtime directory, as after an
+ordinary session without linger, the material is gone with it. `detach@quic`
+gives its concurrent session a different port. `persistent@quic` reconnects
+over QUIC after a client kill, which leaves the killed QUIC client listed on the
+server, and later resumes the QUIC-started service once over SSH; `persistent@ssh` proves
+that a QUIC resume of an SSH-started service fails with
+`quic_transport_mismatch` without touching it. Every session that must be
+refused runs under a deadline, so a regression fails the case instead of
+hanging the matrix.
 
-The QUIC cases skip the GUI-defaults exercise (input, cursor, modal dialog and
-notification checks) that the SSH cases run. Its burst of full repaints hits
-the [known QUIC limitation](cli.md#quic-listener): without send backpressure
-the remote server runs out of memory, so the step would only report that known
-defect. Restore it once the maintained fork bounds QUIC writes.
+The QUIC cases run the whole GUI-defaults exercise except the steps that open
+new dialog windows (the portal file chooser and the modal dialog). Their large
+repaints hit the [known QUIC limitation](cli.md#quic-listener): without send
+backpressure the remote server runs out of memory, so those steps would only
+report that known defect. Restore them once the maintained fork bounds QUIC
+writes.
 
-The `quic` case covers the listener's protections and refusals:
+The `quic` case covers the listener's protections and refusals. Its main
+session comes from the production parser with `--quic-host` set to the
+target's address and two explicit `--quic-bind` addresses:
 
 - an alias with `ProxyCommand` fails with `quic_host_required` before
   authenticating;
-- with a session attached, the one-time secret is already gone, and outsider
-  attaches with a foreign certificate or with the consumed secret are refused
-  while the session stays attached;
-- an HTTP/3 probe (`tests/live_support/quic_probe.py`) gets `404` from
-  Xpra's info scripts, and a WebTransport session is never accepted (Xpra
-  leaves it unanswered); the attached session keeps working afterwards;
-- the session survives 75 idle seconds, beyond aioquic's 60-second timeout;
+- the attached client's command line names the QUIC listener, and the one-time
+  secret is already gone on both hosts;
+- an outsider with a foreign certificate and a valid pending secret is refused
+  with Xpra's certificate status (19), and one with the consumed secret and the
+  pinned certificate with its authentication status (28), while the session
+  stays attached;
+- an HTTP/3 probe (`tests/live_support/quic_probe.py`) gets Xpra's `404 Path
+  not found` for every info and menu script name, so no script answers; it
+  sends no WebTransport request, which hits the
+  [known fork defect](security.md#quic-transport);
+- after the GUI settles, the session survives 70 idle seconds, beyond
+  aioquic's 60-second timeout, with no picture update in between;
 - a listener bound only to `127.0.0.1` is unreachable from the client and
-  fails with `quic_unreachable`, which also proves that an explicit
-  `--quic-bind` is the only listener;
-- ports held by an unrelated account fail with `quic_ports_exhausted`.
+  fails with `quic_unreachable`, which also proves that explicit binds are the
+  only listeners;
+- ports held by an unrelated account fail with `quic_ports_exhausted`;
+- `0.0.0.0` with `::` on a dual-stack host fails with `quic_bind_unavailable`
+  before the server starts.
+
+Unit tests alone cover what the topology cannot produce on demand: a port lost
+to another socket between the check and the bind, a non-port listener
+failure, a changed persistent certificate or listener, secret expiry,
+`bindv6only=1`, IPv6 client connections, and a missing aioquic.
 
 The full test builds and verifies the wheel, excludes package source from its
 payload, clean-installs the wheel as the disposable client user, and proves

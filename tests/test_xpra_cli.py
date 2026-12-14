@@ -86,6 +86,18 @@ def test_optional_diagnostics_warn_without_failing(
     assert "optional-remote-features: checked after SSH" in output.out
 
 
+def test_diagnose_reports_available_local_quic(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    launcher = tmp_path / "bin/xpra"
+    launcher.parent.mkdir()
+    python = launcher.with_name("python")
+    python.write_text("#!/bin/sh\necho 1.2.0\n", encoding="utf-8")
+    python.chmod(0o755)
+    cli._diagnose_quic(launcher)
+    assert "optional-local-quic: available (aioquic 1.2.0)" in capsys.readouterr().out
+
+
 def test_diagnose_reports_versions_resources_and_missing_commands(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -73,7 +73,11 @@ def xpra_environment(level: str) -> dict[str, str]:
     """Use the fork's public logging environment, never import Xpra internals."""
     if level not in LOG_LEVELS:
         raise ValueError("invalid log level")
-    environment = os.environ.copy()
+    environment = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith(quic.XPRA_QUIC_VARIABLES)
+    }
     # Frozen launchers must not pass their bundled native libraries to Xpra.
     if getattr(sys, "frozen", False):
         original = environment.pop("LD_LIBRARY_PATH_ORIG", "")
@@ -491,9 +495,15 @@ def remote_main(arguments: list[str], *, with_session_bus: bool = False) -> int:
         candidates: Any = ((0, argv),)
         if request is not None:
             material = Path(request["directory"])
-            quic.create_material(material)
+            try:
+                quic.create_material(material)
+            except (OSError, ImportError, ValueError):
+                message = "cannot create the remote QUIC certificate"
+                journal.emit(PRIORITIES["error"], message)
+                forwarding.feed(2, f"elsewindow: {message}\n".encode())
+                return 1
             candidates = quic.attempts(argv, request)
-        status = quic.SOCKET_CREATION_ERROR
+        status = quic.PORTS_EXHAUSTED
         for port, attempt in candidates:
             child = subprocess.Popen(
                 attempt,
@@ -507,20 +517,25 @@ def remote_main(arguments: list[str], *, with_session_bus: bool = False) -> int:
             for pipe in (child.stdout, child.stderr):
                 if pipe is not None:
                     pipe.close()
-            if (
-                request is None
-                or status != quic.SOCKET_CREATION_ERROR
-                or stopping_at is not None
-            ):
+            if request is None or stopping_at is not None:
                 break
+            if not quic.lost_port(status, port):
+                break
+            status = quic.PORTS_EXHAUSTED
             journal.emit(
                 PRIORITIES["warning"],
-                f"QUIC UDP port {port} could not be bound; trying the next port",
+                f"QUIC UDP port {port} was taken by another socket; trying the next port",
             )
-        else:
+        if request is not None and status == quic.PORTS_EXHAUSTED:
             journal.emit(
                 PRIORITIES["error"],
-                "quic_ports_exhausted: no QUIC UDP port in the selected range could be bound",
+                "quic_ports_exhausted: every QUIC UDP port of the range is in use",
+            )
+            return status
+        if request is not None and status == quic.SOCKET_CREATION_ERROR:
+            journal.emit(
+                PRIORITIES["error"],
+                "quic_listener_failed: Xpra could not create its QUIC listener",
             )
         journal.emit(
             PRIORITIES["error" if status else "info"],
@@ -537,8 +552,6 @@ def remote_main(arguments: list[str], *, with_session_bus: bool = False) -> int:
     ) as error:
         if isinstance(error, (JournalError, SessionBusError)):
             message = str(error)
-        elif child is None and material is not None:
-            message = "cannot create the remote QUIC certificate"
         else:
             message = "remote Xpra journal relay failed"
         journal.emit(PRIORITIES["error"], message)

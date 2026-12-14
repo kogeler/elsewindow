@@ -316,8 +316,8 @@ def run_authenticated_driver(
         if base == "persistent"
         else 2
         if base in {"detach", AGENT_CASE}
-        # The proxied alias fails before authenticating; three sessions do.
-        else 3
+        # The proxied alias fails before authenticating; four sessions do.
+        else 4
         if base == QUIC_CASE
         else 1
     )
@@ -606,9 +606,18 @@ def run_xpra_matrix(
             start_port_squatter(resources, target)
         try:
             evidence = run_authenticated_driver(resources, target, client, case)
-        finally:
+        except BaseException:
             if case == QUIC_CASE:
-                stop_port_squatter(resources, target)
+                # Never let cleanup hide the case's own failure.
+                try:
+                    stop_port_squatter(resources, target)
+                except LiveFailure as error:
+                    print(
+                        f"live: QUIC case cleanup also failed: {error}", file=sys.stderr
+                    )
+            raise
+        if case == QUIC_CASE:
+            stop_port_squatter(resources, target)
         verify_case_cleanup(resources, target, evidence, marker)
         verify_unrelated(resources, target)
         if case == QUIC_CASE:

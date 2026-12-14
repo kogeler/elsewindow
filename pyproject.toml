@@ -52,7 +52,8 @@ quality = [
     "ruff>=0.17.7",
 ]
 test = [
-    # Verifies the remote QUIC certificate exactly as the Xpra client does.
+    # Verifies the remote QUIC certificate with aioquic's own verifier; the
+    # lock starts at the oldest release the installer accepts.
     "aioquic>=1.2.0",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",

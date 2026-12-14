@@ -26,6 +26,7 @@ DEFAULT_POLL_INTERVAL = 1.0
 DEFAULT_HEARTBEAT_INTERVAL = 10.0
 DEFAULT_LEASE_TIMEOUT = 45.0
 DEFAULT_GRACE_TIMEOUT = 5.0
+MIN_TIMEOUT = 0.1
 MAX_TIMEOUT = 900.0
 MAX_APPLICATION_ARGUMENTS = 256
 MAX_APPLICATION_BYTES = 16 * 1024
@@ -37,7 +38,7 @@ SUPPORTED_ENCODING_PROFILES = live_config.encoding_profile_names()
 SUPPORTED_NETWORK_PROFILES = live_config.network_profile_names()
 
 
-def _bounded_float(name: str, value: float, minimum: float = 0.1) -> float:
+def _bounded_float(name: str, value: float, minimum: float = MIN_TIMEOUT) -> float:
     if not math.isfinite(value) or not minimum <= value <= MAX_TIMEOUT:
         raise SSHError(
             "invalid_configuration",
@@ -168,8 +169,14 @@ class XpraConfig:
         # QUIC settings are validated even for SSH, where they stay unused, so
         # globally exported aliases fail early instead of on a later switch.
         try:
-            quic_ports = quic.parse_ports(args.quic_ports)
+            quic_ports = (
+                args.quic_ports
+                if isinstance(args.quic_ports, tuple)
+                else quic.parse_ports(args.quic_ports)
+            )
             quic_binds = quic.parse_binds(args.quic_bind or ())
+            if args.quic_host is not None and "%" in args.quic_host:
+                raise ValueError("a scoped IPv6 address cannot be reached over QUIC")
             quic_host = (
                 None if args.quic_host is None else validate_ssh_host(args.quic_host)
             )

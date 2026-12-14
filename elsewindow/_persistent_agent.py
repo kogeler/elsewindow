@@ -46,9 +46,11 @@ from elsewindow.journal import (
 from elsewindow.log_transport import LOG_PROTOCOL
 from elsewindow.session_bus import OwnedSessionBus, SessionBusError
 
-# Schema 2 records the transport; schema 1 records were created over SSH.
-SCHEMA = 2
-SCHEMAS = frozenset({1, SCHEMA})
+# Schema 2 records a QUIC listener. SSH-only services keep schema 1, which
+# every earlier release can still read and resume.
+SCHEMA = 1
+QUIC_SCHEMA = 2
+SCHEMAS = frozenset({SCHEMA, QUIC_SCHEMA})
 MAX_BYTES = 128 * 1024
 COMMAND_TIMEOUT = 15
 LOADER = REMOTE_LOADER
@@ -330,6 +332,38 @@ def write_record(root: Path, record: dict[str, Any]) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def read_outcome(root: Path, key: str, token: str) -> str | None:
+    """Return why this service ended before its listener was up, if it did."""
+    try:
+        descriptor = os.open(
+            root / f"{key}.outcome", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+        )
+    except FileNotFoundError:
+        return None
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            return None
+        value = json.loads(stream.read(MAX_BYTES))
+    outcome = value.get("outcome") if isinstance(value, dict) else None
+    if value.get("token") != token or outcome not in quic.OUTCOMES:
+        return None
+    return str(outcome)
+
+
+def write_outcome(root: Path, key: str, token: str, outcome: str) -> None:
+    with tempfile.NamedTemporaryFile(
+        dir=root, prefix=".outcome-", delete=False
+    ) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(json.dumps({"token": token, "outcome": outcome}).encode())
+            stream.flush()
+            os.replace(temporary, root / f"{key}.outcome")
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 def unit_name(key: str) -> str:
     return f"elsewindow-{key}.service"
 
@@ -552,8 +586,9 @@ def ensure(request: dict[str, Any], source: str) -> dict[str, Any]:
                 "persistent_busy",
                 "the previous persistent service is still stopping; retry shortly",
             )
+        (root / f"{key}.outcome").unlink(missing_ok=True)
         record = {
-            "schema": SCHEMA,
+            "schema": SCHEMA if listener is None else QUIC_SCHEMA,
             "key": key,
             "token": secrets.token_hex(16),
             "application": application,
@@ -628,7 +663,8 @@ def status(request: dict[str, Any]) -> dict[str, Any]:
     with locked(root, key):
         record = read_record(root, key)
         if record is None or record["token"] != request["token"]:
-            return {"ended": True}
+            outcome = read_outcome(root, key, request["token"])
+            return {"ended": True} | ({"outcome": outcome} if outcome else {})
         state = unit_state(key)
         if not state or state.get("ActiveState") not in {
             "active",
@@ -650,6 +686,7 @@ def serve(request: dict[str, Any]) -> None:
     streams: list[XpraLogStream] = []
     bus = OwnedSessionBus()
     material: Path | None = None
+    outcome: str | None = None
 
     def stop(_signal: int, _frame: Any) -> None:
         nonlocal stopping
@@ -690,7 +727,11 @@ def serve(request: dict[str, Any]) -> None:
                     exited_at = exited_at or time.monotonic()
                     if time.monotonic() - exited_at > 1:
                         break
-        return process.poll()
+        try:
+            # Both pipes can reach EOF just before the process is reapable.
+            return process.wait(timeout=0 if stopping else 5)
+        except subprocess.TimeoutExpired:
+            return None
 
     for selected in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(selected, stop)
@@ -721,7 +762,16 @@ def serve(request: dict[str, Any]) -> None:
             listener = record.get("quic")
             if listener is not None:
                 material = Path(listener["directory"])
-                listener["cert_sha256"] = quic.create_material(material)
+                try:
+                    listener["cert_sha256"] = quic.create_material(material)
+                except (ImportError, OSError, ValueError) as error:
+                    journal.emit(
+                        PRIORITIES["error"], "cannot create the remote QUIC certificate"
+                    )
+                    raise AgentError(
+                        "persistent_start_failed",
+                        "cannot create the remote QUIC certificate",
+                    ) from error
             write_record(root, record)
         environment = bus.start_optional(
             xpra_environment(journal.level),
@@ -731,6 +781,7 @@ def serve(request: dict[str, Any]) -> None:
         candidates: Any = ((0, base),)
         if listener is not None:
             candidates = quic.attempts(base, listener)
+            outcome = "quic_ports_exhausted"
         for port, attempt in candidates:
             with locked(root, key):
                 process = subprocess.Popen(
@@ -755,21 +806,29 @@ def serve(request: dict[str, Any]) -> None:
             for pipe in (process.stdout, process.stderr):
                 if pipe is not None:
                     pipe.close()
-            if (
-                listener is None
-                or status != quic.SOCKET_CREATION_ERROR
-                or stopping
-                or record.get("display")
-            ):
+            if listener is None or stopping or record.get("display"):
+                outcome = None
+                break
+            if not quic.lost_port(status, port):
+                outcome = (
+                    "quic_listener_failed"
+                    if status == quic.SOCKET_CREATION_ERROR
+                    else None
+                )
                 break
             journal.emit(
                 PRIORITIES["warning"],
-                f"QUIC UDP port {port} could not be bound; trying the next port",
+                f"QUIC UDP port {port} was taken by another socket; trying the next port",
             )
-        else:
+        if outcome is not None:
             journal.emit(
                 PRIORITIES["error"],
-                "quic_ports_exhausted: no QUIC UDP port in the selected range could be bound",
+                f"{outcome}: "
+                + (
+                    "every QUIC UDP port of the range is in use"
+                    if outcome == "quic_ports_exhausted"
+                    else "Xpra could not create its QUIC listener"
+                ),
             )
         if material is not None and stopping:
             # Remove the key before systemd's stop timeout can end in SIGKILL.
@@ -778,14 +837,6 @@ def serve(request: dict[str, Any]) -> None:
         if journal is not None:
             journal.emit(PRIORITIES["error"], str(error))
         raise AgentError("notification_bus_unavailable", str(error)) from error
-    except ImportError as error:
-        if journal is not None:
-            journal.emit(
-                PRIORITIES["error"], "cannot create the remote QUIC certificate"
-            )
-        raise AgentError(
-            "persistent_start_failed", "cannot create the remote QUIC certificate"
-        ) from error
     finally:
         if process is not None:
             if process.poll() is None:
@@ -814,6 +865,9 @@ def serve(request: dict[str, Any]) -> None:
         with locked(root, key):
             latest = read_record(root, key)
             if latest is not None and latest["token"] == token:
+                if outcome is not None:
+                    # Tell the waiting client why no listener came up.
+                    write_outcome(root, key, token, outcome)
                 (root / f"{key}.json").unlink()
         # systemd KillMode=control-group reaps any remaining descendants.
 

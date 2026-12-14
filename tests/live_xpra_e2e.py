@@ -8,10 +8,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import importlib.metadata
+import ipaddress
 import json
 import os
 import shlex
+import shutil
 import signal
+import socket
 import sys
 import tempfile
 from dataclasses import replace
@@ -25,7 +28,6 @@ from ssh_wrapper.errors import SSHError
 
 from elsewindow import cli, quic
 from elsewindow.config import DEFAULT_CLIPBOARD_POLICY, XpraConfig
-from elsewindow.journal import REMOTE_LOADER, remote_source
 from elsewindow.live_config import (
     DEFAULT_ENCODING_PROFILE,
     load_network_profiles,
@@ -66,7 +68,9 @@ from tests.live_support.xpra_target import (
 ATTACH_TIMEOUT = 60.0
 CLEANUP_TIMEOUT = 20.0
 # Longer than aioquic's 60-second idle timeout.
-QUIC_IDLE_SECONDS = 75.0
+QUIC_IDLE_SECONDS = 70.0
+# GTK stops blinking an idle text cursor after 10 seconds.
+QUIC_SETTLE_SECONDS = 15.0
 RAW_ATTACH_TIMEOUT = 40.0
 LIVE_DIAGNOSTIC_CHARACTERS = 8 * 1024
 # The operator's Zed invocation; the probe replaces only the application argv.
@@ -292,23 +296,27 @@ raise SystemExit(
 
 
 async def account_udp_sockets(session: XpraSession) -> list[list[object]]:
-    """Report every UDP socket of the remote account from the kernel tables."""
-    status, stdout, _stderr = await session._run_mux(
-        shlex.join(
-            (
-                "python3",
-                "-c",
-                REMOTE_LOADER,
-                remote_source(
-                    "import json\nfrom elsewindow import quic\n"
-                    "print(json.dumps(quic.udp_sockets(None)))"
-                ),
-            )
-        )
-    )
+    """List the remote account's UDP sockets with ss, independent of the product."""
+    status, stdout, _stderr = await session._run_mux("ss -Hlune")
     if status:
-        raise RuntimeError("cannot inspect the remote UDP sockets")
-    return json.loads(stdout)
+        raise RuntimeError("cannot inspect remote UDP sockets")
+    uid = None
+    sockets: list[list[object]] = []
+    for line in stdout.decode("utf-8", errors="replace").splitlines():
+        fields = line.split()
+        owner = next((field for field in fields if field.startswith("uid:")), None)
+        if len(fields) < 5 or owner is None:
+            continue
+        if uid is None:
+            status, own, _stderr = await session._run_mux("id -u")
+            uid = own.decode().strip()
+        if owner != f"uid:{uid}":
+            continue
+        address, _separator, port = fields[3].rpartition(":")
+        # ss prints a dual-stack wildcard socket as "*".
+        address = "::" if address == "*" else address.strip("[]").partition("%")[0]
+        sockets.append([ipaddress.ip_address(address).compressed, int(port)])
+    return sorted(sockets)
 
 
 async def verify_remote_listeners(session: XpraSession, target_ssh_port: int) -> None:
@@ -326,11 +334,15 @@ async def verify_remote_listeners(session: XpraSession, target_ssh_port: int) ->
         binds, port = (), None
     if binds and port is None:
         raise RuntimeError("the QUIC session has no verified listener")
-    # Concurrent QUIC sessions of the same case hold other ports.
-    observed = (
-        sockets if port is None else [item for item in sockets if item[1] == port]
-    )
-    if observed != sorted([address, port] for address in binds):
+    expected = sorted([address, port] for address in binds)
+    # Concurrent QUIC sessions of the same case hold other ports of the range;
+    # without a listener the account holds no UDP socket at all.
+    if (
+        [item for item in sockets if item[1] == port] != expected
+        or port is None
+        and sockets
+        or any(item[1] not in session.config.quic_ports for item in sockets)
+    ):
         raise RuntimeError(f"the remote account's UDP sockets differ: {sockets}")
 
 
@@ -698,8 +710,10 @@ async def run_case(
     displays = []
     for index, mode in enumerate(modes):
         selected = config
-        if arguments.case == "persistent" and config.transport == "quic" and index == 1:
-            # A service started with a QUIC listener also resumes over SSH.
+        # A service started with a QUIC listener also resumes over SSH. The
+        # reconnect after client-kill stays on QUIC: the killed QUIC client is
+        # still listed on the server, and the new one must replace it.
+        if arguments.case == "persistent" and config.transport == "quic" and index == 3:
             selected = replace(config, transport="ssh")
         session = XpraSession(selected)
         initial_id = session.session_id
@@ -732,16 +746,17 @@ async def run_case(
             bus = (await application_state(session, marker))["bus"]
             if bus not in buses:
                 buses.append(bus)
-            # Known limitation: Xpra's QUIC writes have no backpressure, so the
-            # GUI exercise's burst of full repaints exhausts the server's
-            # memory. Over QUIC only the lifecycle is checked until the
-            # maintained fork bounds those writes; see doc/cli.md.
-            if config.transport == "ssh" and (
-                arguments.case == "detach"
-                or arguments.case == "persistent"
+            if arguments.case == "detach" or (
+                arguments.case == "persistent"
                 and mode in {PERSISTENT_DISCONNECTS[0], "exit-zero", "exit-error"}
             ):
-                await verify_gui_defaults(session, marker, notifications)
+                # Known limitation: Xpra's QUIC writes have no backpressure,
+                # and the large repaints of new dialog windows exhaust the
+                # server's memory. Over QUIC everything else is exercised until
+                # the maintained fork bounds those writes; see doc/cli.md.
+                await verify_gui_defaults(
+                    session, marker, notifications, windows=not session.quic
+                )
             if arguments.case == "detach":
                 (
                     other_id,
@@ -834,13 +849,9 @@ async def refuse_quic_resume(config: XpraConfig) -> list[str]:
     """
     session = XpraSession(replace(config, transport="quic"))
     initial_id = session.session_id
-    try:
-        await session.run()
-    except SSHError as error:
-        if error.code != "quic_transport_mismatch":
-            raise
-    else:
-        raise RuntimeError("a QUIC resume of an SSH-started service was accepted")
+    error = await refused_run(session, config.ready_timeout + 60)
+    if error.code != "quic_transport_mismatch":
+        raise error
     return [initial_id] if session.session_id != initial_id else []
 
 
@@ -866,35 +877,130 @@ async def attached_clients(session: XpraSession) -> frozenset[str]:
     return await session._attached_clients()
 
 
+def damage_packets(output: bytes) -> int:
+    """Sum the picture updates every window has sent, from public xpra info."""
+    total = 0
+    for raw_line in output.decode("utf-8", errors="replace").splitlines():
+        key, separator, value = raw_line.partition("=")
+        if separator and key.endswith(".damage.packets_sent") and value.isdigit():
+            total += int(value)
+    return total
+
+
+async def server_info(session: XpraSession) -> bytes:
+    status, stdout, _stderr = await session._run_mux(
+        shlex.join(
+            build_xpra_command_argv(
+                "server", "info", "xpra", display=session._remote_display
+            )
+        ),
+        session.config.probe_timeout,
+    )
+    if status:
+        raise RuntimeError("the remote Xpra server did not answer xpra info")
+    return stdout
+
+
+async def refused_run(session: XpraSession, timeout: float) -> SSHError:
+    """Run a session that must fail; never let a regression hang the matrix."""
+    task = asyncio.create_task(session.run())
+    try:
+        await asyncio.wait_for(task, timeout)
+    except SSHError as error:
+        return error
+    except TimeoutError:
+        raise RuntimeError("a session that must be refused kept running") from None
+    raise RuntimeError("a session that must be refused succeeded")
+
+
+def production_config(
+    arguments: argparse.Namespace, options: tuple[str, ...], marker: str
+) -> XpraConfig:
+    """Parse an operator command line with only live-topology timing added."""
+    timing = session_config(arguments)
+    config = XpraConfig.from_namespace(
+        cli.parse_arguments(
+            cli.build_parser(),
+            [
+                "--ssh-alias",
+                TARGET_ALIAS,
+                *options,
+                f"--log-level={timing.log_level}",
+                f"--connect-timeout={timing.connect_timeout}",
+                f"--ready-timeout={timing.ready_timeout}",
+                f"--probe-timeout={timing.probe_timeout}",
+                f"--poll-interval={timing.poll_interval}",
+                f"--heartbeat-interval={timing.heartbeat_interval}",
+                f"--lease-timeout={timing.lease_timeout}",
+                f"--cleanup-grace={timing.grace_timeout}",
+                "--",
+                REMOTE_APP,
+                marker,
+                OWNED_TITLE,
+            ],
+        )[0]
+    )
+    if config.xpra_path != timing.xpra_path:
+        raise RuntimeError("the production parser resolved a different local Xpra")
+    return replace(config, application_environment=APPLICATION_ENVIRONMENT)
+
+
 async def run_quic_case(arguments: argparse.Namespace) -> dict[str, object]:
     """Prove the QUIC listener's refusals and protections; never fall back."""
-    config = session_config(arguments)
+    # Reach the target by address through --quic-host, as an operator would
+    # when the SSH host name does not lead to the UDP listener.
+    target = socket.getaddrinfo("live-target", None, socket.AF_INET)[0][4][0]
+    # Two explicit addresses: the listener needs one socket for each.
+    config = production_config(
+        arguments,
+        (
+            "--transport=quic",
+            f"--quic-host={target}",
+            "--quic-ports=14600-14603",
+            f"--quic-bind={target}",
+            "--quic-bind=127.0.0.1",
+        ),
+        QUIC_MARKER,
+    )
+    refused_limit = config.ready_timeout + 60
     sessions: list[str] = []
     displays: list[str] = []
     buses: list[dict] = []
     refusals: dict[str, object] = {}
 
     proxied = XpraSession(
-        replace(config, connection=ConnectionSpec.from_alias(PROXIED_ALIAS))
+        replace(
+            config, connection=ConnectionSpec.from_alias(PROXIED_ALIAS), quic_host=None
+        )
     )
     sessions.append(proxied.session_id)
-    try:
-        await proxied.run()
-    except SSHError as error:
-        refusals["proxied"] = error.code
-    if refusals.get("proxied") != "quic_host_required":
+    refusals["proxied"] = (await refused_run(proxied, refused_limit)).code
+    if refusals["proxied"] != "quic_host_required":
         raise RuntimeError(f"a proxied alias was not refused: {refusals}")
 
     session = XpraSession(config)
-    secrets: list[bytes] = []
+    scratch = Path(tempfile.mkdtemp(prefix="elsewindow-live-quic-"))
+    used = scratch / "used-secret"
     prepare = session._prepare_quic_attach
 
     async def capture() -> None:
         await prepare()
         assert session.quic_local is not None
-        secrets.append((session.quic_local / quic.SECRET_NAME).read_bytes())
+        # Keep the consumed secret by a second name, without copying it.
+        os.link(session.quic_local / quic.SECRET_NAME, used)
 
     session._prepare_quic_attach = capture  # type: ignore[method-assign]
+    confirm = session._confirm_quic_attach
+    confirmed = asyncio.Event()
+
+    async def confirmation() -> None:
+        try:
+            await confirm()
+        finally:
+            confirmed.set()
+
+    # The window can appear before the next poll confirms the attach.
+    session._confirm_quic_attach = confirmation  # type: ignore[method-assign]
     task = asyncio.create_task(session.run())
     try:
         await wait_for_attach(
@@ -905,87 +1011,120 @@ async def run_quic_case(arguments: argparse.Namespace) -> dict[str, object]:
             target_ssh_port=arguments.target_ssh_port,
         )
         sessions.append(session.session_id)
-        if session._remote_display is None or session.quic_local is None:
+        if (
+            session._remote_display is None
+            or session.quic_local is None
+            or session.quic_directory is None
+            or session.client is None
+        ):
             raise RuntimeError("the QUIC session did not publish its listener")
         displays.append(session._remote_display)
         buses.append((await application_state(session, QUIC_MARKER))["bus"])
-        if (session.quic_local / quic.SECRET_NAME).exists() or len(secrets) != 1:
+        if session.quic_binds != (target, "127.0.0.1"):
+            raise RuntimeError(f"unexpected QUIC binds {session.quic_binds}")
+        command = Path(f"/proc/{session.client.pid}/cmdline").read_bytes()
+        if f"quic://{target}:{session.quic_port}/".encode() not in command:
+            raise RuntimeError("the attached client does not use the QUIC listener")
+        await asyncio.wait_for(confirmed.wait(), config.ready_timeout)
+        secret = f"{session.quic_directory}/{quic.SECRET_NAME}"
+        status, _stdout, _stderr = await session._run_mux(
+            shlex.join(("test", "!", "-e", secret))
+        )
+        if status or (session.quic_local / quic.SECRET_NAME).exists():
             raise RuntimeError("the one-time QUIC secret outlived its attach")
-        with tempfile.TemporaryDirectory(prefix="elsewindow-live-quic-") as scratch:
-            outsider = Path(scratch)
-            foreign = outsider / "foreign"
-            created = await asyncio.create_subprocess_exec(
-                f"{CLIENT_XPRA_VENV}/bin/python",
-                "-I",
-                "-c",
-                "import importlib.util,pathlib,sys;"
-                "spec=importlib.util.spec_from_file_location('q',sys.argv[1]);"
-                "q=importlib.util.module_from_spec(spec);spec.loader.exec_module(q);"
-                "q.create_material(pathlib.Path(sys.argv[2]))",
-                quic.__file__,
-                str(foreign),
+        foreign = scratch / "foreign"
+        created = await asyncio.create_subprocess_exec(
+            f"{CLIENT_XPRA_VENV}/bin/python",
+            "-I",
+            "-c",
+            "import importlib.util,pathlib,sys;"
+            "spec=importlib.util.spec_from_file_location('q',sys.argv[1]);"
+            "q=importlib.util.module_from_spec(spec);spec.loader.exec_module(q);"
+            "q.create_material(pathlib.Path(sys.argv[2]))",
+            quic.__file__,
+            str(foreign),
+        )
+        if await created.wait():
+            raise RuntimeError("cannot create a foreign QUIC certificate")
+        # A valid pending credential leaves the certificate as the only obstacle.
+        # It is generated straight into a private file by another process.
+        valid = foreign / "valid"
+        generated = await asyncio.create_subprocess_exec(
+            f"{CLIENT_XPRA_VENV}/bin/python",
+            "-I",
+            "-c",
+            "import os,sys;"
+            "fd=os.open(sys.argv[1],os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600);"
+            "os.write(fd,os.urandom(int(sys.argv[2])).hex().encode())",
+            str(valid),
+            str(quic.SECRET_BYTES),
+        )
+        if await generated.wait():
+            raise RuntimeError("cannot create the outsider's credential")
+        staged = valid.read_bytes()
+        await session._quic_call("secret-write", session.quic_directory, data=staged)
+        try:
+            status = await raw_attach(session, foreign / quic.CERTIFICATE_NAME, valid)
+        finally:
+            await session._quic_call(
+                "secret-remove", session.quic_directory, data=staged
             )
-            if await created.wait():
-                raise RuntimeError("cannot create a foreign QUIC certificate")
-            used = outsider / "used-secret"
-            used.write_bytes(secrets[0])
-            used.chmod(0o600)
-            pinned = session.quic_local / quic.CERTIFICATE_NAME
-            refusals["foreign-certificate"] = await raw_attach(
-                session, foreign / quic.CERTIFICATE_NAME, used
-            )
-            refusals["used-secret"] = await raw_attach(session, pinned, used)
-            probe = await asyncio.create_subprocess_exec(
-                f"{CLIENT_XPRA_VENV}/bin/python",
-                "-I",
-                str(Path(__file__).with_name("live_support") / "quic_probe.py"),
-                str(session.quic_host),
-                str(session.quic_port),
-                str(pinned),
-                quic.SERVER_NAME,
-                stdout=asyncio.subprocess.PIPE,
-            )
+        refusals["foreign-certificate"] = status
+        pinned = session.quic_local / quic.CERTIFICATE_NAME
+        refusals["used-secret"] = await raw_attach(session, pinned, used)
+        if (
+            quic.CLIENT_FAILURES.get(refusals["foreign-certificate"])  # type: ignore[arg-type]
+            != "quic_certificate_rejected"
+            or quic.CLIENT_FAILURES.get(refusals["used-secret"])  # type: ignore[arg-type]
+            != "quic_authentication_failed"
+        ):
+            raise RuntimeError(f"an outsider QUIC attach was not refused: {refusals}")
+        probe = await asyncio.create_subprocess_exec(
+            f"{CLIENT_XPRA_VENV}/bin/python",
+            "-I",
+            str(Path(__file__).with_name("live_support") / "quic_probe.py"),
+            target,
+            str(session.quic_port),
+            str(pinned),
+            quic.SERVER_NAME,
+            stdout=asyncio.subprocess.PIPE,
+        )
+        try:
             output, _stderr = await asyncio.wait_for(probe.communicate(), 60)
-            surface = json.loads(output)
+        finally:
+            if probe.returncode is None:
+                probe.kill()
+                await probe.wait()
+        surface = json.loads(output)
         refusals["surface"] = surface
-        for name in ("foreign-certificate", "used-secret"):
-            if refusals[name] in {0, 124}:
-                raise RuntimeError(
-                    f"an outsider QUIC attach was not refused: {refusals}"
-                )
-
-        def answered(answer: dict[str, object]) -> bool:
-            # Xpra handled the request and refused it with an error status.
-            status = str(answer.get("status", ""))
-            return bool(status) and not status.startswith("2")
-
-        def refused(answer: dict[str, object]) -> bool:
-            # Never accepted: no success status, whether answered, reset,
-            # closed, or left unanswered as Xpra does for WebTransport.
-            return not str(answer.get("status", "")).startswith("2")
-
-        # The info scripts must be answered, so the probe reached Xpra's HTTP
-        # handler; the server must keep serving after the WebTransport request.
+        # Every script name must reach Xpra's file handler and its 404, so the
+        # request was handled and no info script answered it.
+        paths = [name for name in surface if name.startswith("/")]
         if (
             surface.get("connected") is not True
-            or not all(
-                answered(surface.get(name, {}))
-                for name in ("/Info", "/Sessions", "/Displays", "/Status")
+            or "/Info" not in paths
+            or any(
+                surface[path].get("status") != "404"
+                or surface[path].get("body") != "Path not found"
+                for path in paths
             )
-            or not refused(surface.get("webtransport", {}))
         ):
             raise RuntimeError(
                 f"the QUIC listener served an anonymous request: {surface}"
             )
-        # Outlast aioquic's idle timeout with keepalive pings only.
+        # Outlast aioquic's idle timeout with keepalive pings only, once
+        # GTK's cursor blinking has stopped.
+        await asyncio.sleep(QUIC_SETTLE_SECONDS)
+        before = damage_packets(await server_info(session))
         await asyncio.sleep(QUIC_IDLE_SECONDS)
         if (
             task.done()
-            or session.client is None
             or session.client.returncode is not None
             or len(await attached_clients(session)) != 1
         ):
             raise RuntimeError("the attached QUIC client did not survive the checks")
+        if damage_packets(await server_info(session)) != before:
+            raise RuntimeError("the idle check carried picture updates")
         await verify_remote_listeners(session, arguments.target_ssh_port)
         await exit_application(session, task, QUIC_MARKER, 0)
     except Exception as error:
@@ -993,30 +1132,30 @@ async def run_quic_case(arguments: argparse.Namespace) -> dict[str, object]:
         raise RuntimeError(f"{QUIC_CASE}/attached: {error}") from error
     finally:
         await cancel_driver(task)
+        shutil.rmtree(scratch, ignore_errors=True)
 
     for name, changes, expected in (
         # A loopback-only listener is unreachable for the client, like a
-        # firewall, and proves that an explicit bind is the only listener.
+        # firewall, and proves that explicit binds are the only listeners.
         ("unreachable", {"quic_binds": ("127.0.0.1",)}, "quic_unreachable"),
         ("exhausted", {"quic_ports": QUIC_BUSY_PORTS}, "quic_ports_exhausted"),
+        # On a dual-stack host [::] already covers IPv4: refused before Xpra.
+        ("conflict", {"quic_binds": ("0.0.0.0", "::")}, "quic_bind_unavailable"),
     ):
         failing = XpraSession(replace(config, **changes))
         sessions.append(failing.session_id)
-        try:
-            await failing.run()
-        except SSHError as error:
-            refusals[name] = error.code
+        refusals[name] = (await refused_run(failing, refused_limit)).code
         if failing._remote_display is not None:
             displays.append(failing._remote_display)
         # An error, never a silent SSH attach, ends a failed QUIC session.
-        if refusals.get(name) != expected:
+        if refusals[name] != expected:
             raise RuntimeError(f"the {name} QUIC listener was not refused: {refusals}")
     return {
         "declined": False,
         "display": displays[0],
         "displays": displays,
         "identity": None,
-        "connections": 3,
+        "connections": 4,
         "sessions": sessions,
         "provisional_sessions": [],
         "log_level": config.log_level,

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -945,17 +946,18 @@ class XpraSession:
             else:
                 running = remote is not None and remote.returncode is None
             if not running:
-                if (
-                    self.quic
-                    and remote is not None
-                    and remote.returncode == quic.SOCKET_CREATION_ERROR
-                ):
-                    raise SSHError(
-                        "quic_ports_exhausted",
-                        "no remote UDP port in "
-                        f"{quic.format_ports(self.quic_ports)} could be bound; "
-                        "choose free ports with --quic-ports or use --transport=ssh",
-                    )
+                outcome = None
+                if self.persistent is not None:
+                    outcome = self.persistent.outcome
+                elif self.quic and remote is not None:
+                    outcome = {
+                        quic.PORTS_EXHAUSTED: "quic_ports_exhausted",
+                        quic.SOCKET_CREATION_ERROR: "quic_listener_failed",
+                    }.get(remote.returncode or 0)
+                if outcome == "quic_ports_exhausted":
+                    raise SSHError(outcome, self._exhausted_message())
+                if outcome == "quic_listener_failed":
+                    raise self._listener_failed()
                 diagnostic = self._remote_diagnostic()
                 message = "remote Xpra exited before becoming ready"
                 if diagnostic:
@@ -1118,13 +1120,10 @@ class XpraSession:
         return result
 
     async def _resolve_quic_host(self) -> str:
-        """Use --quic-host, the direct SSH host, or the alias HostName."""
+        """Use --quic-host, or the host name OpenSSH itself connects to."""
         if self.config.quic_host is not None:
             return self.config.quic_host
         connection = self.config.connection
-        if connection.host is not None:
-            return connection.host
-        assert connection.ssh_alias is not None
         required = (
             "set --quic-host to an address of the remote host that the client "
             "can reach over UDP"
@@ -1132,11 +1131,13 @@ class XpraSession:
         process = None
         try:
             # -G only prints the resolved configuration; it never connects.
+            # OpenSSH configuration applies to direct hosts too.
             process = await asyncio.create_subprocess_exec(
                 str(self.config.ssh_path),
                 "-G",
+                *connection.ssh_options,
                 "--",
-                connection.ssh_alias,
+                connection.destination,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
@@ -1149,25 +1150,30 @@ class XpraSession:
             await _terminate_local(process)
             raise SSHError(
                 "quic_host_required",
-                f"cannot read the SSH alias configuration; {required}",
+                f"cannot read the OpenSSH configuration of this host; {required}",
             ) from None
-        host = (
-            quic.connect_host(stdout.decode("utf-8", errors="replace"))
-            if process.returncode == 0
-            else None
-        )
+        output = stdout.decode("utf-8", errors="replace")
+        if process.returncode != 0:
+            raise SSHError(
+                "quic_host_required",
+                f"cannot read the OpenSSH configuration of this host; {required}",
+            )
+        host = quic.connect_host(output)
         if host is None:
             raise SSHError(
                 "quic_host_required",
-                "the SSH alias reaches its host through ProxyJump or ProxyCommand, "
-                f"or its configuration cannot be read; {required}",
+                "OpenSSH reaches this host through ProxyJump or ProxyCommand, "
+                f"which QUIC cannot follow; {required}",
             )
         try:
+            if "%" in host:
+                raise SSHError("invalid_connection", "scoped address")
             return validate_ssh_host(host)
         except SSHError:
             raise SSHError(
                 "quic_host_required",
-                f"the SSH alias HostName is not a plain host name or address; {required}",
+                "the OpenSSH HostName is not a plain host name or unscoped "
+                f"address; {required}",
             ) from None
 
     async def _check_local_quic(self) -> None:
@@ -1201,13 +1207,19 @@ class XpraSession:
             )
 
     async def _check_remote_quic(self) -> None:
-        facts = await self._quic_call("facts")
-        runtime, busy = facts.get("runtime"), facts.get("busy")
+        facts = await self._quic_call("facts", json.dumps(list(self.config.quic_binds)))
+        runtime, busy, unusable = (
+            facts.get("runtime"),
+            facts.get("busy"),
+            facts.get("unusable"),
+        )
         if (
             not isinstance(runtime, str)
             or not runtime.startswith("/")
             or not isinstance(busy, list)
             or any(type(port) is not int for port in busy)
+            or not isinstance(unusable, list)
+            or any(not isinstance(address, str) for address in unusable)
             or any(type(facts.get(name)) is not bool for name in ("ipv6", "bindv6only"))
         ):
             raise SSHError("quic_operation_failed", "invalid remote QUIC host facts")
@@ -1221,6 +1233,19 @@ class XpraSession:
                 f"{QUIC_PACKAGES} (aioquic 1.2 or newer) there, or use --transport=ssh",
             )
         self._quic_runtime = runtime
+        if unusable:
+            raise SSHError(
+                "quic_bind_unavailable",
+                "the remote host cannot listen on "
+                f"{', '.join(unusable)}; choose its own addresses with --quic-bind",
+            )
+        conflict = quic.bind_conflict(self.config.quic_binds, facts["bindv6only"])
+        if conflict is not None:
+            raise SSHError(
+                "quic_bind_unavailable",
+                f"--quic-bind addresses {conflict} cannot share one UDP port on "
+                "the remote host; a wildcard address already covers the other",
+            )
         self.quic_binds = quic.bind_plan(
             self.config.quic_binds, facts["ipv6"], facts["bindv6only"]
         )
@@ -1230,18 +1255,28 @@ class XpraSession:
                 "IPv6 is unavailable on the remote host; QUIC listens on IPv4 only",
             )
         if self.persistent is None:
-            # A persistent service may already own one of these ports; it
-            # skips busy ports itself when it creates a listener.
+            # A persistent service may already hold one of these ports itself;
+            # a new service skips busy ports when it creates its listener.
             self.quic_ports = tuple(
                 port for port in self.config.quic_ports if port not in set(busy)
             )
             if not self.quic_ports:
-                raise SSHError(
-                    "quic_ports_exhausted",
-                    "every remote UDP port in "
-                    f"{quic.format_ports(self.config.quic_ports)} is in use; "
-                    "choose free ports with --quic-ports or use --transport=ssh",
-                )
+                raise SSHError("quic_ports_exhausted", self._exhausted_message())
+
+    def _exhausted_message(self) -> str:
+        return (
+            "every remote UDP port in "
+            f"{quic.format_ports(self.config.quic_ports)} is in use; "
+            "choose free ports with --quic-ports or use --transport=ssh"
+        )
+
+    def _listener_failed(self) -> SSHError:
+        diagnostic = self._remote_diagnostic()
+        message = "the remote Xpra server could not create its QUIC listener"
+        return SSHError(
+            "quic_listener_failed",
+            f"{message}: {diagnostic}" if diagnostic else message,
+        )
 
     async def _attached_clients(self) -> frozenset[str]:
         """Return the random session IDs of the clients attached to the server."""
@@ -1261,6 +1296,28 @@ class XpraSession:
             )
         return frozenset(CLIENT_SESSION.findall(text))
 
+    def _resume_notices(self, listener: dict[str, Any]) -> None:
+        """Say when a resumed service keeps settings this invocation differs from."""
+        binds, port = tuple(listener["binds"]), listener["port"]
+        if self.quic and self.config.quic_binds and self.config.quic_binds != binds:
+            self.journal.emit(
+                PRIORITIES["warning"],
+                "The resumed session keeps its QUIC listener on "
+                f"{', '.join(binds)}; --quic-bind applies only to new sessions.",
+            )
+        if self.quic and port not in self.config.quic_ports:
+            self.journal.emit(
+                PRIORITIES["warning"],
+                f"The resumed session keeps its QUIC listener on UDP port {port}, "
+                "outside --quic-ports; --quic-ports applies only to new sessions.",
+            )
+        if not self.quic:
+            self.journal.emit(
+                PRIORITIES["warning"],
+                f"The resumed session keeps its QUIC listener on UDP port {port} "
+                "until the application exits, although this attach uses SSH.",
+            )
+
     async def _prepare_quic_attach(self) -> None:
         """Verify the listener, pin its certificate, and stage a one-time secret."""
         display = self._remote_display
@@ -1277,6 +1334,7 @@ class XpraSession:
                     "--transport=ssh and has no QUIC listener; resume it with "
                     "--transport=ssh or exit the application first",
                 )
+            self._resume_notices(listener)
             self.quic_directory = listener["directory"]
             self.quic_binds = tuple(listener["binds"])
             expected_port = listener["port"]
@@ -1297,12 +1355,14 @@ class XpraSession:
             raise SSHError(
                 "quic_operation_failed", "invalid remote QUIC listener report"
             ) from None
-        # The verified server argv binds no TCP port; the kernel shows its UDP
-        # sockets, since the hardened server's descriptors are not readable.
+        # The kernel names this account's sockets on the port; the hardened
+        # server's own descriptors are not readable. Its verified argv binds
+        # no TCP port.
         if bound != sorted((address, port) for address in self.quic_binds):
             raise SSHError(
                 "quic_listener_mismatch",
-                "the remote UDP sockets differ from the requested QUIC binds",
+                "the remote UDP sockets differ from the QUIC listener's "
+                f"addresses {', '.join(self.quic_binds)} on port {port}",
             )
         if expected_certificate not in {None, fingerprint}:
             raise SSHError(
@@ -1314,10 +1374,10 @@ class XpraSession:
         self.quic_local = Path(
             tempfile.mkdtemp(prefix="elsewindow-quic-", dir=_private_runtime())
         )
-        secret = secrets.token_hex(quic.SECRET_BYTES).encode("ascii")
+        token = secrets.token_hex(quic.SECRET_BYTES).encode("ascii")
         for name, content in (
             (quic.CERTIFICATE_NAME, str(certificate).encode("ascii")),
-            (quic.SECRET_NAME, secret),
+            (quic.SECRET_NAME, token),
         ):
             descriptor = os.open(
                 self.quic_local / name,
@@ -1328,22 +1388,40 @@ class XpraSession:
                 stream.write(content)
         self._quic_clients = await self._attached_clients()
         self._quic_secret_pending = True
-        await self._quic_call("secret-write", self.quic_directory, data=secret)
+        await self._quic_call("secret-write", self.quic_directory, data=token)
 
     async def _discard_quic_secret(self) -> None:
+        token = None
         if self.quic_local is not None:
-            (self.quic_local / quic.SECRET_NAME).unlink(missing_ok=True)
+            path = self.quic_local / quic.SECRET_NAME
+            with contextlib.suppress(FileNotFoundError):
+                token = path.read_bytes()
+            path.unlink(missing_ok=True)
         if not self._quic_secret_pending or self.quic_directory is None:
             return
         self._quic_secret_pending = False
         try:
-            await self._quic_call("secret-remove", self.quic_directory)
+            # Remove only this attach's own pending secret.
+            await self._quic_call("secret-remove", self.quic_directory, data=token)
         except (OSError, SSHError):
             self.journal.emit(
                 PRIORITIES["warning"],
-                "The one-time QUIC secret could not be removed now; the remote "
-                f"session removes it within {quic.SECRET_LIFETIME:g} seconds.",
+                "The one-time QUIC credential could not be removed now; the "
+                "remote session removes it within two minutes.",
             )
+
+    def _master_lost(self) -> bool:
+        process = self.master.process
+        return process is not None and process.returncode is not None
+
+    async def _server_ended(self) -> bool:
+        """Whether the remote server ended, in either lifetime mode."""
+        if self.persistent is not None:
+            try:
+                return not await self.persistent.refresh()
+            except SSHError:
+                return False
+        return self.remote is not None and self.remote.returncode is not None
 
     async def _confirm_quic_attach(self) -> None:
         """Consume the one-time secret as soon as the server counts the client."""
@@ -1351,22 +1429,53 @@ class XpraSession:
         assert client is not None
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.config.ready_timeout
+        failure: SSHError | None = None
         try:
             while loop.time() < deadline and client.returncode is None:
-                if self.remote is not None and self.remote.returncode is not None:
+                if self._master_lost():
+                    raise SSHError("connection_lost", "SSH master was lost")
+                if await self._server_ended():
+                    # An application that exits at once ends the server before
+                    # a poll sees the client; Xpra then disconnects an attached
+                    # client with status 0. A lost master also ends the server
+                    # and stays an error.
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(
+                            client.wait(), timeout=LOCAL_PROCESS_STOP_TIMEOUT
+                        )
+                    if self._master_lost():
+                        raise SSHError("connection_lost", "SSH master was lost")
+                    if client.returncode == 0:
+                        return
+                    diagnostic = self._remote_diagnostic()
+                    message = "remote Xpra exited before the QUIC client attached"
                     raise SSHError(
                         "xpra_server_exited",
-                        "remote Xpra exited before the QUIC client attached",
+                        f"{message}: {diagnostic}" if diagnostic else message,
                     )
-                # A new client may replace a stale one, so compare identities.
-                if await self._attached_clients() - self._quic_clients:
-                    return
-                await asyncio.sleep(min(self.config.poll_interval, 0.5))
+                try:
+                    # A new client may replace a stale one: compare identities.
+                    if await self._attached_clients() - self._quic_clients:
+                        return
+                    failure = None
+                except SSHError as error:
+                    # A busy server may answer one query late; keep waiting.
+                    if error.code not in {
+                        "quic_operation_failed",
+                        "xpra_probe_timeout",
+                    }:
+                        raise
+                    failure = error
+                await asyncio.sleep(self.config.poll_interval)
         finally:
             await self._discard_quic_secret()
+        if self._master_lost():
+            raise SSHError("connection_lost", "SSH master was lost")
         status = client.returncode
         if status == 0:
             return
+        if status is None and failure is not None:
+            raise failure
         code = quic.CLIENT_FAILURES.get(status) if status is not None else None
         if status is None or code == "quic_unreachable":
             code = "quic_unreachable"
@@ -1377,10 +1486,11 @@ class XpraSession:
             )
         elif code == "quic_certificate_rejected":
             message = (
-                "the QUIC server certificate does not match the one pinned over SSH"
+                "the QUIC client rejected the server certificate; only the "
+                "certificate pinned over SSH is accepted"
             )
         elif code == "quic_authentication_failed":
-            message = "the QUIC server rejected the one-time session secret"
+            message = "the QUIC server rejected the one-time session credential"
         else:
             code = "xpra_client_failed"
             message = f"local Xpra client exited with status {status}"
@@ -1406,10 +1516,12 @@ class XpraSession:
             done, _pending = await asyncio.wait(
                 waits, return_when=asyncio.FIRST_COMPLETED
             )
-            if client_wait in done and client_wait.result() == 0:
-                return 0
+            # Master loss stops the remote server, which a QUIC client
+            # observes as an ordinary disconnect; it is never a normal end.
             if master_wait in done:
                 raise SSHError("connection_lost", "SSH master was lost")
+            if client_wait in done and client_wait.result() == 0:
+                return 0
             if remote_wait in done:
                 status = remote_wait.result()
                 if status == 0:
@@ -1557,6 +1669,8 @@ class XpraSession:
             await self._wait_ready()
             if self.quic:
                 await self._prepare_quic_attach()
+            elif self.persistent is not None and self.persistent.record.get("quic"):
+                self._resume_notices(self.persistent.record["quic"])
             await self._start_client()
             if self.quic:
                 await self._confirm_quic_attach()

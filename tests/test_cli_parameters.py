@@ -39,8 +39,15 @@ def test_every_parameter_has_one_derived_alias_and_commands_have_none() -> None:
             assert isinstance(action, argparse.BooleanOptionalAction), alias
         if isinstance(action, argparse._AppendAction):
             assert cli.LIST_SEPARATORS[action.dest], alias
-    assert len(set(aliases)) == len(aliases)
     assert cli.SESSION_INPUTS <= {action.dest for action in aliases.values()}
+    assert "ELSEWINDOW_" in (parser.epilog or "")
+
+
+def test_two_options_with_one_alias_are_refused() -> None:
+    parser = cli.build_parser()
+    parser.add_argument("--quic_ports")
+    with pytest.raises(RuntimeError, match="ELSEWINDOW_QUIC_PORTS"):
+        cli.parameters(parser)
 
 
 def test_flag_wins_over_alias_which_wins_over_default() -> None:
@@ -111,6 +118,46 @@ def test_repeatable_alias_uses_its_separator_and_a_flag_replaces_it() -> None:
     args, explicit = _parse(["--env", "ONLY=flag", "--", "xterm"], environment)
     assert args.env == ["ONLY=flag"]
     assert "env" in explicit
+
+
+def test_quic_aliases_follow_the_same_rules() -> None:
+    environment = {
+        "ELSEWINDOW_SSH_ALIAS": "workstation",
+        "ELSEWINDOW_TRANSPORT": "quic",
+        "ELSEWINDOW_QUIC_PORTS": "15000-15003",
+        "ELSEWINDOW_QUIC_BIND": "192.0.2.4,2001:DB8::4",
+        "ELSEWINDOW_QUIC_HOST": "quic.example",
+    }
+    args, _explicit = _parse(["--", "x"], environment)
+    assert args.transport == "quic"
+    assert args.quic_ports == (15000, 15001, 15002, 15003)
+    # The comma separates aliased addresses; values are canonical.
+    assert args.quic_bind == ["192.0.2.4", "2001:db8::4"]
+    assert (args.ssh_alias, args.quic_host) == ("workstation", "quic.example")
+    # The QUIC host and binds belong to one remote host with its SSH target:
+    # naming another target on the command line drops all of their aliases.
+    args, _explicit = _parse(["--ssh-alias", "home", "--", "x"], environment)
+    assert (args.ssh_alias, args.quic_host, args.quic_bind) == ("home", None, None)
+    assert args.transport == "quic"
+    args, _explicit = _parse(["--quic-host", "other.example", "--", "x"], environment)
+    assert args.quic_host == "other.example"
+    assert args.ssh_alias is None and args.quic_bind is None
+
+
+def test_alias_errors_name_the_variable_and_the_reason(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for name, value, reason in (
+        ("ELSEWINDOW_QUIC_PORTS", "80", "QUIC ports"),
+        ("ELSEWINDOW_QUIC_BIND", "192.0.2.4,host.example", "literal"),
+        ("ELSEWINDOW_READY_TIMEOUT", "0", "between 0.1 and 900"),
+        ("ELSEWINDOW_XPRA_VENV", "", "dedicated absolute"),
+        ("ELSEWINDOW_ENV", "BAD NAME=x", "application variable"),
+    ):
+        with pytest.raises(SystemExit):
+            _parse(["--", "x"], {name: value})
+        error = capsys.readouterr().err
+        assert f"{name}: " in error and reason in error, error
 
 
 @pytest.mark.parametrize(
@@ -235,8 +282,10 @@ def test_commands_ignore_aliased_session_inputs_but_refuse_their_flags(
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/" + name)
     for name, value in (
         ("ELSEWINDOW_SSH_ALIAS", "workstation"),
-        ("ELSEWINDOW_PORT", "2222"),
-        ("ELSEWINDOW_ENV", "LANG"),
+        # Session aliases are not even read: an invalid one never blocks setup.
+        ("ELSEWINDOW_PORT", "not-a-port"),
+        ("ELSEWINDOW_ENV", "BAD NAME"),
+        ("ELSEWINDOW_QUIC_HOST", "user@host"),
         ("ELSEWINDOW_XPRA_VENV", "/aliased/xpra"),
     ):
         monkeypatch.setenv(name, value)
