@@ -52,6 +52,8 @@ quality = [
     "ruff>=0.17.7",
 ]
 test = [
+    # Verifies the remote QUIC certificate exactly as the Xpra client does.
+    "aioquic>=1.2.0",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",

@@ -633,6 +633,143 @@ def test_supervisor_reaps_notification_bus_and_cleans_after_exit_or_bus_failure(
         assert bus_pid > 0 and agent.process_start(bus_pid) == ""
 
 
+def test_quic_listener_is_validated_recorded_and_published(
+    registry: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from elsewindow import quic
+
+    monkeypatch.setattr(
+        agent, "run", lambda *argv: subprocess.CompletedProcess(argv, 0, "", "")
+    )
+    listener = {"ports": [14600, 14601], "binds": ["::"]}
+    for invalid in (
+        {"ports": [], "binds": ["::"]},
+        {"ports": [14500], "binds": ["::"]},
+        {"ports": [1024], "binds": ["::"]},
+        {"ports": [14600, 14600], "binds": ["::"]},
+        {"ports": ["14600"], "binds": ["::"]},
+        {"ports": [14600], "binds": []},
+        {"ports": [14600], "binds": ["0::0"]},
+        {"ports": [14600], "binds": ["host.example"]},
+        {"ports": [14600]},
+    ):
+        with pytest.raises(agent.AgentError, match="QUIC listener"):
+            agent.ensure(request() | {"quic": invalid}, "source")
+    public = agent.ensure(request() | {"quic": listener}, "source")
+    record = agent.read_record(registry, public["key"])
+    assert record is not None and record["schema"] == agent.SCHEMA
+    assert record["transport"] == public["transport"] == "quic"
+    directory = quic.material_directory(str(registry.parent), public["key"])
+    assert record["quic"] == listener | {
+        "directory": directory,
+        "port": None,
+        "cert_sha256": None,
+    }
+    assert public["quic"] == {
+        "directory": directory,
+        "binds": ["::"],
+        "port": None,
+        "cert_sha256": None,
+    }
+    # The listener belongs to the running service; a resume cannot change it.
+    monkeypatch.setattr(
+        agent,
+        "unit_state",
+        lambda _key: {
+            "LoadState": "loaded",
+            "ActiveState": "active",
+            "Description": agent.description(record),
+        },
+    )
+    assert agent.ensure(request(), "source")["quic"] == public["quic"]
+
+
+def test_schema_one_records_resume_as_ssh_sessions(registry: Path) -> None:
+    key = "a" * 64
+    record = {"schema": 1, "key": key, "token": "b" * 32}
+    agent.write_record(registry, record)
+    stored = agent.read_record(registry, key)
+    assert stored is not None
+    public = agent.public_record(stored)
+    assert public["transport"] == "ssh" and public["quic"] is None
+    agent.write_record(registry, record | {"schema": 3})
+    with pytest.raises(agent.AgentError, match="invalid persistent session record"):
+        agent.read_record(registry, key)
+
+
+def test_quic_service_retries_a_lost_port_and_records_its_exact_server(
+    registry: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    from elsewindow import quic
+
+    runtime = tmp_path_factory.mktemp("runtime")
+    runtime.chmod(0o700)
+    key, token = "a" * 64, "b" * 32
+    directory = runtime / quic.MATERIAL_ROOT / key
+    server = [
+        sys.executable,
+        "-c",
+        (
+            "import sys;"
+            "sys.exit(22) if '--bind-quic=[::]:14600,retry=yes' in sys.argv else None;"
+            "print('wayland-5',flush=True)"
+        ),
+    ]
+    record = {
+        "schema": agent.SCHEMA,
+        "key": key,
+        "log_session": "d" * 64,
+        "token": token,
+        "cwd": str(registry),
+        "environment": {},
+        "server": server,
+        "transport": "quic",
+        "quic": {
+            "ports": [14599, 14600, 14601],
+            "binds": ["::"],
+            "directory": str(directory),
+            "port": None,
+            "cert_sha256": None,
+        },
+    }
+    agent.write_record(registry, record)
+    writes: list[dict[str, Any]] = []
+    original = agent.write_record
+
+    def capture(root: Path, value: dict[str, Any]) -> None:
+        writes.append(json.loads(json.dumps(value)))
+        original(root, value)
+
+    monkeypatch.setattr(agent, "write_record", capture)
+    monkeypatch.setattr(quic, "busy_udp_ports", lambda proc=None: {14599})
+    monkeypatch.setenv("INVOCATION_ID", "c" * 32)
+    monkeypatch.chdir(registry)
+    signals = {
+        selected: signal.getsignal(selected)
+        for selected in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)
+    }
+    try:
+        agent.serve({"key": key, "token": token})
+    finally:
+        for selected, handler in signals.items():
+            signal.signal(selected, handler)
+    final = writes[-1]
+    expected = [*server, *quic.server_options(("::",), 14601, str(directory))]
+    assert final["display"] == "wayland-5"
+    assert final["server"] == expected
+    assert final["argv_sha256"] == agent.digest(["xpra", *expected[3:]])
+    assert final["quic"]["port"] == 14601
+    assert len(final["quic"]["cert_sha256"]) == 64
+    assert [write["quic"]["port"] for write in writes if "xpra_pid" in write][:2] == [
+        14600,
+        14601,
+    ]
+    assert not directory.exists()
+    assert agent.read_record(registry, key) is None
+
+
 def test_linger_queries_and_activation_are_uid_scoped(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

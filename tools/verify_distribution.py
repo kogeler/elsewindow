@@ -39,6 +39,7 @@ PACKAGE_FILES = {
     "persistent.py",
     "profiles.yml",
     "py.typed",
+    "quic.py",
     "session.py",
     "session_bus.py",
     "xpra_runtime.py",

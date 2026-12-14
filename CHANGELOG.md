@@ -6,6 +6,36 @@ All notable changes to Elsewindow are documented here.
 
 ## Unreleased
 
+### Added
+
+- Give every `elsewindow` option an `ELSEWINDOW_*` environment alias, named
+  after the long option in upper case with dashes as underscores. An explicit
+  option wins over its alias, and the alias wins over the built-in default;
+  an invalid alias is rejected like an invalid option. `ELSEWINDOW_ENV` takes
+  one `--env` entry per line, and any authority option replaces all authority
+  aliases. Elsewindow still reads no configuration file.
+- Add `--no-persistent` to override `ELSEWINDOW_PERSISTENT` on the command
+  line.
+- Add `--xpra-venv DIRECTORY` for the exact local Xpra environment that
+  `ELSEWINDOW_XPRA_VENV` already selected. The repository launcher now keeps an
+  operator's `ELSEWINDOW_XPRA_VENV` instead of replacing it.
+- Add the opt-in `--transport=quic`, which carries the Xpra data stream over a
+  QUIC listener of the remote server instead of the SSH master. SSH stays the
+  default and still authenticates, supervises and controls every session; a
+  QUIC failure is an error, never a silent fallback. Each listener takes the
+  first free UDP port of `--quic-ports` (default `14600-14615`), listens on
+  every IPv4 and IPv6 address unless `--quic-bind` restricts it, and is reached
+  at `--quic-host`, the direct SSH host, or the alias `HostName`. The client
+  trusts only the listener's self-signed certificate, received over SSH, and
+  authenticates with a one-time secret per attach; Xpra's HTTP info scripts
+  are disabled. Persistent sessions keep the transport they were started with,
+  and a QUIC-started session can also be resumed over SSH. `--diagnose` reports
+  local QUIC support. Known limitation: the Xpra QUIC transport has no send
+  backpressure, so heavy updates, such as large repaints with the `rgb`
+  profile, can exhaust the remote server's memory; use SSH for such workloads.
+- The Xpra installer now installs `python3-aioquic` and verifies aioquic 1.2 or
+  newer together with Xpra's QUIC modules.
+
 ## [0.3.0] - 2026-12-13
 
 ### Added

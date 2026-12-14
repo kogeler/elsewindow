@@ -17,6 +17,8 @@ application's source tree.
   `session.py` owns explicit project security and GUI defaults and applies the
   reviewed clipboard policy from the mirrored configuration to both peers.
   `session_bus.py` owns the private foreground remote notification bus.
+  `quic.py` owns the opt-in QUIC data plane shared by both hosts: listener
+  policy, TLS material, the one-time secret and the remote listener checks.
   `desktop.py` owns optional desktop prerequisites and foreground portal helpers.
 - `bin/elsewindow` is the repository launcher; `python -m elsewindow` and the
   installed console command are the other supported entry routes.
@@ -82,11 +84,44 @@ application's source tree.
   `.github/scripts/lock_validation.py` own the repository-boundary, workflow,
   and lock rules that `make check` enforces on the real tree.
 
+## Operator parameters
+
+Elsewindow is designed without configuration files. Never add or read a
+user, system, per-host, or project configuration file or settings directory.
+The packaged Xpra YAML (`live-cli.yml`, `profiles.yml`) is immutable reviewed
+policy, not operator configuration.
+
+Every parameter of the `elsewindow` command is a command-line flag, and each
+flag has exactly one environment-variable alias: `ELSEWINDOW_` followed by the
+long flag name in upper case with dashes replaced by underscores
+(`--log-level` becomes `ELSEWINDOW_LOG_LEVEL`). Precedence is fixed: an
+explicit flag, then its alias, then the built-in default, which is a code
+constant documented in `doc/cli.md`. An alias is validated exactly like its
+flag and fails closed. A boolean flag has a negative form so the command line
+can override its alias, and a repeatable flag documents one list separator
+for its alias. Commands (`--help`, `--version`, `--diagnose`,
+`--prepare-xpra`) and the application argv are not parameters and have no
+alias. A variable that Elsewindow sets for its own processes never uses an
+alias name; only the repository launcher supplies its checkout's Xpra
+environment as `ELSEWINDOW_XPRA_VENV`, and only when that alias is unset.
+`elsewindow/cli.py` `parse_arguments` is the only reader of aliases. Add a
+flag, its alias, its default, and its `doc/cli.md` entry in one change. The
+standalone Xpra installer takes command-line flags only and has no environment
+aliases.
+
 ## Required runtime contracts
 
 - Perform one deliberate OpenSSH authentication and use only channels backed
-  by the owned master. Never reconnect after master loss.
-- Open no forwarding or Xpra TCP listener. Disable automatic reconnection and
+  by the owned master. Never reconnect after master loss. The only exception is
+  the opt-in `--transport=quic` Xpra data plane: SSH stays the default, its
+  trust (a per-listener pinned certificate and a per-attach one-time secret)
+  travels only through the owned master, and a QUIC failure is an error, never
+  a silent fallback to SSH. Control commands, logs, the heartbeat and
+  persistent operations stay on the master in both transports.
+- Open no forwarding or Xpra TCP listener, and open an Xpra UDP listener only
+  with `--transport=quic`. `elsewindow/quic.py` owns that listener's policy:
+  its port range, bind plan, TLS material, secret lifetime and Xpra options.
+  Disable automatic reconnection and
   every auxiliary Xpra data and device feature except notifications and the
   reviewed clipboard policy. Keep ordinary cursor, wheel, keyboard-state,
   modal-window, DPI and initially unscaled client-scaling behavior enabled.
@@ -158,7 +193,8 @@ application's source tree.
   DEB set, never in one named package, so a release may move a file between
   selected packages. Install exact local DEBs with `libva-drm2`,
   `python3-opengl`, `python3-venv`, `dbus-daemon`, `python3-dbus`, `python3-gi`,
-  `xdg-desktop-portal`, and `xdg-desktop-portal-gtk` through APT. Never use
+  `xdg-desktop-portal`, `xdg-desktop-portal-gtk`, and `python3-aioquic` through
+  APT. Never use
   `dpkg -i`, `autoremove`, or an added Xpra APT source.
 - Every project-owned Podman transfer uses the bounded payload pipe. Do not add
   bind mounts, named data volumes, or `podman cp`.

@@ -7,16 +7,20 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import hashlib
+import os
 import shutil
 import signal
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as distribution_version
 from importlib.resources import files
+from pathlib import Path
+from typing import Any
 
 from ssh_wrapper.errors import SSHError
 
@@ -46,8 +50,33 @@ from .journal import (
     JournalError,
     xpra_environment,
 )
+from .quic import (
+    DEFAULT_PORTS,
+    DEFAULT_TRANSPORT,
+    LOCAL_PROBE,
+    TRANSPORTS,
+    aioquic_supported,
+)
 from .session import ReportedSSHError, XpraSession
 from .xpra_runtime import XpraRuntimeError, prepare, prepared_launcher
+
+ALIAS_PREFIX = "ELSEWINDOW_"
+# Commands and the application argv are not operator parameters.
+COMMANDS = frozenset({"help", "version", "diagnose", "prepare_xpra"})
+# Any of these on the command line replaces the whole aliased SSH authority.
+AUTHORITY = frozenset({"ssh_alias", "host", "user", "port"})
+SESSION_INPUTS = AUTHORITY | {"env"}
+# The one documented alias separator of each repeatable flag.
+LIST_SEPARATORS = {"env": "\n", "quic_bind": ","}
+BOOLEAN_ALIAS_VALUES = {
+    "true": True,
+    "yes": True,
+    "1": True,
+    "false": False,
+    "no": False,
+    "0": False,
+}
+_UNSET = object()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -103,8 +132,32 @@ def build_parser() -> argparse.ArgumentParser:
         help="clipboard synchronization policy (default: %(default)s)",
     )
     parser.add_argument(
+        "--transport",
+        choices=TRANSPORTS,
+        default=DEFAULT_TRANSPORT,
+        help="Xpra data transport; quic needs remote UDP reachability (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--quic-ports",
+        metavar="FIRST-LAST",
+        default=DEFAULT_PORTS,
+        help="remote UDP ports tried in order with --transport=quic (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--quic-bind",
+        action="append",
+        metavar="ADDRESS",
+        help="literal remote address for the QUIC listener; repeat for several (default: all IPv4 and IPv6)",
+    )
+    parser.add_argument(
+        "--quic-host",
+        metavar="HOST",
+        help="host the client connects to over QUIC (default: the SSH host or alias HostName)",
+    )
+    parser.add_argument(
         "--persistent",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=False,
         help="request persistence and resume by argv; warn and use ordinary lifetime if unavailable",
     )
     parser.add_argument(
@@ -125,6 +178,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lease-timeout", type=float, default=DEFAULT_LEASE_TIMEOUT)
     parser.add_argument("--cleanup-grace", type=float, default=DEFAULT_GRACE_TIMEOUT)
     parser.add_argument(
+        "--xpra-venv",
+        type=Path,
+        metavar="DIRECTORY",
+        help="exact dedicated absolute local Xpra environment directory",
+    )
+    parser.add_argument(
         "application",
         nargs=argparse.REMAINDER,
         metavar="APP [ARG ...]",
@@ -133,11 +192,88 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _diagnose() -> int:
+def parameters(parser: argparse.ArgumentParser) -> dict[str, argparse.Action]:
+    """Map each operator parameter's environment alias to its flag."""
+    selected: dict[str, argparse.Action] = {}
+    for action in parser._actions:
+        if not action.option_strings or action.dest in COMMANDS:
+            continue
+        name = next(item for item in action.option_strings if item.startswith("--"))
+        selected[ALIAS_PREFIX + name[2:].upper().replace("-", "_")] = action
+    return selected
+
+
+def _repeatable(action: argparse.Action) -> bool:
+    return isinstance(action, argparse._AppendAction)
+
+
+def _alias_item(
+    parser: argparse.ArgumentParser, alias: str, action: argparse.Action, raw: str
+) -> Any:
+    convert = action.type
+    try:
+        value = convert(raw) if callable(convert) else raw
+    except (TypeError, ValueError):
+        parser.error(f"{alias}: invalid value: {raw!r}")
+    if action.choices is not None and value not in action.choices:
+        choices = ", ".join(str(choice) for choice in action.choices)
+        parser.error(f"{alias}: invalid choice: {raw!r} (choose from {choices})")
+    return value
+
+
+def _alias_value(
+    parser: argparse.ArgumentParser, alias: str, action: argparse.Action, raw: str
+) -> Any:
+    if action.nargs == 0:
+        if raw not in BOOLEAN_ALIAS_VALUES:
+            parser.error(f"{alias}: expected one of {', '.join(BOOLEAN_ALIAS_VALUES)}")
+        return BOOLEAN_ALIAS_VALUES[raw]
+    if _repeatable(action):
+        return [
+            _alias_item(parser, alias, action, item)
+            for item in raw.split(LIST_SEPARATORS[action.dest])
+        ]
+    return _alias_item(parser, alias, action, raw)
+
+
+def parse_arguments(
+    parser: argparse.ArgumentParser,
+    argv: Sequence[str] | None = None,
+    environment: Mapping[str, str] | None = None,
+) -> tuple[argparse.Namespace, frozenset[str]]:
+    """Resolve each parameter from its flag, then its alias, then its default.
+
+    Return the namespace and the parameters given explicitly on the command line.
+    """
+    environment = os.environ if environment is None else environment
+    aliases = parameters(parser)
+    # argparse keeps a preset attribute, so an untouched marker means no flag.
+    unset = {
+        action.dest: None if _repeatable(action) else _UNSET
+        for action in aliases.values()
+    }
+    args = parser.parse_args(argv, namespace=argparse.Namespace(**unset))
+    explicit = frozenset(
+        dest for dest, marker in unset.items() if getattr(args, dest) is not marker
+    )
+    for alias, action in aliases.items():
+        if action.dest in explicit:
+            continue
+        raw = environment.get(alias)
+        if raw is None or (action.dest in AUTHORITY and explicit & AUTHORITY):
+            value = copy.copy(action.default)
+        else:
+            value = _alias_value(parser, alias, action, raw)
+        setattr(args, action.dest, value)
+    return args, explicit
+
+
+def _diagnose(directory: Path | None = None) -> int:
     """Report immutable bundled inputs and actionable host prerequisites."""
     from .live_config import LIVE_CLI_PATH, NETWORK_PROFILES_PATH
 
     failed = False
+    launcher: Path | None = None
     print(f"elsewindow: {__version__}")
     try:
         wrapper_version = distribution_version("ssh-wrapper")
@@ -153,6 +289,7 @@ def _diagnose() -> int:
         ("session_bus.py", files("elsewindow").joinpath("session_bus.py")),
         ("desktop.py", files("elsewindow").joinpath("desktop.py")),
         ("log_transport.py", files("elsewindow").joinpath("log_transport.py")),
+        ("quic.py", files("elsewindow").joinpath("quic.py")),
         (xpra_runtime.LOCK_PATH.name, xpra_runtime.LOCK_PATH),
         (xpra_runtime.BUILD_LOCK_PATH.name, xpra_runtime.BUILD_LOCK_PATH),
     ):
@@ -183,10 +320,8 @@ def _diagnose() -> int:
         else:
             print(f"{command}: {resolved}")
             if command == "xpra":
-                from pathlib import Path
-
                 try:
-                    prepared_launcher(Path(resolved))
+                    launcher = prepared_launcher(Path(resolved), directory)
                 except XpraRuntimeError as error:
                     print(
                         f"elsewindow: xpra_environment_unprepared: {error}",
@@ -196,11 +331,39 @@ def _diagnose() -> int:
                 else:
                     print("xpra-environment: verified")
     if not failed:
-        _diagnose_optional()
+        assert launcher is not None
+        _diagnose_optional(launcher)
     return int(failed)
 
 
-def _diagnose_optional() -> None:
+def _diagnose_quic(launcher: Path) -> None:
+    version = ""
+    try:
+        result = subprocess.run(
+            [str(launcher.with_name("python")), "-I", "-c", LOCAL_PROBE],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env=xpra_environment(DEFAULT_LOG_LEVEL),
+            timeout=15,
+            check=False,
+        )
+        if result.returncode == 0:
+            version = result.stdout.decode("utf-8", errors="replace").strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if aioquic_supported(version):
+        print(f"optional-local-quic: available (aioquic {version})")
+        return
+    print("optional-local-quic: unavailable")
+    print(
+        "elsewindow: warning: --transport=quic needs aioquic 1.2 or newer in the "
+        "local Xpra environment. On Debian/Ubuntu, install python3-aioquic. "
+        "The default SSH transport remains available.",
+        file=sys.stderr,
+    )
+
+
+def _diagnose_optional(launcher: Path) -> None:
     try:
         result = subprocess.run(
             probe_argv("client"),
@@ -231,6 +394,7 @@ def _diagnose_optional() -> None:
             "VA-API driver. Ordinary RGB sessions remain available.",
             file=sys.stderr,
         )
+    _diagnose_quic(launcher)
     journal = Journal(DEFAULT_LOG_LEVEL, "client")
     try:
         journal.open()
@@ -285,30 +449,22 @@ async def _run_with_signals(config: XpraConfig) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     """Validate configuration, run one session, and return a stable exit code."""
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args, explicit = parse_arguments(parser, argv)
     if args.diagnose or args.prepare_xpra:
-        if (
-            args.ssh_alias is not None
-            or args.host is not None
-            or args.user is not None
-            or args.port != 22
-            or args.application
-            or args.env
-        ):
+        # Aliased session inputs may be exported globally; only flags conflict.
+        if explicit & SESSION_INPUTS or args.application:
             parser.error(
                 "setup and diagnosis cannot be combined with session or application inputs"
             )
         if args.diagnose:
-            return _diagnose()
-        from pathlib import Path
-
+            return _diagnose(args.xpra_venv)
         try:
             xpra = shutil.which("xpra")
             if xpra is None:
                 raise XpraRuntimeError(
                     "install the supported system Xpra packages first"
                 )
-            prepare(Path(xpra))
+            prepare(Path(xpra), args.xpra_venv)
         except (OSError, ValueError, XpraRuntimeError) as error:
             detail = (
                 str(error)

@@ -120,6 +120,7 @@ def smoke(artifact: Path, *, root: Path, wheels: Path) -> None:
             "journal.py",
             "session_bus.py",
             "log_transport.py",
+            "quic.py",
             "requirements-xpra.txt",
             "requirements-xpra-build.txt",
         ):

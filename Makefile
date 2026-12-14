@@ -141,8 +141,8 @@ help:
 runtime-venv: runtime-python-venv xpra-venv
 
 xpra-venv: runtime-python-venv xpra-requirements
-	@PYTHONPATH='$(CURDIR)' ELSEWINDOW_XPRA_VENV='$(CURDIR)/$(XPRA_VENV)' \
-		$(RUNTIME_PYTHON) -m elsewindow --prepare-xpra
+	@PYTHONPATH='$(CURDIR)' $(RUNTIME_PYTHON) -m elsewindow --prepare-xpra \
+		--xpra-venv='$(CURDIR)/$(XPRA_VENV)'
 
 xpra-opengl-check: runtime-venv
 	@'$(XPRA_VENV)/bin/xpra' opengl

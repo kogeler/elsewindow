@@ -26,6 +26,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from elsewindow import quic
 from elsewindow.desktop import (
     APPLICATION_LOADER,
     application_argv,
@@ -45,7 +46,9 @@ from elsewindow.journal import (
 from elsewindow.log_transport import LOG_PROTOCOL
 from elsewindow.session_bus import OwnedSessionBus, SessionBusError
 
-SCHEMA = 1
+# Schema 2 records the transport; schema 1 records were created over SSH.
+SCHEMA = 2
+SCHEMAS = frozenset({1, SCHEMA})
 MAX_BYTES = 128 * 1024
 COMMAND_TIMEOUT = 15
 LOADER = REMOTE_LOADER
@@ -304,7 +307,7 @@ def read_record(root: Path, key: str) -> dict[str, Any] | None:
     value = json.loads(data) if len(data) <= MAX_BYTES else None
     if (
         not isinstance(value, dict)
-        or value.get("schema") != SCHEMA
+        or value.get("schema") not in SCHEMAS
         or value.get("key") != key
         or not isinstance(value.get("token"), str)
         or TOKEN.fullmatch(value["token"]) is None
@@ -383,6 +386,7 @@ def verify_unit(record: dict[str, Any] | None, state: dict[str, str]) -> None:
 
 
 def public_record(record: dict[str, Any], *, created: bool = False) -> dict[str, Any]:
+    listener = record.get("quic")
     return {
         name: record.get(name)
         for name in (
@@ -396,7 +400,55 @@ def public_record(record: dict[str, Any], *, created: bool = False) -> dict[str,
             "session_name",
             "server_features",
         )
-    } | {"created": created}
+    } | {
+        "created": created,
+        "transport": record.get("transport", "ssh"),
+        "quic": None
+        if listener is None
+        else {
+            name: listener.get(name)
+            for name in ("directory", "binds", "port", "cert_sha256")
+        },
+    }
+
+
+def quic_listener(value: Any, root: Path, key: str) -> dict[str, Any] | None:
+    """Validate a new session's QUIC listener request against the shared policy."""
+    if value is None:
+        return None
+    try:
+        ports = value["ports"]
+        if (
+            not isinstance(ports, list)
+            or not ports
+            or len(ports) > quic.MAX_PORTS
+            or any(
+                type(port) is not int
+                or not quic.MIN_PORT <= port <= quic.MAX_PORT
+                or port in quic.RESERVED_PORTS
+                for port in ports
+            )
+            or len(set(ports)) != len(ports)
+        ):
+            raise ValueError("invalid QUIC ports")
+        binds = value["binds"]
+        if (
+            not isinstance(binds, list)
+            or not binds
+            or list(quic.parse_binds(binds)) != binds
+        ):
+            raise ValueError("invalid QUIC binds")
+    except (KeyError, TypeError, ValueError) as error:
+        raise AgentError(
+            "invalid_configuration", "invalid persistent QUIC listener"
+        ) from error
+    return {
+        "ports": ports,
+        "binds": binds,
+        "directory": quic.material_directory(str(root.parent), key),
+        "port": None,
+        "cert_sha256": None,
+    }
 
 
 def canonical_server(
@@ -458,6 +510,7 @@ def ensure(request: dict[str, Any], source: str) -> dict[str, Any]:
     requested_sha256 = digest(["xpra", *requested[3:]])
     session_name = f"elsewindow-{key[:16]}"
     argv_sha256 = digest(["xpra", *server[3:]])
+    listener = quic_listener(request.get("quic"), root, key)
     features = request.get("server_features")
     if features is not None and (
         not isinstance(features, dict)
@@ -521,6 +574,8 @@ def ensure(request: dict[str, Any], source: str) -> dict[str, Any]:
             "log_level": level,
             "journal_protocol": LOG_PROTOCOL,
             "log_session": session,
+            "transport": "ssh" if listener is None else "quic",
+            "quic": listener,
         }
         write_record(root, record)
         command = (
@@ -594,10 +649,48 @@ def serve(request: dict[str, Any]) -> None:
     journal: Journal | None = None
     streams: list[XpraLogStream] = []
     bus = OwnedSessionBus()
+    material: Path | None = None
 
     def stop(_signal: int, _frame: Any) -> None:
         nonlocal stopping
         stopping = True
+
+    def relay(process: subprocess.Popen[bytes], record: dict[str, Any]) -> int | None:
+        assert journal is not None
+        assert process.stdout is not None and process.stderr is not None
+        with selectors.DefaultSelector() as selector:
+            for stream, is_error in ((process.stdout, False), (process.stderr, True)):
+                log = XpraLogStream(journal, stderr=is_error, pid=process.pid)
+                streams.append(log)
+                selector.register(stream, selectors.EVENT_READ, log)
+            pending = b""
+            exited_at = None
+            while selector.get_map() and not stopping:
+                if material is not None:
+                    quic.expire_secret(material)
+                for event, _mask in selector.select(timeout=0.2):
+                    chunk = os.read(event.fd, 4096)
+                    if not chunk:
+                        event.data.finish()
+                        selector.unregister(event.fileobj)
+                        continue
+                    event.data.feed(chunk)
+                    if event.fileobj is not process.stdout:
+                        continue
+                    pending += chunk
+                    while b"\n" in pending:
+                        line, _, pending = pending.partition(b"\n")
+                        display = line.decode("ascii", errors="replace").strip()
+                        if DISPLAY.fullmatch(display) and not record.get("display"):
+                            with locked(root, key):
+                                record["display"] = display
+                                write_record(root, record)
+                    pending = pending[-1024:]
+                if process.poll() is not None:
+                    exited_at = exited_at or time.monotonic()
+                    if time.monotonic() - exited_at > 1:
+                        break
+        return process.poll()
 
     for selected in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(selected, stop)
@@ -625,54 +718,74 @@ def serve(request: dict[str, Any]) -> None:
                 worker_start=process_start(os.getpid()),
                 invocation=invocation,
             )
-            process = subprocess.Popen(
-                record["server"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=bus.start_optional(
-                    xpra_environment(journal.level),
-                    lambda message: journal.emit(PRIORITIES["warning"], message),
-                ),
-            )
-            record.update(xpra_pid=process.pid, xpra_start=process_start(process.pid))
+            listener = record.get("quic")
+            if listener is not None:
+                material = Path(listener["directory"])
+                listener["cert_sha256"] = quic.create_material(material)
             write_record(root, record)
-        journal.emit(PRIORITIES["info"], "persistent Xpra process started")
-        assert process.stdout is not None and process.stderr is not None
-        with selectors.DefaultSelector() as selector:
-            for stream, is_error in ((process.stdout, False), (process.stderr, True)):
-                log = XpraLogStream(journal, stderr=is_error, pid=process.pid)
-                streams.append(log)
-                selector.register(stream, selectors.EVENT_READ, log)
-            pending = b""
-            exited_at = None
-            while selector.get_map() and not stopping:
-                for event, _mask in selector.select(timeout=0.2):
-                    chunk = os.read(event.fd, 4096)
-                    if not chunk:
-                        event.data.finish()
-                        selector.unregister(event.fileobj)
-                        continue
-                    event.data.feed(chunk)
-                    if event.fileobj is not process.stdout:
-                        continue
-                    pending += chunk
-                    while b"\n" in pending:
-                        line, _, pending = pending.partition(b"\n")
-                        display = line.decode("ascii", errors="replace").strip()
-                        if DISPLAY.fullmatch(display) and not record.get("display"):
-                            with locked(root, key):
-                                record["display"] = display
-                                write_record(root, record)
-                    pending = pending[-1024:]
-                if process.poll() is not None:
-                    exited_at = exited_at or time.monotonic()
-                    if time.monotonic() - exited_at > 1:
-                        break
+        environment = bus.start_optional(
+            xpra_environment(journal.level),
+            lambda message: journal.emit(PRIORITIES["warning"], message),
+        )
+        base = list(record["server"])
+        candidates: Any = ((0, base),)
+        if listener is not None:
+            candidates = quic.attempts(base, listener)
+        for port, attempt in candidates:
+            with locked(root, key):
+                process = subprocess.Popen(
+                    attempt,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=environment,
+                )
+                # The record names the exact server, including its QUIC port.
+                record.update(
+                    server=attempt,
+                    argv_sha256=digest(["xpra", *attempt[3:]]),
+                    xpra_pid=process.pid,
+                    xpra_start=process_start(process.pid),
+                )
+                if listener is not None:
+                    listener["port"] = port
+                write_record(root, record)
+            journal.emit(PRIORITIES["info"], "persistent Xpra process started")
+            status = relay(process, record)
+            for pipe in (process.stdout, process.stderr):
+                if pipe is not None:
+                    pipe.close()
+            if (
+                listener is None
+                or status != quic.SOCKET_CREATION_ERROR
+                or stopping
+                or record.get("display")
+            ):
+                break
+            journal.emit(
+                PRIORITIES["warning"],
+                f"QUIC UDP port {port} could not be bound; trying the next port",
+            )
+        else:
+            journal.emit(
+                PRIORITIES["error"],
+                "quic_ports_exhausted: no QUIC UDP port in the selected range could be bound",
+            )
+        if material is not None and stopping:
+            # Remove the key before systemd's stop timeout can end in SIGKILL.
+            quic.remove_material(material)
     except SessionBusError as error:
         if journal is not None:
             journal.emit(PRIORITIES["error"], str(error))
         raise AgentError("notification_bus_unavailable", str(error)) from error
+    except ImportError as error:
+        if journal is not None:
+            journal.emit(
+                PRIORITIES["error"], "cannot create the remote QUIC certificate"
+            )
+        raise AgentError(
+            "persistent_start_failed", "cannot create the remote QUIC certificate"
+        ) from error
     finally:
         if process is not None:
             if process.poll() is None:
@@ -693,6 +806,8 @@ def serve(request: dict[str, Any]) -> None:
                     PRIORITIES["error" if process.returncode else "info"],
                     f"persistent Xpra process exited with status {process.returncode}",
                 )
+        if material is not None:
+            quic.remove_material(material)
         bus.close()
         if journal is not None:
             journal.close()

@@ -262,6 +262,76 @@ def test_remote_payload_preserves_display_exit_and_separate_journal_records(
     assert b"status 23" in text
 
 
+@pytest.mark.parametrize("exhausted", (False, True))
+def test_remote_relay_retries_a_lost_quic_port_and_removes_its_material(
+    receiver: socket.socket, tmp_path: Path, exhausted: bool
+) -> None:
+    from elsewindow import quic
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    directory = runtime / quic.MATERIAL_ROOT / ("a" * 32)
+    observed = tmp_path / "observed"
+    # The fake server refuses every port but the last, like a lost bind race.
+    program = (
+        "import json,os,sys;from pathlib import Path;"
+        f"d=Path({str(directory)!r});"
+        "assert (d/'cert.pem').is_file() and (d/'key.pem').is_file();"
+        "binds=[a for a in sys.argv if a.startswith('--bind-quic=')];"
+        f"Path({str(observed)!r}).open('a').write(json.dumps(binds)+'\\n');"
+        f"sys.exit(22) if {exhausted!r} or '14602' not in binds[0] else None;"
+        "print('wayland-4',flush=True)"
+    )
+    request = {
+        "ports": [14600, 14601, 14602],
+        "binds": ["::"],
+        "directory": str(directory),
+    }
+    main = (
+        "from elsewindow import journal as j, quic as q\n"
+        "q.busy_udp_ports=lambda proc=None: {14601}\n"
+        f"j.JOURNAL_SOCKET={receiver.getsockname()!r}\n"
+        "raise SystemExit(j.remote_main(sys.argv[2:]))"
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            journal.REMOTE_LOADER,
+            journal.remote_source(main),
+            "warning",
+            "a" * 32,
+            base64.b64encode(
+                json.dumps([sys.executable, "-c", program]).encode()
+            ).decode(),
+            base64.b64encode(json.dumps(request).encode()).decode(),
+        ],
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    attempts = [json.loads(line) for line in observed.read_text().splitlines()]
+    assert attempts == [
+        ["--bind-quic=[::]:14600,retry=yes"],
+        ["--bind-quic=[::]:14602,retry=yes"],
+    ]
+    assert not directory.exists()
+    messages = []
+    while True:
+        try:
+            messages.append(message(receiver)[1])
+        except TimeoutError:
+            break
+    assert b"QUIC UDP port 14600 could not be bound; trying the next port" in messages
+    if exhausted:
+        assert result.returncode == quic.SOCKET_CREATION_ERROR
+        assert any(text.startswith(b"quic_ports_exhausted") for text in messages)
+    else:
+        assert result.returncode == 0
+        assert result.stdout == b"wayland-4\n"
+
+
 @pytest.mark.parametrize("level", journal.LOG_LEVELS)
 @pytest.mark.parametrize("side", ("client", "server"))
 def test_every_level_has_one_filter_for_both_destinations(

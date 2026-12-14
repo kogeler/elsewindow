@@ -11,32 +11,47 @@ import pytest
 
 from tests.live_support.application import parse_arguments
 from tests.live_support.process import LiveFailure
-from tests.live_support.xpra import LIVE_CASES, resumed_cases
-from tests.live_support.xpra_target import AGENT_CASE
+from tests.live_support.xpra import LIVE_CASES, resumed_cases, split_case
+from tests.live_support.xpra_target import AGENT_CASE, QUIC_CASE
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_matrix_order_and_resumed_tails() -> None:
     assert LIVE_CASES == (
-        "linger-declined",
-        "linger",
-        "detach",
-        "abrupt",
-        "persistent",
-        AGENT_CASE,
+        "linger-declined@ssh",
+        "linger-declined@quic",
+        "linger@ssh",
+        "linger@quic",
+        "detach@ssh",
+        "detach@quic",
+        "abrupt@ssh",
+        "abrupt@quic",
+        "persistent@ssh",
+        "persistent@quic",
+        f"{AGENT_CASE}@ssh",
+        f"{AGENT_CASE}@quic",
+        QUIC_CASE,
     )
     assert resumed_cases(None) == LIVE_CASES
-    assert resumed_cases("persistent") == ("persistent", AGENT_CASE)
-    assert resumed_cases(AGENT_CASE) == (AGENT_CASE,)
-    with pytest.raises(LiveFailure, match="unknown live case"):
-        resumed_cases("scenario")
+    assert resumed_cases("persistent@quic") == (
+        "persistent@quic",
+        f"{AGENT_CASE}@ssh",
+        f"{AGENT_CASE}@quic",
+        QUIC_CASE,
+    )
+    assert resumed_cases(QUIC_CASE) == (QUIC_CASE,)
+    assert split_case("detach@quic") == ("detach", "quic")
+    assert split_case(QUIC_CASE) == (QUIC_CASE, "quic")
+    for unknown in ("scenario", "persistent", "detach@udp"):
+        with pytest.raises(LiveFailure, match="unknown live case"):
+            resumed_cases(unknown)
 
 
 def test_harness_exposes_one_resume_point() -> None:
     arguments = ("--target-image", "target", "--client-image", "client")
     assert parse_arguments(list(arguments)).from_case is None
-    resumed = parse_arguments([*arguments, "--from-case", "abrupt"])
-    assert resumed.from_case == "abrupt"
+    resumed = parse_arguments([*arguments, "--from-case", "abrupt@quic"])
+    assert resumed.from_case == "abrupt@quic"
     with pytest.raises(SystemExit):
         parse_arguments([*arguments, "--from-case", "unknown"])

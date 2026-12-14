@@ -20,6 +20,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 LIVE_DRIVER = PROJECT_ROOT / "tests/live_xpra_e2e.py"
 LIVE_EVIDENCE_PREFIX = "elsewindow-live-evidence: "
 TARGET_ALIAS = "elsewindow-podman-e2e"
+# The same target behind a ProxyCommand, which QUIC cannot follow.
+PROXIED_ALIAS = "elsewindow-podman-e2e-proxied"
+# Held by an unrelated account during the QUIC case to exhaust a port range.
+QUIC_BUSY_PORTS = (14690, 14691)
 CLIENT_HOME = Path("/home/box")
 CLIENT_XPRA_VENV = "/work/xpra-venv"
 OWNER_LABEL = "io.elsewindow.live.owner"

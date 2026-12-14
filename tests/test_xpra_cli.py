@@ -15,7 +15,9 @@ from tools.runtime_dependency import runtime_version
 
 
 def _path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("elsewindow.config.prepared_launcher", lambda path: path)
+    monkeypatch.setattr(
+        "elsewindow.config.prepared_launcher", lambda path, _directory=None: path
+    )
     for name in ("ssh", "false", "python3", "xpra"):
         executable = tmp_path / name
         executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -61,7 +63,7 @@ def test_optional_diagnostics_warn_without_failing(
     import subprocess
 
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/" + name)
-    monkeypatch.setattr(cli, "prepared_launcher", lambda path: path)
+    monkeypatch.setattr(cli, "prepared_launcher", lambda path, _directory=None: path)
     monkeypatch.setattr(
         cli.subprocess,
         "run",
@@ -77,6 +79,8 @@ def test_optional_diagnostics_warn_without_failing(
     assert cli.main(["--diagnose"]) == 0
     output = capsys.readouterr()
     assert "optional-local-notifications: unavailable" in output.out
+    assert "optional-local-quic: unavailable" in output.out
+    assert "python3-aioquic" in output.err
     assert "python3-dbus" in output.err and "dunst" in output.err
     assert "journald is unavailable" in output.err
     assert "optional-remote-features: checked after SSH" in output.out

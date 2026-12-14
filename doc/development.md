@@ -122,9 +122,10 @@ GTK OpenGL, common/server modules, X11 bindings, and Ubuntu Wayland modules
 exactly once across the selected DEB set, not in one named package, so a release
 can move a file between selected packages. APT explicitly requests `libva-drm2`,
 `python3-opengl`, `python3-venv`, `dbus-daemon`, `python3-dbus`, `python3-gi`,
-`xdg-desktop-portal`, and `xdg-desktop-portal-gtk`;
+`xdg-desktop-portal`, `xdg-desktop-portal-gtk`, and `python3-aioquic`;
 post-install verification imports every
-required module. Any
+required module, including Xpra's QUIC client and listener, and requires
+aioquic 1.2 or newer. Any
 missing, duplicate, symlinked, or unsafe payload fails before mutation.
 
 Resolve and prepare the pinned release-backed client and target images with:
@@ -183,11 +184,49 @@ enables the fixture account's linger through one SSH login and the same sudo
 rule the consent case uses, because the later persistent cases require it.
 
 ```bash
-make live-test LIVE_FROM=persistent
+make live-test LIVE_FROM=persistent@quic
 ```
 
-The cases run in this order: `linger-declined`, `linger`, `detach`, `abrupt`
-(four repetitions), `persistent`, `agent-notification`.
+Every lifecycle case runs once per transport and is named `CASE@TRANSPORT`.
+The cases run in this order: `linger-declined@ssh`, `linger-declined@quic`,
+`linger@ssh`, `linger@quic`, `detach@ssh`, `detach@quic`, `abrupt@ssh` and
+`abrupt@quic` (four repetitions each), `persistent@ssh`, `persistent@quic`,
+`agent-notification@ssh`, `agent-notification@quic`, and `quic`. Each consent
+case first disables the fixture account's linger. A QUIC case runs its fixture
+application with a distinct marker argument: a persistent log ID is stable per
+remote application, so the same command over both transports would share one ID
+and mix the two cases' journal records.
+
+Client and target share the internal Podman network, so QUIC needs no
+published port. In each SSH case the remote Xpra server must own no UDP or TCP
+socket; in each QUIC case it must own exactly the planned UDP sockets on one
+port and no TCP socket, and every QUIC key, certificate and secret must be gone
+when the case ends. `detach@quic` gives its concurrent session a different
+port. `persistent@quic` resumes the QUIC-started service once over SSH, and
+`persistent@ssh` proves that a QUIC resume of an SSH-started service fails
+with `quic_transport_mismatch` without touching it.
+
+The QUIC cases skip the GUI-defaults exercise (input, cursor, modal dialog and
+notification checks) that the SSH cases run. Its burst of full repaints hits
+the [known QUIC limitation](cli.md#quic-listener): without send backpressure
+the remote server runs out of memory, so the step would only report that known
+defect. Restore it once the maintained fork bounds QUIC writes.
+
+The `quic` case covers the listener's protections and refusals:
+
+- an alias with `ProxyCommand` fails with `quic_host_required` before
+  authenticating;
+- with a session attached, the one-time secret is already gone, and outsider
+  attaches with a foreign certificate or with the consumed secret are refused
+  while the session stays attached;
+- an HTTP/3 probe (`tests/live_support/quic_probe.py`) gets `404` from
+  Xpra's info scripts, and a WebTransport session is never accepted (Xpra
+  leaves it unanswered); the attached session keeps working afterwards;
+- the session survives 75 idle seconds, beyond aioquic's 60-second timeout;
+- a listener bound only to `127.0.0.1` is unreachable from the client and
+  fails with `quic_unreachable`, which also proves that an explicit
+  `--quic-bind` is the only listener;
+- ports held by an unrelated account fail with `quic_ports_exhausted`.
 
 The full test builds and verifies the wheel, excludes package source from its
 payload, clean-installs the wheel as the disposable client user, and proves
@@ -211,7 +250,8 @@ including empty values and literal shell syntax, and compare the GUI fixture's
 observed environment on every attach and reconnect. Unit tests cover local value
 capture, helper isolation, custom executable search paths, and rejection of
 changed persistent environments.
-Unexpected TCP-listener failures include bounded address details.
+Unexpected TCP-listener failures include bounded address details, and
+unexpected Xpra server sockets are reported in full.
 The target masks the package's `xpra.socket` and `xpra.service`; only SSH may
 listen on TCP.
 Ordinary abrupt master loss is repeated at the default log level within the

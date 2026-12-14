@@ -20,8 +20,10 @@ import sys
 import time
 import zlib
 from importlib.resources import files
+from pathlib import Path
 from typing import Any
 
+from . import quic
 from .desktop import FEATURE_PREFIX
 from .log_transport import MAX_MESSAGE, MAX_QUEUE, SESSION, Publisher
 from .session_bus import OwnedSessionBus, SessionBusError
@@ -39,7 +41,7 @@ REMOTE_LOADER = (
     "import base64,json,sys,types,zlib;"
     "d=json.loads(zlib.decompress(base64.b64decode(sys.argv[1])));"
     "p=types.ModuleType('elsewindow');p.__path__=[];sys.modules[p.__name__]=p;"
-    "\nfor n in ('desktop','session_bus','log_transport','journal'):\n"
+    "\nfor n in ('desktop','session_bus','log_transport','quic','journal'):\n"
     " m=types.ModuleType('elsewindow.'+n);m.__source__=d[n];sys.modules[m.__name__]=m;"
     "exec(compile(d[n],'<elsewindow-'+n+'>','exec'),m.__dict__)\n"
     "exec(compile(d['main'],'<elsewindow-agent>','exec'))"
@@ -390,14 +392,21 @@ def remote_source(main: str) -> str:
         "session_bus": files("elsewindow").joinpath("session_bus.py").read_text(),
         "journal": files("elsewindow").joinpath("journal.py").read_text(),
         "log_transport": files("elsewindow").joinpath("log_transport.py").read_text(),
+        "quic": files("elsewindow").joinpath("quic.py").read_text(),
         "main": main,
     }
     return base64.b64encode(zlib.compress(json.dumps(payload).encode())).decode()
 
 
 def remote_argv(
-    argv: tuple[str, ...], level: str, session: str, *, with_session_bus: bool = False
+    argv: tuple[str, ...],
+    level: str,
+    session: str,
+    *,
+    with_session_bus: bool = False,
+    quic_request: dict[str, Any] | None = None,
 ) -> tuple[str, ...]:
+    """Run argv under the remote relay; a QUIC request lets it choose the port."""
     return (
         "python3",
         "-c",
@@ -409,18 +418,24 @@ def remote_argv(
         level,
         session,
         base64.b64encode(json.dumps(argv).encode()).decode(),
+        *(
+            ()
+            if quic_request is None
+            else (base64.b64encode(json.dumps(quic_request).encode()).decode(),)
+        ),
     )
 
 
 def remote_main(arguments: list[str], *, with_session_bus: bool = False) -> int:
     """Relay ordinary remote output inside the already owned process group."""
-    level, session, encoded = arguments
+    level, session, encoded, *extra = arguments
     journal = Journal(level, "server", session)
     child: subprocess.Popen[bytes] | None = None
     stopping_at: float | None = None
     forwarding = ForwardedOutput(journal)
     streams: list[XpraLogStream] = []
     bus = OwnedSessionBus()
+    material: Path | None = None
 
     def stop(_signal: int, _frame: Any) -> None:
         nonlocal stopping_at
@@ -428,65 +443,104 @@ def remote_main(arguments: list[str], *, with_session_bus: bool = False) -> int:
         # another SIGTERM here can interrupt Xpra's graceful socket cleanup.
         stopping_at = stopping_at or time.monotonic()
 
+    def relay(process: subprocess.Popen[bytes]) -> int:
+        assert process.stdout is not None and process.stderr is not None
+        exited_at = None
+        with selectors.DefaultSelector() as selector:
+            for stream, is_error in ((process.stdout, False), (process.stderr, True)):
+                log = XpraLogStream(journal, stderr=is_error, pid=process.pid)
+                streams.append(log)
+                selector.register(stream, selectors.EVENT_READ, log)
+            while selector.get_map():
+                forwarding.flush()
+                if material is not None:
+                    quic.expire_secret(material)
+                    if stopping_at is not None:
+                        # Remove the key before the owner's grace period can
+                        # end in SIGKILL; a stopping server accepts no handshake.
+                        quic.remove_material(material)
+                for event, _mask in selector.select(timeout=0.2):
+                    data = os.read(event.fd, 4096)
+                    if data:
+                        event.data.feed(data)
+                        destination = 2 if event.fileobj is process.stderr else 1
+                        forwarding.feed(destination, data)
+                    else:
+                        event.data.finish()
+                        selector.unregister(event.fileobj)
+                if process.poll() is not None:
+                    exited_at = exited_at or time.monotonic()
+                    if time.monotonic() - exited_at > 1:
+                        break
+                if stopping_at is not None and time.monotonic() - stopping_at > 5:
+                    break
+        return process.wait(timeout=5)
+
     for selected in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         signal.signal(selected, stop)
     try:
         journal.open_optional()
         argv = json.loads(base64.b64decode(encoded))
+        request = json.loads(base64.b64decode(extra[0])) if extra else None
         environment = xpra_environment(level)
         if with_session_bus:
             environment = bus.start_optional(
                 environment,
                 lambda message: journal.emit(PRIORITIES["warning"], message),
             )
-        child = subprocess.Popen(
-            argv,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=environment,
-        )
-        journal.emit(PRIORITIES["info"], "remote Xpra process started")
-        assert child.stdout is not None and child.stderr is not None
-        exited_at = None
-        with selectors.DefaultSelector() as selector:
-            for stream, is_error in ((child.stdout, False), (child.stderr, True)):
-                log = XpraLogStream(journal, stderr=is_error, pid=child.pid)
-                streams.append(log)
-                selector.register(
-                    stream,
-                    selectors.EVENT_READ,
-                    log,
-                )
-            while selector.get_map():
-                forwarding.flush()
-                for event, _mask in selector.select(timeout=0.2):
-                    data = os.read(event.fd, 4096)
-                    if data:
-                        event.data.feed(data)
-                        destination = 2 if event.fileobj is child.stderr else 1
-                        forwarding.feed(destination, data)
-                    else:
-                        event.data.finish()
-                        selector.unregister(event.fileobj)
-                if child.poll() is not None:
-                    exited_at = exited_at or time.monotonic()
-                    if time.monotonic() - exited_at > 1:
-                        break
-                if stopping_at is not None and time.monotonic() - stopping_at > 5:
-                    break
-        status = child.wait(timeout=5)
+        candidates: Any = ((0, argv),)
+        if request is not None:
+            material = Path(request["directory"])
+            quic.create_material(material)
+            candidates = quic.attempts(argv, request)
+        status = quic.SOCKET_CREATION_ERROR
+        for port, attempt in candidates:
+            child = subprocess.Popen(
+                attempt,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=environment,
+            )
+            journal.emit(PRIORITIES["info"], "remote Xpra process started")
+            status = relay(child)
+            for pipe in (child.stdout, child.stderr):
+                if pipe is not None:
+                    pipe.close()
+            if (
+                request is None
+                or status != quic.SOCKET_CREATION_ERROR
+                or stopping_at is not None
+            ):
+                break
+            journal.emit(
+                PRIORITIES["warning"],
+                f"QUIC UDP port {port} could not be bound; trying the next port",
+            )
+        else:
+            journal.emit(
+                PRIORITIES["error"],
+                "quic_ports_exhausted: no QUIC UDP port in the selected range could be bound",
+            )
         journal.emit(
             PRIORITIES["error" if status else "info"],
             f"remote Xpra process exited with status {status}",
         )
         return status if status >= 0 else 128 - status
-    except (OSError, JournalError, SessionBusError, subprocess.TimeoutExpired) as error:
-        message = (
-            str(error)
-            if isinstance(error, (JournalError, SessionBusError))
-            else "remote Xpra journal relay failed"
-        )
+    except (
+        OSError,
+        ImportError,
+        ValueError,
+        JournalError,
+        SessionBusError,
+        subprocess.TimeoutExpired,
+    ) as error:
+        if isinstance(error, (JournalError, SessionBusError)):
+            message = str(error)
+        elif child is None and material is not None:
+            message = "cannot create the remote QUIC certificate"
+        else:
+            message = "remote Xpra journal relay failed"
         journal.emit(PRIORITIES["error"], message)
         forwarding.feed(2, f"elsewindow: {message}\n".encode())
         return 1
@@ -502,6 +556,8 @@ def remote_main(arguments: list[str], *, with_session_bus: bool = False) -> int:
             for pipe in (child.stdout, child.stderr):
                 if pipe is not None:
                     pipe.close()
+        if material is not None:
+            quic.remove_material(material)
         bus.close()
         for log_stream in streams:
             log_stream.finish()

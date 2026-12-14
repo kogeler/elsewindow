@@ -490,7 +490,7 @@ def test_session_metadata_probe_validates_identity_without_connecting(
             expected_argv_sha256,
         )
 
-    assert (ready.returncode, ready.stdout, ready.stderr) == (0, b"", b"")
+    assert (ready.returncode, ready.stdout, ready.stderr) == (0, b"0\n", b"")
     assert mismatch.returncode == 2
     assert ambiguous.returncode == 2
     assert ambiguous.stderr == b"metadata-duplicate-config-field\n"

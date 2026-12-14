@@ -28,7 +28,9 @@ def _executable(path: Path) -> None:
 
 @pytest.fixture
 def executable_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    monkeypatch.setattr("elsewindow.config.prepared_launcher", lambda path: path)
+    monkeypatch.setattr(
+        "elsewindow.config.prepared_launcher", lambda path, _directory=None: path
+    )
     for name in ("ssh", "false", "python3", "xpra"):
         _executable(tmp_path / name)
     monkeypatch.setenv("PATH", str(tmp_path))

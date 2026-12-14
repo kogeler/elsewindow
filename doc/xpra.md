@@ -34,7 +34,9 @@ Run `make runtime-venv` before using the launcher. The local and remote systems
 need OpenSSH, `false`, Python 3, and the compatible maintained-fork Xpra
 packages, plus an accessible systemd journal on each host. Notification support
 requires the distribution's `dbus-daemon` and `python3-dbus`; the project installer
-installs both explicitly. The remote Xpra
+installs both explicitly. The optional [QUIC transport](cli.md#data-transport)
+needs `python3-aioquic` (aioquic 1.2 or newer) on both hosts, which the
+installer also installs. The remote Xpra
 installation must provide the `seamless` Wayland server. The local side needs
 a working graphical session. The `h264` profile
 additionally requires a usable DRM render node and a hardware-specific VA-API
@@ -271,6 +273,21 @@ boundary. Use an application option that creates a fresh foreground instance.
 Stable failures include `missing_dependency`, `connection_start_failed`,
 `connection_lost`, `xpra_probe_timeout`, `xpra_ready_timeout`,
 `xpra_identity_mismatch`, `xpra_client_failed`, and `xpra_server_exited`.
+
+The [QUIC transport](cli.md#quic-listener) adds:
+
+| Code | Meaning |
+|---|---|
+| `quic_unavailable` | aioquic 1.2 or newer is missing on the named host. |
+| `quic_host_required` | The SSH alias uses `ProxyJump` or `ProxyCommand`, or has no plain `HostName`; set `--quic-host`. |
+| `quic_ports_exhausted` | No UDP port of `--quic-ports` could be bound on the remote host. |
+| `quic_listener_mismatch` | The remote server does not listen on exactly the planned UDP sockets, or also listens on TCP. |
+| `quic_certificate_mismatch` | A persistent session's certificate differs from the one recorded when it started. |
+| `quic_transport_mismatch` | A persistent session started with `--transport=ssh` was resumed with `--transport=quic`. |
+| `quic_unreachable` | The client could not complete a QUIC handshake with the remote UDP port. |
+| `quic_certificate_rejected` | The client refused the server certificate. |
+| `quic_authentication_failed` | The server refused the one-time secret. |
+| `quic_operation_failed` | A remote QUIC helper operation failed. |
 Public errors omit private control paths and full subprocess argv. Selected
 Xpra diagnostics are bounded, stripped of control characters, and scrubbed of
 private runtime paths.

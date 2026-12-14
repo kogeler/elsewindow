@@ -51,10 +51,43 @@ The project has five runtime layers:
    heartbeat supervisor with a transient systemd user service.
 
 The server always uses Wayland. Its compositor allocates `wayland-N`
-atomically and publishes the selected display through `displayfd`. The client
-attaches through the existing OpenSSH mux rather than a forwarding socket.
-Applications render on the remote machine; the data path carries captured
-pixels, input, clipboard synchronization, and Xpra control traffic.
+atomically and publishes the selected display through `displayfd`. By default
+the client attaches through the existing OpenSSH mux rather than a forwarding
+socket. Applications render on the remote machine; the data path carries
+captured pixels, input, clipboard synchronization, and Xpra control traffic.
+
+## QUIC Data Plane
+
+`--transport=quic` moves only that Xpra data path to a QUIC listener of the
+remote server; SSH still authenticates once, supervises the server, and carries
+control commands, logs and persistent operations. `elsewindow.quic` holds the
+whole listener policy and runs on both hosts: the remote side receives it as
+inert source with the other remote helpers.
+
+1. Before SSH starts, the client checks its own aioquic and resolves the host
+   it will reach over UDP, reading the alias configuration with `ssh -G`.
+2. A remote facts operation reports aioquic, IPv6 support,
+   `bindv6only`, the runtime directory and the UDP ports already in use. The
+   client derives the bind addresses and the free candidate ports.
+3. The process that owns the server creates the listener material: the
+   ordinary relay in the heartbeat process group, or the persistent service.
+   It writes a new ECDSA P-256 key and self-signed certificate into a private
+   runtime directory, starts Xpra on the first free candidate port, and moves to
+   the next port when Xpra exits with its socket-creation status. The material
+   is removed when that owner exits. A persistent record stores the exact
+   server argv, port and certificate digest.
+4. Readiness accepts the server argv of any candidate port. A remote inspect
+   operation then reports the UDP and TCP sockets of the verified server
+   process and its certificate. The client requires exactly the planned UDP
+   sockets on one port and no TCP listener, and for a persistent session the
+   recorded port and certificate.
+5. The client stores the certificate and a new 256-bit secret in a private
+   local directory, sends the secret to the remote material directory over the
+   mux's standard input, and attaches to `quic://HOST:PORT/` with the
+   certificate as the only trust anchor. Xpra's file authenticator reads the
+   secret for that connection. As soon as `xpra info` counts the new client,
+   or the attach fails, the client removes the secret on both hosts; the remote
+   owner also drops a secret older than 120 seconds.
 
 `tools/install_xpra_release.py` is intentionally independent of the Python
 package and uses only the standard library. `tools/prepare_xpra_images.py`

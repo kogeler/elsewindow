@@ -183,6 +183,8 @@ def build(
         "--add-data",
         f"{root / 'elsewindow/log_transport.py'}{separator}elsewindow",
         "--add-data",
+        f"{root / 'elsewindow/quic.py'}{separator}elsewindow",
+        "--add-data",
         f"{root / 'elsewindow/requirements-xpra.txt'}{separator}elsewindow",
         "--add-data",
         f"{root / 'elsewindow/requirements-xpra-build.txt'}{separator}elsewindow",
