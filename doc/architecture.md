@@ -51,10 +51,56 @@ The project has five runtime layers:
    heartbeat supervisor with a transient systemd user service.
 
 The server always uses Wayland. Its compositor allocates `wayland-N`
-atomically and publishes the selected display through `displayfd`. The client
-attaches through the existing OpenSSH mux rather than a forwarding socket.
-Applications render on the remote machine; the data path carries captured
-pixels, input, clipboard synchronization, and Xpra control traffic.
+atomically and publishes the selected display through `displayfd`. By default
+the client attaches through the existing OpenSSH mux rather than a forwarding
+socket. Applications render on the remote machine; the data path carries
+captured pixels, input, clipboard synchronization, and Xpra control traffic.
+
+## QUIC Data Plane
+
+`--transport=quic` moves only that Xpra data path to a QUIC listener of the
+remote server; SSH still authenticates once, supervises the server, and carries
+control commands, logs and persistent operations. `elsewindow.quic` holds the
+whole listener policy and runs on both hosts: the remote side receives it as
+inert source with the other remote helpers.
+
+1. Before SSH starts, the client checks its own aioquic and resolves the host
+   it will reach over UDP: `--quic-host`, or the `HostName` that `ssh -G`
+   prints for the SSH target, refusing targets behind `ProxyJump` or
+   `ProxyCommand`.
+2. A remote facts operation reports aioquic, IPv6 support, `bindv6only`, the
+   runtime directory, the UDP ports already in use, and which explicit bind
+   addresses the host cannot listen on. It also removes listener material
+   whose recorded owner process died without cleanup. The client refuses
+   unusable or overlapping addresses, then derives the bind plan and the free
+   candidate ports.
+3. The process that owns the server creates the listener material: the
+   ordinary relay in the heartbeat process group, or the persistent service.
+   It writes a new ECDSA P-256 key, a self-signed certificate and an owner
+   record into a private runtime directory and starts Xpra on the first free
+   candidate port. Xpra exits with one status for every listener failure, so
+   the owner retries the next port only when another socket now holds the
+   failed one; otherwise it reports a listener failure. The relay ends with a
+   distinct status when every port is taken; a persistent service leaves an
+   outcome record for its waiting client instead. The owner removes the
+   material as soon as it is asked to stop, and again when it exits. A
+   persistent record stores the exact server argv, port and certificate
+   digest; services without a listener keep the record schema of earlier
+   releases.
+4. Readiness accepts the server argv of any candidate port and names the one
+   that matched, which fixes the port. The hardened Xpra server hides its file
+   descriptors even from its own account, so a remote inspect operation reads
+   the account's UDP sockets on that port from the kernel's socket table,
+   together with the certificate. The client requires exactly the planned
+   addresses on that port, and for a persistent session the recorded port and
+   certificate. The verified server argv binds no TCP port.
+5. The client stores the certificate and a new 256-bit secret in a private
+   local directory and publishes the secret in the remote material directory
+   over the mux's standard input, replacing any pending one. It attaches to
+   `quic://HOST:PORT/` with the certificate as the only trust anchor; Xpra's
+   file authenticator reads the secret for that connection. As soon as `xpra info` lists a new client session ID, or the
+   attach fails, the client removes its own secret on both hosts; the remote
+   owner also drops a secret older than two minutes.
 
 `tools/install_xpra_release.py` is intentionally independent of the Python
 package and uses only the standard library. `tools/prepare_xpra_images.py`
@@ -110,7 +156,9 @@ applies the selected clipboard policy and reviewed GUI defaults explicitly to
 both Xpra peers after the mirrored `--minimal` base options. `session_bus.py`
 owns a private foreground notification bus for each ordinary or persistent
 remote session. The journal relay and persistent worker reuse it without
-wrapping or changing the recorded Xpra PID or command fingerprint.
+wrapping or changing the recorded Xpra PID. Only a QUIC listener changes the
+recorded command: the persistent worker records the exact argv of the port it
+bound.
 
 The application-side desktop helper starts the distribution portal, GTK backend,
 and a transient permission store after Xpra supplies its display environment.

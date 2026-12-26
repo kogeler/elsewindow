@@ -31,33 +31,75 @@ foreground instead of delegating to an existing instance.
 
 ## All Options
 
-`disabled` means that the flag is absent. `—` means there is no default value.
-The option inventory, defaults, and allowed choice tables are checked against
-the current CLI parser by the test suite.
+`disabled` means that the flag is absent. `—` means there is no default value
+or no alias. The option inventory, defaults, aliases, and allowed choice tables
+are checked against the current CLI parser by the test suite.
 
-| Option | Default | Description |
-|---|---|---|
-| `-h`, `--help` | — | Print help and exit without starting a session. |
-| `--version` | — | Print the Elsewindow version and exit. |
-| `--diagnose` | disabled | Report packaged identities and local prerequisites without connecting. |
-| `--prepare-xpra` | disabled | Prepare the isolated local Xpra Python environment without connecting. |
-| `--ssh-alias` | — | Select a trusted OpenSSH host alias. |
-| `--host` | — | Select a direct remote hostname or IP address; requires `--user`. |
-| `--user` | — | Select the remote login user for `--host`. |
-| `--port` | `22` | Select the direct SSH port; alias ports come from OpenSSH configuration. |
-| `--env` | — | Set an application variable with `NAME=VALUE`, or copy a named local variable; repeat as needed. |
-| `--encoding-profile` | `rgb` | Select a reviewed pixel transport profile. |
-| `--network-profile` | `gigabit_lan` | Select the attaching client's quality and network policy. |
-| `--clipboard` | `both` | Select clipboard synchronization on both peers. |
-| `--persistent` | disabled | Keep the remote application after disconnect and resume it by argv. |
-| `--log-level` | `warning` | Select one Elsewindow/Xpra logging policy on both hosts and for local terminal output. |
-| `--connect-timeout` | `120` s | Limit startup of the owned SSH master, including authentication. |
-| `--ready-timeout` | `45` s | Limit waiting for the owned remote Xpra session to become ready. |
-| `--probe-timeout` | `8` s | Limit an individual remote session-metadata readiness probe. |
-| `--poll-interval` | `1` s | Set the readiness and persistent-service observation interval. |
-| `--heartbeat-interval` | `10` s | Set the ordinary session's ownership-heartbeat interval. |
-| `--lease-timeout` | `45` s | Set how long an ordinary remote supervisor may wait without a valid heartbeat. |
-| `--cleanup-grace` | `5` s | Allow graceful termination of the ordinary remote process group before forced cleanup. |
+| Option | Environment alias | Default | Description |
+|---|---|---|---|
+| `-h`, `--help` | — | — | Print help and exit without starting a session. |
+| `--version` | — | — | Print the Elsewindow version and exit. |
+| `--diagnose` | — | disabled | Report packaged identities and local prerequisites without connecting. |
+| `--prepare-xpra` | — | disabled | Prepare the isolated local Xpra Python environment without connecting. |
+| `--ssh-alias` | `ELSEWINDOW_SSH_ALIAS` | — | Select a trusted OpenSSH host alias. |
+| `--host` | `ELSEWINDOW_HOST` | — | Select a direct remote hostname or IP address; requires `--user`. |
+| `--user` | `ELSEWINDOW_USER` | — | Select the remote login user for `--host`. |
+| `--port` | `ELSEWINDOW_PORT` | `22` | Select the direct SSH port; alias ports come from OpenSSH configuration. |
+| `--env` | `ELSEWINDOW_ENV` | — | Set an application variable with `NAME=VALUE`, or copy a named local variable; repeat as needed. |
+| `--encoding-profile` | `ELSEWINDOW_ENCODING_PROFILE` | `rgb` | Select a reviewed pixel transport profile. |
+| `--network-profile` | `ELSEWINDOW_NETWORK_PROFILE` | `gigabit_lan` | Select the attaching client's quality and network policy. |
+| `--clipboard` | `ELSEWINDOW_CLIPBOARD` | `both` | Select clipboard synchronization on both peers. |
+| `--transport` | `ELSEWINDOW_TRANSPORT` | `ssh` | Select the Xpra data transport: the owned SSH master or a QUIC listener. |
+| `--quic-ports` | `ELSEWINDOW_QUIC_PORTS` | `14600-14615` | Select the remote UDP ports a new QUIC listener tries in order. |
+| `--quic-bind` | `ELSEWINDOW_QUIC_BIND` | — | Restrict a new QUIC listener to literal remote addresses; repeat as needed. Without it, every IPv4 and IPv6 address. |
+| `--quic-host` | `ELSEWINDOW_QUIC_HOST` | — | Select the host the client reaches over QUIC instead of the SSH host or alias `HostName`. |
+| `--persistent`, `--no-persistent` | `ELSEWINDOW_PERSISTENT` | disabled | Keep the remote application after disconnect and resume it by argv. |
+| `--log-level` | `ELSEWINDOW_LOG_LEVEL` | `warning` | Select one Elsewindow/Xpra logging policy on both hosts and for local terminal output. |
+| `--connect-timeout` | `ELSEWINDOW_CONNECT_TIMEOUT` | `120` s | Limit startup of the owned SSH master, including authentication. |
+| `--ready-timeout` | `ELSEWINDOW_READY_TIMEOUT` | `45` s | Limit waiting for the owned remote Xpra session to become ready. |
+| `--probe-timeout` | `ELSEWINDOW_PROBE_TIMEOUT` | `8` s | Limit an individual remote session-metadata readiness probe. |
+| `--poll-interval` | `ELSEWINDOW_POLL_INTERVAL` | `1` s | Set the readiness and persistent-service observation interval. |
+| `--heartbeat-interval` | `ELSEWINDOW_HEARTBEAT_INTERVAL` | `10` s | Set the ordinary session's ownership-heartbeat interval. |
+| `--lease-timeout` | `ELSEWINDOW_LEASE_TIMEOUT` | `45` s | Set how long an ordinary remote supervisor may wait without a valid heartbeat. |
+| `--cleanup-grace` | `ELSEWINDOW_CLEANUP_GRACE` | `5` s | Allow graceful termination of the ordinary remote process group before forced cleanup. |
+| `--xpra-venv` | `ELSEWINDOW_XPRA_VENV` | — | Select an exact dedicated local Xpra environment instead of the [machine-scoped default](#prepare-xpra). |
+
+## Environment Aliases
+
+Elsewindow reads no configuration file. Every option except the four commands
+(`--help`, `--version`, `--diagnose`, and `--prepare-xpra`) can instead come
+from its environment alias: `ELSEWINDOW_` followed by the long option name in
+upper case, with dashes replaced by underscores. An explicit option always
+wins over its alias, and the alias wins over the built-in default:
+
+```bash
+export ELSEWINDOW_SSH_ALIAS=workstation ELSEWINDOW_ENCODING_PROFILE=h264
+elsewindow -- xterm
+elsewindow --encoding-profile rgb -- xterm
+```
+
+An alias is validated exactly like its option, while the command line is
+parsed: an invalid value, including an empty one, is an error that names the
+variable and the reason. A set alias is never treated as absent. `--help` also
+describes the alias rule.
+
+- `ELSEWINDOW_PERSISTENT` accepts `true`, `yes`, or `1` and `false`, `no`, or
+  `0`. `--persistent` and `--no-persistent` override it.
+- `ELSEWINDOW_ENV` holds one `--env` entry per line, separated by a single
+  newline, so its values cannot contain newlines. Any `--env` option replaces
+  the whole alias instead of adding to it.
+- `ELSEWINDOW_QUIC_BIND` holds one or more `--quic-bind` addresses separated
+  by commas. Any `--quic-bind` option replaces the whole alias.
+- The remote host is replaced as a whole: if any of `--ssh-alias`, `--host`,
+  `--user`, `--port`, `--quic-host`, or `--quic-bind` is given, the aliases of
+  all six are ignored, so an exported QUIC host or address for one host never
+  applies to another.
+- `--diagnose` and `--prepare-xpra` do not read the aliases of those six
+  options or `ELSEWINDOW_ENV`, so an exported session alias, even an invalid
+  one, does not block them. They still use `ELSEWINDOW_XPRA_VENV`.
+
+The repository launcher supplies its checkout's Xpra environment as
+`ELSEWINDOW_XPRA_VENV` only when that variable is unset.
 
 ## Application Environment
 
@@ -131,8 +173,9 @@ commands default to the `elsewindow/<machine-user-key>/xpra-venv` directory bene
 the user's XDG data directory. The key is an application-specific hash of `/etc/machine-id`
 and the local UID, so a shared data directory keeps each host's interpreter
 and native additions separate. A missing or invalid machine ID is an error.
-`ELSEWINDOW_XPRA_VENV` can select an exact dedicated absolute directory instead;
-an explicit override must not be shared between hosts. Ordinary
+`--xpra-venv DIRECTORY` (or its `ELSEWINDOW_XPRA_VENV` alias) selects an exact
+dedicated absolute directory instead; an explicit directory must not be shared
+between hosts. Setup, diagnosis, and session startup all use the same selection. Ordinary
 startup only validates the prepared environment and fails with setup guidance
 if its current lock, system interpreter, or installed package bytes differ.
 Setup, diagnosis, and session startup resolve symbolic links to the same system
@@ -159,7 +202,9 @@ elsewindow --host host.example --user desktop-user --port 2222 -- xterm
 ```
 
 Both forms perform one deliberate authentication and use only channels backed
-by the owned master. They never reconnect automatically after master loss.
+by the owned master; only the opt-in [QUIC transport](#data-transport) carries
+the Xpra data stream outside it. They never reconnect automatically after
+master loss.
 See the [security model](security.md) for the fixed SSH isolation policy.
 
 ## Profiles And Clipboard
@@ -233,9 +278,9 @@ peers. The default is bidirectional `both`.
 | `to-server` | Local client to remote server only. |
 | `both` | Bidirectional. |
 
-Clipboard contents cross the owned SSH mux as Xpra protocol data; no
-forwarding socket is opened. Use a narrower policy when data must not cross
-that trust boundary. See the [security model](security.md) and
+Clipboard contents cross the owned SSH mux as Xpra protocol data, or the TLS
+QUIC connection with `--transport=quic`; no forwarding socket is opened. Use a
+narrower policy when data must not cross that trust boundary. See the [security model](security.md) and
 [clipboard logging](#log-level) before debugging with sensitive data.
 
 ```bash
@@ -243,6 +288,137 @@ elsewindow --ssh-alias workstation --encoding-profile h264 \
   --network-profile mobile_5g --clipboard=to-server \
   -- /opt/application/bin/application
 ```
+
+## Data Transport
+
+SSH always authenticates the session, starts and supervises the remote
+server, and carries control commands, logs, the heartbeat and the persistent
+service operations. The transport only selects how the Xpra data stream,
+including pixels, input, clipboard and notifications, travels.
+
+### Transport
+
+`--transport TRANSPORT` selects the Xpra data path. The default is `ssh`.
+
+| Value | Xpra data path |
+|---|---|
+| `ssh` | A channel of the owned SSH master to the remote Xpra Unix socket. The remote host opens no network listener. |
+| `quic` | A QUIC connection (UDP, TLS 1.3) to a UDP listener of the remote Xpra server, trusted through the owned SSH master. |
+
+QUIC is opt-in. A failed QUIC connection is an error; Elsewindow never falls
+back to SSH silently. Choose `--transport=ssh` explicitly instead.
+
+```bash
+elsewindow --transport quic --ssh-alias workstation -- xterm
+```
+
+### QUIC Listener
+
+Both hosts need Python `aioquic` 1.2 or newer, from the Debian/Ubuntu
+`python3-aioquic` package, which the
+[Xpra installer](getting-started.md) installs. Elsewindow checks both hosts
+before starting the server and names the package when it is missing.
+`--diagnose` reports local support as `optional-local-quic`.
+
+Each new QUIC session starts its own listener on the remote host:
+
+- **Port.** The listener takes the first free UDP port of `--quic-ports`,
+  `14600-14615` by default, so the range can be opened in a firewall in
+  advance. The value is `PORT` or `FIRST-LAST` within 1025-32767, below the
+  Linux ephemeral port range, with at most 64 ports. Port 14500, used by the
+  system Xpra service, is refused. Ports that are already bound are skipped.
+  When a port is taken by another socket between that check and the bind, the
+  next port is tried; concurrent sessions therefore use different ports. When
+  every port of the range is in use, the session fails with
+  `quic_ports_exhausted`. Any other bind failure is not retried and fails with
+  `quic_listener_failed` and the server's diagnostic.
+- **Addresses.** By default the listener accepts every IPv4 and IPv6 address of
+  the remote host: one dual-stack `[::]` socket, separate `0.0.0.0` and `[::]`
+  sockets when the host sets `net.ipv6.bindv6only=1`, or `0.0.0.0` alone when
+  the host has no IPv6. Repeat `--quic-bind ADDRESS` to listen only on literal
+  addresses instead; all of them use the same port. Up to 8 unicast addresses
+  without an IPv6 scope are accepted, each once. Before the server starts, the
+  remote host must be able to listen on each of them, and no wildcard may cover
+  another one (`[::]` covers IPv4 too unless `bindv6only=1`); otherwise the
+  session fails with `quic_bind_unavailable`.
+- **Client host.** The client connects to `--quic-host` when it is given.
+  Otherwise it connects to the `HostName` that OpenSSH resolves for the SSH
+  target (`ssh -G`, which does not connect), for `--ssh-alias` and `--host`
+  alike, because OpenSSH configuration applies to both. A target that OpenSSH
+  reaches through `ProxyJump` or `ProxyCommand`, or whose `HostName` is not a
+  plain unscoped address or name, requires `--quic-host`; otherwise the
+  session fails with `quic_host_required` before authenticating.
+
+The listener is protected in three ways:
+
+- **Pinned certificate.** The remote host generates a new ECDSA P-256 key and
+  self-signed certificate for each listener; the key never leaves it. The
+  client receives the certificate over the authenticated SSH master and
+  accepts only that certificate, for a fixed `.invalid` server name. Its
+  validity starts in 2000, so clock differences between the hosts never reject
+  it.
+- **One-time secret.** For each attach, the client generates a new 256-bit
+  secret and sends it to the remote listener over the SSH master, never in a
+  command line. A listener holds one pending secret: a newer attach to the
+  same persistent session replaces it, as Xpra's newest client replaces an
+  older one, so an attach cut off with its SSH connection never blocks the
+  next one. The secret is removed as soon as `xpra info` lists the new client
+  or the attach fails, and at the latest after two minutes. Without a pending
+  secret, nobody can authenticate.
+- **No anonymous services.** The Xpra HTTP pages and info scripts are
+  disabled on the QUIC port.
+
+Before it attaches, Elsewindow requires the remote account's UDP sockets on the
+listener's port to be exactly the planned addresses; the verified server
+command binds no TCP port. QUIC keepalive packets travel every 10 seconds, so
+an idle session is not closed. Waiting for the attach to be listed uses
+`--ready-timeout`, `--probe-timeout` for each `xpra info` query, and
+`--poll-interval` between queries.
+
+QUIC needs UDP from the client to the selected remote port, through every
+firewall and NAT between the hosts. If the client cannot complete the QUIC
+handshake, the session fails with `quic_unreachable`, naming the host and
+port: open the port or use `--transport=ssh`.
+
+**Known limitation: no send backpressure.** The QUIC transport comes from
+upstream Xpra, and the maintained fork does not change it yet. Its writes never
+wait for the network: data the connection cannot send yet stays in the remote
+server's memory, without a limit. Over SSH, a full TCP socket slows the server's
+encoder down instead. When the server produces updates faster than QUIC
+delivers them, for example large or rapid repaints with the uncompressed `rgb`
+profile, the remote Xpra server's memory grows until the system ends it. Use
+`--transport=ssh` for such workloads until the maintained fork bounds these
+writes.
+
+**Known limitation: WebTransport requests.** The listener also accepts
+WebTransport requests, which the maintained fork handles incorrectly: such a
+request from an unauthenticated peer raises errors in the server and has been
+seen to crash it. See the [security model](security.md#quic-transport) and
+restrict who can reach the port.
+
+`--quic-ports`, `--quic-bind`, and `--quic-host` are validated with
+`--transport=ssh` too, but are not used then, so globally exported aliases do
+not get in the way of SSH sessions.
+
+A [persistent](#persistent) session keeps the transport it was started with:
+
+- A session started with `--transport=quic` keeps its listener, port and
+  certificate until the application exits, also while no client is attached.
+  Resume it with either transport; each QUIC attach gets a new one-time secret,
+  and the certificate must match the one recorded when the session started.
+  The QUIC ports and addresses of a resumed session are those it was started
+  with: Elsewindow warns when `--quic-bind` or `--quic-ports` differ, and when
+  an SSH attach leaves the listener open.
+- A session started with `--transport=ssh` has no listener and cannot gain
+  one, so resuming it with `--transport=quic` fails with
+  `quic_transport_mismatch`. Resume it with `--transport=ssh`, or exit the
+  application first.
+- When a new service cannot bring its listener up, the client reports
+  `quic_ports_exhausted` or `quic_listener_failed`, as for an ordinary
+  session.
+
+See the [security model](security.md#quic-transport) for the exposed network
+surface.
 
 ## Session Lifetime
 

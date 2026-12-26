@@ -106,8 +106,71 @@ stopped, replaced or silently adopted. Empty lock files are retained to avoid
 split-lock races; active records disappear with their owned service. The
 selected account is trusted and can modify its own services and registry.
 
-Public diagnostics are bounded and scrub private SSH runtime paths and control
-characters.
+Public diagnostics are bounded and scrub private SSH runtime paths, QUIC
+material paths and control characters.
+
+## QUIC Transport
+
+The default SSH transport opens no network listener. `--transport=quic`
+deliberately adds one: a UDP port of the remote Xpra server, reachable from
+every address of the remote host unless `--quic-bind` restricts it. Before
+authentication that port exposes the upstream Xpra QUIC stack, aioquic, TLS 1.3,
+HTTP/3 and WebTransport to the network. The fork carries no QUIC-specific
+patches. Elsewindow reduces that surface and binds its trust to SSH:
+
+- SSH stays the only authentication of the operator. The client takes the
+  remote host's UDP address from its own OpenSSH configuration or
+  `--quic-host`, never from the remote host.
+- Each listener has its own ECDSA P-256 key, generated on the remote host in a
+  private runtime directory and never copied. The client receives the
+  self-signed certificate over the authenticated master and accepts only that
+  certificate, for a reserved `.invalid` name that public CAs never issue. A
+  persistent resume also requires the certificate digest recorded when the
+  service started.
+- Xpra's global QUIC authenticator reads a one-time 256-bit secret that the
+  client generates for each attach and sends over the master's standard input,
+  never in a command line, log or journal. A listener holds at most one pending
+  secret; a newer attach replaces it, so a stale secret of an attach that lost
+  its SSH master stops working at once, and each attach removes only its own
+  secret. The secret exists only while one attach is pending; without it
+  nobody can authenticate. The client removes it when
+  the attach is confirmed or fails, and the owning remote process removes a
+  stale one after two minutes. Its local copy is a mode-`0600` file in a
+  private directory removed with the session.
+- The Xpra HTTP pages and info scripts are disabled, so nothing about the
+  session, its user or its windows is served before authentication. Stateless
+  retry makes a client prove its address before the server keeps state.
+- The hardened Xpra server hides its file descriptors even from its own
+  account, so Elsewindow checks the kernel's socket table instead: before it
+  attaches, the remote account's UDP sockets on the listener's port must be
+  exactly the planned addresses. The server command, verified through its
+  session metadata, binds no TCP port; binds that a remote `xpra.conf` adds
+  are outside this check, as they were before QUIC. Ports outside 1025-32767
+  and the system Xpra port 14500 are refused.
+- The ordinary heartbeat owner or the persistent service owns the listener and
+  its material, so they end with the session; no listener outlives its server.
+  Each owner removes its key as soon as it is asked to stop, and the next QUIC
+  session removes material whose recorded owner died without cleanup.
+- A persistent session started with QUIC keeps its listener open for the
+  application's whole lifetime, also while no client is attached and when it
+  is resumed over SSH. Only the pending secret protects it in between.
+
+**Known limitation: WebTransport.** Xpra's QUIC listener also accepts
+WebTransport requests, and the maintained fork handles them incorrectly. A
+WebTransport request that is not the connection's first stream fails an
+internal assertion; the half-open connection then writes data on a stream
+whose headers were never sent, and closing it calls aioquic outside its event
+loop thread. An unauthenticated peer can therefore make the server raise
+errors, and once a live test saw the server end with heap corruption after
+such a request. There is no Xpra option to disable WebTransport. Until the
+fork fixes this, reach the QUIC port only from trusted networks: restrict it
+with `--quic-bind` and the host firewall, or keep the default SSH transport.
+
+A QUIC failure, including an unreachable port, a certificate mismatch or a
+rejected secret, is an error. Elsewindow never falls back to SSH silently.
+QUIC changes only the data path: control commands, logs, the heartbeat and
+persistent operations remain on the owned master, and loss of the master still
+ends an ordinary session.
 
 Explicit application variables travel as inert JSON over the owned SSH channels.
 They are applied only when spawning the application, after the owned desktop
@@ -185,7 +248,8 @@ purging only that set. Actual DEB members must provide the native libva encoder
 and decoder, libyuv converter, GTK OpenGL client, common and server assets, X11
 bindings, and required Ubuntu Wayland modules in their declared owners. APT
 installs the exact local set plus `libva-drm2`, `python3-opengl`, `python3-venv`,
-`dbus-daemon`, and `python3-dbus`, after which
+`dbus-daemon`, `python3-dbus`, `python3-gi`, `xdg-desktop-portal`,
+`xdg-desktop-portal-gtk`, and `python3-aioquic`, after which
 every consumed module is imported. The helper never uses `dpkg -i`, runs
 `autoremove`, changes APT sources, or purges an unrelated package.
 

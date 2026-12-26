@@ -28,7 +28,9 @@ def _executable(path: Path) -> None:
 
 @pytest.fixture
 def executable_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    monkeypatch.setattr("elsewindow.config.prepared_launcher", lambda path: path)
+    monkeypatch.setattr(
+        "elsewindow.config.prepared_launcher", lambda path, _directory=None: path
+    )
     for name in ("ssh", "false", "python3", "xpra"):
         _executable(tmp_path / name)
     monkeypatch.setenv("PATH", str(tmp_path))
@@ -89,22 +91,31 @@ def test_application_environment_supports_explicit_inherited_empty_and_last_valu
     assert config.application == ("xterm", "--env", "APP_ARGUMENT=literal")
 
 
-@pytest.mark.parametrize(
-    "entry", ("UNSET", "BAD-NAME=private-value", "NAME=bad\0value", "DISPLAY=:99")
-)
-def test_invalid_environment_fails_before_startup(
-    executable_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    entry: str,
+def test_unset_local_environment_fails_before_startup(
+    executable_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("UNSET", raising=False)
     args = build_parser().parse_args(
-        ["--ssh-alias", "workstation", "--env", entry, "--", "xterm"]
+        ["--ssh-alias", "workstation", "--env", "UNSET", "--", "xterm"]
     )
     with pytest.raises(SSHError) as raised:
         XpraConfig.from_namespace(args)
     assert raised.value.code == "invalid_application_environment"
-    assert "private-value" not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "entry", ("BAD-NAME=private-value", "NAME=bad\0value", "DISPLAY=:99")
+)
+def test_invalid_environment_entry_is_refused_while_parsing(
+    entry: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(
+            ["--ssh-alias", "workstation", "--env", entry, "--", "xterm"]
+        )
+    error = capsys.readouterr().err
+    assert "--env" in error and "application variable" in error
+    assert "private-value" not in error
 
 
 def test_direct_ipv6_authority_has_an_unambiguous_uri(executable_path: Path) -> None:
@@ -174,16 +185,6 @@ def test_reviewed_profiles_and_clipboard_policy_are_public_inputs(
             "host.example",
             "--user",
             "deploy",
-            "--port",
-            "70000",
-            "--",
-            "xterm",
-        ],
-        [
-            "--host",
-            "host.example",
-            "--user",
-            "deploy",
             "--heartbeat-interval",
             "10",
             "--lease-timeout",
@@ -200,6 +201,32 @@ def test_invalid_authority_lifecycle_or_application_is_rejected(
 
     with pytest.raises(SSHError):
         XpraConfig.from_namespace(parsed)
+
+
+@pytest.mark.parametrize(
+    ("option", "value", "reason"),
+    (
+        ("--port", "70000", "1 through 65535"),
+        ("--port", "22x", "1 through 65535"),
+        ("--host", "user@host", "host must be"),
+        ("--user", "-root", "user must"),
+        ("--ssh-alias", "-oProxyCommand=x", "ssh_alias must"),
+        ("--ready-timeout", "0", "between 0.1 and 900"),
+        ("--lease-timeout", "nan", "between 0.1 and 900"),
+        ("--connect-timeout", "soon", "number of seconds"),
+        ("--xpra-venv", "relative", "dedicated absolute"),
+        ("--quic-ports", "14500", "reserved"),
+        ("--quic-bind", "host.example", "literal"),
+        ("--quic-host", "fe80::1%eth0", "scoped"),
+    ),
+)
+def test_invalid_values_are_refused_while_parsing_with_their_reason(
+    option: str, value: str, reason: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit):
+        build_parser().parse_args([f"{option}={value}"])
+    error = capsys.readouterr().err
+    assert option in error and reason in error
 
 
 @pytest.mark.parametrize(

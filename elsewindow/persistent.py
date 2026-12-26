@@ -16,6 +16,7 @@ from typing import Any
 from ssh_wrapper.errors import SSHError
 
 from . import _persistent_agent as agent
+from . import quic
 from .journal import DEFAULT_LOG_LEVEL, PRIORITIES, Journal, remote_source
 
 MuxCommand = Callable[[str, float], Awaitable[tuple[int, bytes, bytes]]]
@@ -43,6 +44,28 @@ def _server_template(server: tuple[str, ...]) -> list[str]:
     # The remote agent rebuilds this child from the separate application payload.
     child_option = "--start-child="
     return [child_option if arg.startswith(child_option) else arg for arg in server]
+
+
+def _valid_listener(result: dict[str, Any]) -> bool:
+    """Accept SSH-only records, or one QUIC listener with a pinned certificate."""
+    listener = result.get("quic")
+    transport = result.get("transport", "ssh")
+    if transport == "ssh":
+        return listener is None
+    if transport != "quic" or not isinstance(listener, dict):
+        return False
+    port, digest, binds = (
+        listener.get("port"),
+        listener.get("cert_sha256"),
+        listener.get("binds"),
+    )
+    return (
+        isinstance(listener.get("directory"), str)
+        and isinstance(binds, list)
+        and all(isinstance(address, str) for address in binds)
+        and (port is None or type(port) is int)
+        and (digest is None or isinstance(digest, str) and len(digest) == 64)
+    )
 
 
 def open_terminal() -> int:
@@ -113,6 +136,8 @@ class PersistentSession:
         )
         self.record: dict[str, Any] = {}
         self.identity: dict[str, str] = {}
+        # Why the service ended before its QUIC listener was up, if known.
+        self.outcome: str | None = None
         self._prepared = False
 
     def command(self, action: str, request: dict[str, Any]) -> str:
@@ -253,7 +278,9 @@ class PersistentSession:
         *,
         requested_server: tuple[str, ...] | None = None,
         server_features: dict[str, Any] | None = None,
+        quic_listener: dict[str, Any] | None = None,
     ) -> None:
+        """Create or select the service; a new one gets any requested listener."""
         if not self._prepared:
             await self._check_prerequisites()
         self._record(
@@ -265,6 +292,7 @@ class PersistentSession:
                     "server": _server_template(server),
                     "requested_server": _server_template(requested_server or server),
                     "server_features": server_features,
+                    "quic": quic_listener,
                 },
             )
         )
@@ -296,6 +324,7 @@ class PersistentSession:
             )
             or result.get("session_name") != f"elsewindow-{result['key'][:16]}"
             or not isinstance(result.get("created"), bool)
+            or not _valid_listener(result)
         ):
             raise SSHError(
                 "persistent_operation_failed", "invalid persistent session metadata"
@@ -312,10 +341,18 @@ class PersistentSession:
                     "key",
                     "log_session",
                     "token",
-                    "argv_sha256",
                     "server_features",
+                    "transport",
                 )
             )
+            # A new QUIC service may retry ports, so its server is fixed only
+            # once its display is published; an SSH-only server never changes.
+            or bool(self.record)
+            and (
+                self.record.get("display") is not None
+                or self.record.get("transport", "ssh") == "ssh"
+            )
+            and self.record.get("argv_sha256") != result.get("argv_sha256")
         ):
             raise SSHError(
                 "persistent_identity_mismatch", ERRORS["persistent_identity_mismatch"]
@@ -327,6 +364,8 @@ class PersistentSession:
             "status", {name: self.record[name] for name in ("key", "token")}
         )
         if result.get("ended") is True:
+            outcome = result.get("outcome")
+            self.outcome = outcome if outcome in quic.OUTCOMES else None
             return False
         if result.get("ended") is not False:
             raise SSHError(

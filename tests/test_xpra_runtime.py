@@ -22,6 +22,8 @@ from elsewindow import cli, machine
 from elsewindow import xpra_runtime as runtime
 from elsewindow.config import XpraConfig
 
+XDG_DEFAULT = runtime.default_directory
+
 
 def _packages(prefix: Path) -> None:
     """A tiny installed-file fixture; real PyPI wheels are covered by smoke/live."""
@@ -69,7 +71,7 @@ def setup(
     )
     xpra.chmod(0o755)
     directory = tmp_path / "private venv"
-    monkeypatch.setenv(runtime.DIRECTORY_VARIABLE, str(directory))
+    monkeypatch.setattr(runtime, "default_directory", lambda: directory)
     calls: list[list[str]] = []
     original = runtime._run
 
@@ -161,7 +163,7 @@ def test_setup_diagnosis_and_session_share_symlinked_xpra(
         linked.symlink_to(commands, target_is_directory=True)
         commands = linked
     monkeypatch.setenv("PATH", str(commands), prepend=os.pathsep)
-    monkeypatch.setattr(cli, "_diagnose_optional", lambda: None)
+    monkeypatch.setattr(cli, "_diagnose_optional", lambda _launcher: None)
     sessions: list[XpraConfig] = []
 
     async def started(config: XpraConfig) -> int:
@@ -323,7 +325,6 @@ def test_prepare_never_replaces_unowned_directories(
 def test_xdg_defaults_and_unsafe_explicit_locations(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv(runtime.DIRECTORY_VARIABLE, raising=False)
     monkeypatch.setattr(runtime, "environment_key", lambda: "machine-user-key")
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     assert (
@@ -336,9 +337,8 @@ def test_xdg_defaults_and_unsafe_explicit_locations(
         == Path.home() / ".local/share/elsewindow/machine-user-key/xpra-venv"
     )
     for value in ("", "relative", "/", str(Path.home()), str(Path.cwd())):
-        monkeypatch.setenv(runtime.DIRECTORY_VARIABLE, value)
         with pytest.raises(runtime.XpraRuntimeError, match="dedicated absolute"):
-            runtime.runtime_directory()
+            runtime.runtime_directory(Path(value))
 
 
 def test_xdg_default_requires_machine_identity_but_explicit_path_is_exact(
@@ -348,11 +348,9 @@ def test_xdg_default_requires_machine_identity_but_explicit_path_is_exact(
         raise runtime.MachineIdentityError("machine identity unavailable")
 
     monkeypatch.setattr(runtime, "environment_key", unavailable)
-    monkeypatch.delenv(runtime.DIRECTORY_VARIABLE, raising=False)
     with pytest.raises(runtime.XpraRuntimeError, match="machine identity unavailable"):
         runtime.runtime_directory()
-    monkeypatch.setenv(runtime.DIRECTORY_VARIABLE, str(tmp_path / "explicit"))
-    assert runtime.runtime_directory() == tmp_path / "explicit"
+    assert runtime.runtime_directory(tmp_path / "explicit") == tmp_path / "explicit"
 
 
 def test_shared_xdg_setup_never_reuses_or_repairs_another_machine_environment(
@@ -361,7 +359,7 @@ def test_shared_xdg_setup_never_reuses_or_repairs_another_machine_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     xpra, _directory, calls = setup
-    monkeypatch.delenv(runtime.DIRECTORY_VARIABLE)
+    monkeypatch.setattr(runtime, "default_directory", XDG_DEFAULT)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "shared-data"))
     identity = tmp_path / "machine-id"
     monkeypatch.setattr(machine, "MACHINE_ID_FILE", identity)

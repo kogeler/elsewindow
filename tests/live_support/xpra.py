@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from elsewindow.quic import TRANSPORTS
 from elsewindow.session import build_xpra_command_argv
 from tools.install_xpra_release import REQUIRED_XPRA_PACKAGES
 
@@ -21,6 +22,7 @@ from .process import (
     CLIENT_XPRA_VENV,
     LIVE_DRIVER,
     LIVE_EVIDENCE_PREFIX,
+    QUIC_BUSY_PORTS,
     TARGET_ALIAS,
     LiveFailure,
     LiveResources,
@@ -35,24 +37,41 @@ from .xpra_target import (
     OWNED_MARKER,
     PERSISTENT_CONNECTIONS,
     PERSISTENT_MARKER,
+    QUIC_CASE,
+    QUIC_MARKER,
     install_xpra_fixture,
     owned_state_absent,
     start_unrelated_resources,
+    transport_marker,
     unrelated_diagnostics,
     unrelated_ready,
     unrelated_state,
     verify_unrelated,
 )
 
-LINGER_CASES = ("linger-declined", "linger")
+# Every lifecycle case runs once per transport, named CASE@TRANSPORT.
+LINGER_CASES = tuple(
+    f"{case}@{transport}"
+    for case in ("linger-declined", "linger")
+    for transport in TRANSPORTS
+)
 LIFECYCLE_CASES = (
-    ("detach", OWNED_MARKER),
-    ("abrupt", ABRUPT_MARKER),
-    ("persistent", PERSISTENT_MARKER),
-    (AGENT_CASE, AGENT_MARKER),
+    *(
+        (f"{case}@{transport}", transport_marker(marker, transport))
+        for case, marker in (
+            ("detach", OWNED_MARKER),
+            ("abrupt", ABRUPT_MARKER),
+            ("persistent", PERSISTENT_MARKER),
+            (AGENT_CASE, AGENT_MARKER),
+        )
+        for transport in TRANSPORTS
+    ),
+    # The QUIC listener's refusals and protections.
+    (QUIC_CASE, QUIC_MARKER),
 )
 ABRUPT_REPETITIONS = 4
 LIVE_CASES = (*LINGER_CASES, *(case for case, _marker in LIFECYCLE_CASES))
+QUIC_SQUATTER = "/tmp/elsewindow-live-quic-squatter"
 CLIENT_DISPLAY = ":99"
 CLIENT_RUNTIME = "/tmp/elsewindow-client-runtime"
 WAIT_TIMEOUT = 60.0
@@ -173,7 +192,14 @@ def start_client_display(resources: LiveResources, client: str) -> None:
     wait_until("the confined Xpra client display", display_ready)
 
 
-def client_driver_command(client: str, case: str) -> tuple[list[str], dict[str, str]]:
+def split_case(name: str) -> tuple[str, str]:
+    """Return the driver case and transport of one matrix entry."""
+    case, _separator, transport = name.partition("@")
+    return case, transport or "quic"
+
+
+def client_driver_command(client: str, name: str) -> tuple[list[str], dict[str, str]]:
+    case, transport = split_case(name)
     return (
         [
             "podman",
@@ -191,6 +217,8 @@ def client_driver_command(client: str, case: str) -> tuple[list[str], dict[str, 
             "/work/src/tests/live_xpra_e2e.py",
             "--case",
             case,
+            "--transport",
+            transport,
             "--ssh-path",
             "/usr/bin/ssh",
             "--false-path",
@@ -209,9 +237,9 @@ def run_driver(resources: LiveResources, client: str, case: str) -> dict[str, ob
     command, environment = client_driver_command(client, case)
     command[0] = resources.podman
     answer = None
-    if case in {"linger", "linger-declined"}:
+    if split_case(case)[0] in {"linger", "linger-declined"}:
         command[2:2] = ["--interactive", "--tty"]
-        answer = "yes\n" if case == "linger" else "no\n"
+        answer = "yes\n" if split_case(case)[0] == "linger" else "no\n"
     completed = run_process(
         command,
         env=environment,
@@ -281,11 +309,16 @@ def run_authenticated_driver(
     before = target_log(resources, target).count("Accepted publickey for xpra-test")
     evidence = run_driver(resources, client, case)
     after = target_log(resources, target).count("Accepted publickey for xpra-test")
+    base, transport = split_case(case)
     expected = (
-        PERSISTENT_CONNECTIONS
-        if case == "persistent"
+        # Over SSH the case also proves that a QUIC resume is refused.
+        PERSISTENT_CONNECTIONS + (transport == "ssh")
+        if base == "persistent"
         else 2
-        if case in {"detach", AGENT_CASE}
+        if base in {"detach", AGENT_CASE}
+        # The proxied alias fails before authenticating; four sessions do.
+        else 4
+        if base == QUIC_CASE
         else 1
     )
     if after != before + expected:
@@ -388,6 +421,60 @@ def verify_case_cleanup(
         wait_until("owned notification bus cleanup", ended)
 
 
+def start_port_squatter(resources: LiveResources, target: str) -> None:
+    """Hold the busy QUIC ports from an unrelated account."""
+    checked(
+        [
+            resources.podman,
+            "exec",
+            "--detach",
+            target,
+            "runuser",
+            "-u",
+            # A low ID: the target's 2,048-ID namespace has no 65534 (nobody).
+            "daemon",
+            "--",
+            "python3",
+            "-c",
+            (
+                "import os,socket,sys,time\n"
+                "held=[]\n"
+                "for port in map(int,sys.argv[2:]):\n"
+                " s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n"
+                " s.bind(('0.0.0.0',port));held.append(s)\n"
+                "open(sys.argv[1]+'.tmp','w').write(str(os.getpid()))\n"
+                "os.replace(sys.argv[1]+'.tmp',sys.argv[1])\n"
+                "time.sleep(3600)\n"
+            ),
+            QUIC_SQUATTER,
+            *map(str, QUIC_BUSY_PORTS),
+        ],
+        "holding the busy QUIC ports",
+    )
+    wait_until(
+        "the busy QUIC ports",
+        lambda: (
+            run_process(
+                [resources.podman, "exec", target, "test", "-s", QUIC_SQUATTER],
+                capture_output=True,
+                check=False,
+            ).returncode
+            == 0
+        ),
+    )
+
+
+def stop_port_squatter(resources: LiveResources, target: str) -> None:
+    podman_exec(
+        resources,
+        target,
+        "sh",
+        "-ceu",
+        f'kill "$(cat {QUIC_SQUATTER})"; rm -f {QUIC_SQUATTER}',
+        purpose="releasing the busy QUIC ports",
+    )
+
+
 def resumed_cases(from_case: str | None) -> tuple[str, ...]:
     """Select the ordered matrix tail that starts at a failed case."""
     if from_case is None:
@@ -447,21 +534,36 @@ def run_xpra_matrix(
     for case in LINGER_CASES:
         if case not in cases:
             continue
+        base, _transport = split_case(case)
+        # Each consent case starts from an account without linger.
+        podman_exec(
+            resources,
+            target,
+            "loginctl",
+            "disable-linger",
+            "xpra-test",
+            purpose="disabling fixture linger before a consent case",
+        )
         evidence = run_authenticated_driver(resources, target, client, case)
-        if case == "linger-declined" and evidence.get("declined") is not True:
+        if base == "linger-declined" and evidence.get("declined") is not True:
             raise LiveFailure("the linger refusal case did not refuse")
-        verify_case_cleanup(resources, target, evidence, PERSISTENT_MARKER)
+        verify_case_cleanup(
+            resources,
+            target,
+            evidence,
+            transport_marker(PERSISTENT_MARKER, split_case(case)[1]),
+        )
         podman_exec(
             resources,
             target,
             "test",
-            *(() if case == "linger" else ("!",)),
+            *(() if base == "linger" else ("!",)),
             "-e",
             "/var/lib/systemd/linger/xpra-test",
             purpose="checking fixture linger",
         )
         print(f"live: {case} lifecycle and journals verified", file=sys.stderr)
-    if "linger" not in cases:
+    if LINGER_CASES[-1] not in cases:
         # Leave the state the skipped consent case establishes, through the same
         # logind session and sudo rule that the product's consent uses.
         podman_exec(
@@ -495,19 +597,42 @@ def run_xpra_matrix(
         (selected, selected_marker)
         for selected, selected_marker in LIFECYCLE_CASES
         if selected in cases
-        for _attempt in range(ABRUPT_REPETITIONS if selected == "abrupt" else 1)
+        for _attempt in range(
+            ABRUPT_REPETITIONS if split_case(selected)[0] == "abrupt" else 1
+        )
     ):
         print(f"live: checking {case} lifecycle", file=sys.stderr)
-        evidence = run_authenticated_driver(resources, target, client, case)
+        if case == QUIC_CASE:
+            start_port_squatter(resources, target)
+        try:
+            evidence = run_authenticated_driver(resources, target, client, case)
+        except BaseException:
+            if case == QUIC_CASE:
+                # Never let cleanup hide the case's own failure.
+                try:
+                    stop_port_squatter(resources, target)
+                except LiveFailure as error:
+                    print(
+                        f"live: QUIC case cleanup also failed: {error}", file=sys.stderr
+                    )
+            raise
+        if case == QUIC_CASE:
+            stop_port_squatter(resources, target)
         verify_case_cleanup(resources, target, evidence, marker)
         verify_unrelated(resources, target)
-        if case == AGENT_CASE:
+        if case == QUIC_CASE:
+            print(
+                "live: QUIC refusals "
+                f"{json.dumps(evidence.get('refusals'), sort_keys=True)}",
+                file=sys.stderr,
+            )
+        if split_case(case)[0] == AGENT_CASE:
             print(
                 "live: agent notification windows "
                 f"{json.dumps(evidence.get('notifications'), sort_keys=True)}",
                 file=sys.stderr,
             )
-        if case in {"persistent", AGENT_CASE}:
+        if split_case(case)[0] in {"persistent", AGENT_CASE}:
             podman_exec(
                 resources,
                 target,

@@ -14,6 +14,7 @@ from .process import (
     CLIENT_HOME,
     CLIENT_XPRA_VENV,
     OWNER_LABEL,
+    PROXIED_ALIAS,
     RUN_LABEL,
     TARGET_ALIAS,
     ConnectionFiles,
@@ -48,6 +49,10 @@ def write_ssh_config(path: Path, *, identity: Path, known_hosts: Path) -> None:
                 "    UpdateHostKeys no",
                 "    ControlMaster no",
                 "    ControlPersist no",
+                "",
+                f"Host {PROXIED_ALIAS}",
+                "    HostName live-target",
+                "    ProxyCommand /usr/bin/false",
                 "",
             )
         ),

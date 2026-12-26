@@ -28,6 +28,20 @@ AGENT_MARKER = "/tmp/elsewindow-live-agent"
 OWNED_MARKER = "/tmp/elsewindow-live-owned"
 ABRUPT_MARKER = "/tmp/elsewindow-live-abrupt"
 PERSISTENT_MARKER = "/tmp/elsewindow-live-persistent"
+
+
+def transport_marker(marker: str, transport: str) -> str:
+    """Give each transport its own application, hence its own persistent key.
+
+    A persistent log ID is stable per remote application, so the same command
+    over both transports would share one ID and mix the two cases' journals.
+    """
+    return marker if transport == "ssh" else f"{marker}-{transport}"
+
+
+# The QUIC listener's negative and protection checks; always over QUIC.
+QUIC_CASE = "quic"
+QUIC_MARKER = "/tmp/elsewindow-live-quic"
 PERSISTENT_DISCONNECTS = ("detach", "client-kill", "master-close", "abrupt", "cancel")
 PERSISTENT_CONNECTIONS = len(PERSISTENT_DISCONNECTS) + 2
 UNRELATED_PROCESS_MARKER = "/tmp/elsewindow-live-unrelated-process"
@@ -319,7 +333,10 @@ def owned_state_absent(
         'test ! -S "/run/user/1001/$display"; '
         'for path in /home/xpra-test/.xpra/*-"$display" '
         '/run/user/1001/xpra/*-"$display"; do '
-        'test ! -e "$path" && test ! -S "$path"; done'
+        'test ! -e "$path" && test ! -S "$path"; done; '
+        # Every QUIC listener's key, certificate and secret leave with it.
+        'test -z "$(find /run/user/1001/elsewindow-quic -mindepth 1 -print '
+        '2>/dev/null)"'
     )
     completed = run_process(
         [

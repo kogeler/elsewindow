@@ -6,6 +6,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tarfile
 from pathlib import Path
 from typing import Any, Self
@@ -1141,6 +1142,7 @@ def test_simulation_requires_every_local_xpra_package(tmp_path: Path) -> None:
         "python3-gi",
         "xdg-desktop-portal",
         "xdg-desktop-portal-gtk",
+        "python3-aioquic",
     )
 
     missing = output.replace(f"Inst xpra ({VERSION} local-deb [amd64])\n", "")
@@ -1246,11 +1248,12 @@ def test_verify_installed_system_checks_exact_inventory_and_runtime(
         tuple(package.package for package in packages)
         == releases.REQUIRED_XPRA_PACKAGES
     )
-    assert calls[-2] == (
+    assert calls[-3] == (
         releases.PYTHON,
         "-c",
         "; ".join(f"import {module}" for module in releases.COMMON_RUNTIME_IMPORTS),
     )
+    assert calls[-2] == (releases.PYTHON, "-c", releases.AIOQUIC_VERSION_CHECK)
 
     releases.verify_installed_system(
         VERSION,
@@ -1258,7 +1261,7 @@ def test_verify_installed_system_checks_exact_inventory_and_runtime(
         runner=runner,
         root=tmp_path,
     )
-    assert calls[-2] == (
+    assert calls[-3] == (
         releases.PYTHON,
         "-c",
         "; ".join(
@@ -1277,6 +1280,25 @@ def test_verify_installed_system_checks_exact_inventory_and_runtime(
             runner=runner,
             root=tmp_path,
         )
+
+
+@pytest.mark.parametrize(
+    ("version", "status"), (("1.2.0", 0), ("1.9.3", 0), ("2.0", 0), ("1.1.9", 1))
+)
+def test_aioquic_version_check_requires_the_supported_release(
+    tmp_path: Path, version: str, status: int
+) -> None:
+    package = tmp_path / "aioquic"
+    package.mkdir()
+    (package / "__init__.py").write_text(f"__version__ = {version!r}\n")
+    completed = subprocess.run(
+        [sys.executable, "-c", releases.AIOQUIC_VERSION_CHECK],
+        cwd=tmp_path,
+        env={"PYTHONPATH": str(tmp_path)},
+        capture_output=True,
+        check=False,
+    )
+    assert completed.returncode == status, completed.stderr
 
 
 def test_cli_defaults_to_install_and_has_no_confirmation_bypass(

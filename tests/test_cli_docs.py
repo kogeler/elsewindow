@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from elsewindow.cli import build_parser
+from elsewindow.cli import build_parser, parameters
 
 REFERENCE = Path(__file__).resolve().parents[1] / "doc/cli.md"
 
@@ -19,19 +19,28 @@ REFERENCE = Path(__file__).resolve().parents[1] / "doc/cli.md"
 def test_cli_reference_has_every_option_and_its_current_default() -> None:
     documentation = REFERENCE.read_text(encoding="utf-8")
     rows = re.findall(
-        r"^\| (`-[^|]+) \| ([^|]+) \| ([^|]+) \|$",
+        r"^\| (`-[^|]+) \| ([^|]+) \| ([^|]+) \| ([^|]+) \|$",
         documentation,
         flags=re.MULTILINE,
     )
-    actions = [action for action in build_parser()._actions if action.option_strings]
+    parser = build_parser()
+    aliases = {action.dest: alias for alias, action in parameters(parser).items()}
+    actions = [action for action in parser._actions if action.option_strings]
     assert len(rows) == len(actions)
     documented = {
-        tuple(re.findall(r"`([^`]+)`", names)): (default.strip(), description.strip())
-        for names, default, description in rows
+        tuple(re.findall(r"`([^`]+)`", names)): (
+            alias.strip(),
+            default.strip(),
+            description.strip(),
+        )
+        for names, alias, default, description in rows
     }
     assert set(documented) == {tuple(action.option_strings) for action in actions}
     for action in actions:
-        default, description = documented[tuple(action.option_strings)]
+        alias, default, description = documented[tuple(action.option_strings)]
+        assert alias == (
+            f"`{aliases[action.dest]}`" if action.dest in aliases else "—"
+        ), action.dest
         value = action.default
         if value is None or value == argparse.SUPPRESS:
             expected = "—"

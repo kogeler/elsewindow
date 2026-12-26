@@ -25,7 +25,8 @@ if [[ ${1:-} == -c ]]; then
     exit
 fi
 [[ ${1:-} == -m && ${2:-} == elsewindow ]]
-[[ ${ELSEWINDOW_XPRA_VENV:-} == ${EXPECTED_VENV_ROOT:?missing expected venv root}/venv-xpra ]]
+expected_xpra_venv=${EXPECTED_VENV_ROOT:?missing expected venv root}/venv-xpra
+[[ ${ELSEWINDOW_XPRA_VENV-unset} == ${EXPECTED_XPRA_VENV-$expected_xpra_venv} ]]
 shift 2
 printf 'argc=%s\n' "$#"
 printf '<%s>\n' "$@"
@@ -76,6 +77,7 @@ def isolated_launcher(
     (repository / "uv.lock").write_text("version = 1\n", encoding="utf-8")
     write_executable(fake_bin / "python3", FORBIDDEN_SYSTEM_PYTHON)
     environment = os.environ.copy()
+    environment.pop("ELSEWINDOW_XPRA_VENV", None)
     environment.update(
         {
             "PATH": f"{fake_bin}:{environment['PATH']}",
@@ -231,6 +233,20 @@ def test_launcher_validates_owned_packages_and_preserves_argv(
     assert completed.stdout == "argc=3\n<--option>\n<value with spaces>\n<>\n"
     assert completed.stderr == ""
     assert not (tmp_path / "python.log").exists()
+
+
+@pytest.mark.parametrize("operator", ("/operator/xpra-venv", ""))
+def test_launcher_checkout_environment_never_replaces_the_operator_alias(
+    tmp_path: Path,
+    isolated_launcher: tuple[Path, Path, dict[str, str]],
+    operator: str,
+) -> None:
+    launcher, repository, environment = isolated_launcher
+    install_fake_runtime(repository)
+    # An empty alias stays set so the product rejects it instead of defaulting.
+    environment.update(ELSEWINDOW_XPRA_VENV=operator, EXPECTED_XPRA_VENV=operator)
+    completed = run_launcher(launcher, tmp_path, environment)
+    assert completed.returncode == 0, completed.stderr
 
 
 def test_shared_checkout_selects_only_current_machine_and_keeps_legacy_env(

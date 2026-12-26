@@ -133,6 +133,8 @@ REQUIRED_APT_PACKAGES: Final = (
     "python3-gi",
     "xdg-desktop-portal",
     "xdg-desktop-portal-gtk",
+    # Xpra lists it only as a recommendation; Elsewindow's QUIC transport needs it.
+    "python3-aioquic",
 )
 PYTHON_PACKAGE_ROOT: Final = "usr/lib/python3/dist-packages/xpra"
 CPYTHON_EXTENSION: Final = r"\.cpython-[0-9]+-x86_64-linux-gnu\.so"
@@ -167,13 +169,23 @@ DISTRO_RUNTIME_FILES: Final = {
 }
 COMMON_RUNTIME_IMPORTS: Final = (
     "OpenGL",
+    "aioquic",
     "xpra.client.gtk3.opengl.client_window",
     "xpra.codecs.libva.decoder",
     "xpra.codecs.libva.encoder",
     "xpra.codecs.libyuv.converter",
+    "xpra.net.quic.client",
+    "xpra.net.quic.listener",
     "xpra.opengl.backing",
     "xpra.server.core",
     "xpra.x11.bindings.core",
+)
+# The oldest aioquic release whose QUIC transport Elsewindow accepts.
+MINIMUM_AIOQUIC: Final = (1, 2)
+AIOQUIC_VERSION_CHECK: Final = (
+    "import re, sys, aioquic; "
+    "version = tuple(int(part) for part in re.findall(r'[0-9]+', aioquic.__version__)[:2]); "
+    f"sys.exit(0 if version >= {MINIMUM_AIOQUIC!r} else 1)"
 )
 DISTRO_RUNTIME_IMPORTS: Final = {
     "ubuntu-26.04": (
@@ -1741,6 +1753,7 @@ def verify_installed_system(
         ),
         "Xpra required runtime import",
     )
+    _checked(runner, (PYTHON, "-c", AIOQUIC_VERSION_CHECK), "aioquic version")
     _checked(runner, (XPRA, "--version"), "Xpra version command")
     return packages
 
