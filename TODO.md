@@ -18,18 +18,24 @@ the limitation from `doc/cli.md` and `doc/security.md`.
 `XpraQuicConnection.stream_write` in `xpra/net/quic/connection.py` hands data
 to aioquic and returns at once, and aioquic buffers a stream's unsent data
 without a limit. Over SSH a full TCP socket blocks the writer and slows the
-server's encoder; over QUIC nothing does, so a server that produces updates
-faster than QUIC delivers them grows until it runs out of memory. The live
-`detach@quic` case hit this in the GUI-defaults exercise: the target's 1 GiB
-limit ended the server while the client received 69 MB in 7 seconds with the
-`rgb` profile.
+server's encoder; over QUIC only the encoder's own rate control does. With
+`8.0-r43272-3` the live `detach@quic` case ran out of memory. `8.0-r44374-4`
+removed aioquic's unused event trace, which grew by about 5 MiB each second, and
+the complete GUI exercise passes. A bound is still missing: block the writing
+thread while the stream's unsent data exceeds it, in the maintained fork or
+through an upstream fix, then remove the limitation from `doc/cli.md`.
 
-Fix it in the maintained fork, or take an upstream Xpra or aioquic fix through
-a rebase: block the writing thread while the stream's unsent data exceeds a
-bound, and wake it as the data is sent. Then move `XPRA_TEST_RELEASE`, restore
-the new-window steps of the GUI-defaults exercise in the QUIC live cases
-(`tests/live_xpra_e2e.py`), and remove the limitation from `doc/cli.md` and
-`doc/development.md`.
+## QUIC clients are not told that their server ended
+
+When the application of a `--transport=quic` session exits, the maintained
+fork's server logs that it disconnects the client and closes its listener, but
+the client receives nothing and keeps running. Release `8.0-r44374-4` does this;
+`8.0-r43272-3` ended the client with status 0. The server queues the last packets
+on its event loop thread and probably exits before they are sent. Elsewindow
+stops the client itself, and treats a server that ended normally before the
+attach was confirmed as a normal end (`XpraSession._confirm_quic_attach`). Fix it
+in the maintained fork: send the pending packets and the QUIC close before the
+process exits.
 
 ## QUIC video datagrams for software encoders
 

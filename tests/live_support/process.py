@@ -25,7 +25,11 @@ PROXIED_ALIAS = "elsewindow-podman-e2e-proxied"
 # Held by an unrelated account during the QUIC case to exhaust a port range.
 QUIC_BUSY_PORTS = (14690, 14691)
 CLIENT_HOME = Path("/home/box")
-CLIENT_XPRA_VENV = "/work/xpra-venv"
+CLIENT_ELSEWINDOW = f"{CLIENT_HOME}/.local/bin/elsewindow"
+CLIENT_XPRA = f"{CLIENT_HOME}/.local/bin/xpra"
+# Stable names for the unpacked releases, whose interpreters run the fixtures.
+CLIENT_ELSEWINDOW_TREE = "/work/elsewindow-tree"
+CLIENT_XPRA_TREE = "/work/xpra-tree"
 OWNER_LABEL = "io.elsewindow.live.owner"
 RUN_LABEL = "io.elsewindow.live.run"
 CLEANUP_ATTEMPTS = 5

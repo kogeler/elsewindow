@@ -17,7 +17,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from tools.runtime_dependency import runtime_version
-from tools.smoke_xpra_runtime import smoke_xpra_runtime
 
 
 class StandaloneSmokeError(RuntimeError):
@@ -44,7 +43,7 @@ def _run(
     return completed
 
 
-def smoke(artifact: Path, *, root: Path, wheels: Path) -> None:
+def smoke(artifact: Path, *, root: Path) -> None:
     """Run public standalone routes with hostile cwd and import state."""
     artifact = artifact.resolve()
     if not artifact.is_file() or not os.access(artifact, os.X_OK):
@@ -58,9 +57,13 @@ def smoke(artifact: Path, *, root: Path, wheels: Path) -> None:
         (hostile / "elsewindow.py").write_text(
             "raise RuntimeError('hostile module imported')\n", encoding="utf-8"
         )
+        home = temporary / "home"
+        home.mkdir()
         environment = os.environ.copy()
+        environment.pop("LD_LIBRARY_PATH", None)
         environment.update(
             {
+                "HOME": str(home),
                 "PYTHONHASHSEED": "0",
                 "PYTHONPATH": str(hostile),
                 "PYTHONDONTWRITEBYTECODE": "1",
@@ -88,7 +91,6 @@ def smoke(artifact: Path, *, root: Path, wheels: Path) -> None:
             "--persistent",
             "--log-level",
             "--diagnose",
-            "--prepare-xpra",
         ):
             if option not in help_output.stdout:
                 raise StandaloneSmokeError(f"standalone help is missing {option}")
@@ -121,37 +123,67 @@ def smoke(artifact: Path, *, root: Path, wheels: Path) -> None:
             "session_bus.py",
             "log_transport.py",
             "quic.py",
-            "requirements-xpra.txt",
-            "requirements-xpra-build.txt",
         ):
             digest = hashlib.sha256(
                 (root / "elsewindow" / resource).read_bytes()
             ).hexdigest()
             if f"{resource}: sha256:{digest}" not in diagnosis.stdout:
                 raise StandaloneSmokeError(f"bundled {resource} differs")
-        for command in ("ssh", "false", "xpra"):
+        for command in ("ssh", "false"):
             expected_error = (
                 "elsewindow: missing_dependency: "
                 f"required command not found on PATH: {command}"
             )
             if expected_error not in diagnosis.stderr:
                 raise StandaloneSmokeError(f"missing {command} diagnostic differs")
-        smoke_xpra_runtime(
-            [str(artifact)], root=temporary, wheels=wheels, environment=environment
-        )
+        if "elsewindow: missing_dependency: Xpra is not installed" not in (
+            diagnosis.stderr
+        ):
+            raise StandaloneSmokeError("missing Xpra diagnostic differs")
+        _smoke_children(artifact, temporary, environment)
+
+
+def _smoke_children(
+    artifact: Path, temporary: Path, environment: dict[str, str]
+) -> None:
+    """Start a fixture Xpra and prove that it inherits a clean environment."""
+    home = Path(environment["HOME"])
+    observed = temporary / "observed"
+    xpra = home / ".local/bin/xpra"
+    xpra.parent.mkdir(parents=True)
+    xpra.write_text(
+        f"#!/bin/sh\nenv > {observed}\necho xpra v1.0-fixture\n", encoding="utf-8"
+    )
+    xpra.chmod(0o755)
+    diagnosis = _run(
+        [str(artifact), "--diagnose"],
+        cwd=temporary,
+        environment=environment,
+        expected=0,
+    )
+    if "xpra-version: xpra v1.0-fixture" not in diagnosis.stdout.splitlines():
+        raise StandaloneSmokeError("diagnosis did not start the installed Xpra")
+    leaked = [
+        line.partition("=")[0]
+        for line in observed.read_text(encoding="utf-8").splitlines()
+        if line.startswith(("SCIE", "PYTHONHOME=", "PYTHONPATH=", "LD_LIBRARY_PATH="))
+    ]
+    if leaked:
+        raise StandaloneSmokeError(f"Xpra inherited launcher variables: {leaked}")
+    releases = list((home / ".cache/elsewindow").glob("[0-9a-f]*"))
+    if len(releases) != 1:
+        raise StandaloneSmokeError("the standalone cache holds more than one release")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifact", type=Path)
     parser.add_argument("--root", type=Path, default=ROOT)
-    parser.add_argument("--dependency-dist", type=Path, required=True)
     arguments = parser.parse_args()
     try:
         smoke(
             arguments.artifact,
             root=arguments.root.resolve(),
-            wheels=arguments.dependency_dist.resolve(),
         )
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"standalone smoke failed: {error}", file=sys.stderr)

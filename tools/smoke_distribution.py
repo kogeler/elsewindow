@@ -19,7 +19,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from tools.runtime_dependency import runtime_version
-from tools.smoke_xpra_runtime import smoke_xpra_runtime
 
 
 class SmokeError(RuntimeError):
@@ -248,12 +247,6 @@ def smoke(
             for option in ("--encoding-profile", "--network-profile", "--diagnose")
         ):
             raise SmokeError("installed console help is incomplete")
-        smoke_xpra_runtime(
-            [str(command)],
-            root=root,
-            wheels=dependency_dist.resolve(),
-            environment=console_environment,
-        )
         missing = root / "missing-path"
         missing.mkdir()
         missing_environment = console_environment.copy()

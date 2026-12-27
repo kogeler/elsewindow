@@ -17,10 +17,7 @@ GROUPS = {
     "quality": ["ruff>=1.0"],
     "test": ["pytest>=1.0"],
     "package": ["build>=1.0", "setuptools>=1.0"],
-    "standalone": ["pyinstaller>=1.0"],
     "docs": ["mkdocs-material>=1.0"],
-    "xpra": ["PyOpenGL==3.1.10", "PyOpenGL-accelerate==3.1.10"],
-    "xpra-build": ["Cython>=1.0", "numpy>=1.0", "setuptools>=1.0"],
 }
 VERSIONS = {
     "ssh-wrapper": "1.2.3",
@@ -28,12 +25,7 @@ VERSIONS = {
     "pytest": "1.0",
     "build": "1.0",
     "setuptools": "1.0",
-    "pyinstaller": "1.0",
     "mkdocs-material": "1.0",
-    "pyopengl": "3.1.10",
-    "pyopengl-accelerate": "3.1.10",
-    "cython": "1.0",
-    "numpy": "1.0",
 }
 UV = "uv==1.0.0 \\\n    --hash=sha256:" + "a" * 64 + "\n"
 
@@ -51,7 +43,6 @@ def _project(
     groups: dict[str, list[str]] | None = None,
     runtime: str = "ssh-wrapper==1.2.3",
     versions: dict[str, str] | None = None,
-    sdists: tuple[str, ...] = ("pyopengl-accelerate",),
     source: str = 'registry = "https://pypi.org/simple"',
     uv: str = UV,
 ) -> Path:
@@ -78,11 +69,10 @@ def _project(
         + "".join(f"{group} = []\n" for group in selected),
     ]
     for name, version in (VERSIONS if versions is None else versions).items():
-        sdist = f"sdist = {_artifact(name, 'tar.gz')}\n" if name in sdists else ""
         entries.append(
             "[[package]]\n"
             f'name = "{name}"\nversion = "{version}"\n'
-            f"source = {{ {source} }}\n{sdist}"
+            f"source = {{ {source} }}\n"
             f"wheels = [{_artifact(name, 'whl')}]\n"
         )
     (root / "uv.lock").write_text("\n".join(entries), encoding="utf-8")
@@ -101,29 +91,8 @@ def test_the_complete_contract_passes(tmp_path: Path) -> None:
     (
         ({"runtime": "ssh-wrapper>=1.2.3"}, "one exact ssh-wrapper pin"),
         ({"groups": {**GROUPS, "test": ["pytest==1.0"]}}, "must use one >="),
-        (
-            {
-                "groups": {
-                    **GROUPS,
-                    "xpra": ["PyOpenGL>=3.1.10", "PyOpenGL-accelerate>=3"],
-                }
-            },
-            "must use one ==",
-        ),
-        (
-            {
-                "groups": {
-                    **GROUPS,
-                    "xpra": ["PyOpenGL==3.1.10", "PyOpenGL-accelerate==3.1.9"],
-                }
-            },
-            "matched PyOpenGL pair",
-        ),
-        ({"groups": {**GROUPS, "xpra-build": ["Cython>=1.0"]}}, "xpra-build"),
         ({"groups": {k: v for k, v in GROUPS.items() if k != "docs"}}, "exactly"),
-        ({"versions": {**VERSIONS, "pyopengl": "3.1.9"}}, "exact pyopengl pin"),
         ({"versions": {**VERSIONS, "ssh-wrapper": "9.9.9"}}, "pinned ssh-wrapper"),
-        ({"sdists": ()}, "accelerator source archive"),
         ({"source": 'git = "https://example.invalid/x"'}, "outside PyPI"),
         ({"uv": "uv==1.0.0\n"}, "unsupported entry"),
         (

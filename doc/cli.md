@@ -40,7 +40,6 @@ are checked against the current CLI parser by the test suite.
 | `-h`, `--help` | — | — | Print help and exit without starting a session. |
 | `--version` | — | — | Print the Elsewindow version and exit. |
 | `--diagnose` | — | disabled | Report packaged identities and local prerequisites without connecting. |
-| `--prepare-xpra` | — | disabled | Prepare the isolated local Xpra Python environment without connecting. |
 | `--ssh-alias` | `ELSEWINDOW_SSH_ALIAS` | — | Select a trusted OpenSSH host alias. |
 | `--host` | `ELSEWINDOW_HOST` | — | Select a direct remote hostname or IP address; requires `--user`. |
 | `--user` | `ELSEWINDOW_USER` | — | Select the remote login user for `--host`. |
@@ -62,13 +61,11 @@ are checked against the current CLI parser by the test suite.
 | `--heartbeat-interval` | `ELSEWINDOW_HEARTBEAT_INTERVAL` | `10` s | Set the ordinary session's ownership-heartbeat interval. |
 | `--lease-timeout` | `ELSEWINDOW_LEASE_TIMEOUT` | `45` s | Set how long an ordinary remote supervisor may wait without a valid heartbeat. |
 | `--cleanup-grace` | `ELSEWINDOW_CLEANUP_GRACE` | `5` s | Allow graceful termination of the ordinary remote process group before forced cleanup. |
-| `--xpra-venv` | `ELSEWINDOW_XPRA_VENV` | — | Select an exact dedicated local Xpra environment instead of the [machine-scoped default](#prepare-xpra). |
 
 ## Environment Aliases
 
-Elsewindow reads no configuration file. Every option except the four commands
-(`--help`, `--version`, `--diagnose`, and `--prepare-xpra`) can instead come
-from its environment alias: `ELSEWINDOW_` followed by the long option name in
+Elsewindow reads no configuration file. Every option except the three commands
+(`--help`, `--version`, and `--diagnose`) can instead come from its environment alias: `ELSEWINDOW_` followed by the long option name in
 upper case, with dashes replaced by underscores. An explicit option always
 wins over its alias, and the alias wins over the built-in default:
 
@@ -94,12 +91,9 @@ describes the alias rule.
   `--user`, `--port`, `--quic-host`, or `--quic-bind` is given, the aliases of
   all six are ignored, so an exported QUIC host or address for one host never
   applies to another.
-- `--diagnose` and `--prepare-xpra` do not read the aliases of those six
-  options or `ELSEWINDOW_ENV`, so an exported session alias, even an invalid
-  one, does not block them. They still use `ELSEWINDOW_XPRA_VENV`.
-
-The repository launcher supplies its checkout's Xpra environment as
-`ELSEWINDOW_XPRA_VENV` only when that variable is unset.
+- `--diagnose` does not read the aliases of those six options or
+  `ELSEWINDOW_ENV`, so an exported session alias, even an invalid one, does not
+  block it.
 
 ## Application Environment
 
@@ -131,7 +125,7 @@ launch configuration. Reconnect with the same names and values; their order does
 not matter. Changing or omitting a recorded override produces
 `persistent_environment_mismatch`. Exit the application before starting it with
 different values. The session key remains based on the resolved application argv.
-Setup and diagnosis cannot be combined with `--env`.
+Diagnosis cannot be combined with `--env`.
 
 ## Informational Commands
 
@@ -140,49 +134,25 @@ resolved from the packaged version authority. Neither requires an authority
 or application, and neither opens SSH.
 
 `--diagnose` reports the Elsewindow and installed `ssh-wrapper` identities,
-SHA-256 digests of the packaged YAML, remote-helper sources and Xpra lock, Linux
-support, and resolution of local commands. It also revalidates the prepared
-Xpra environment. It exits with status 1 if these checks fail, otherwise 0.
-It does not start Xpra, validate GPU rendering, or inspect the remote host.
+SHA-256 digests of the packaged YAML and remote-helper sources, Linux support,
+and resolution of local commands. It starts `~/.local/bin/xpra` once to read its
+public version. It exits with status 1 if these checks fail, otherwise 0.
+It does not validate GPU rendering or inspect the remote host.
 Run it without a session authority or application:
 
 ```bash
 elsewindow --diagnose
 ```
 
-### Prepare Xpra
+### Xpra Location
 
-`--prepare-xpra` explicitly creates or repairs the local Xpra environment using
-the system Python and the bundled hash-locked PyOpenGL pair from PyPI. It needs
-the distribution's Xpra, Python venv support, GTK and OpenGL libraries already
-installed. It does not install system packages or open SSH. This works with the
-repository launcher, installed package, and standalone executable. It cannot
-be combined with `--diagnose`, a session authority, or an application.
-
-Preparation prefers the accelerator's prebuilt wheel. If none exists for the
-system interpreter and architecture (including Linux arm64), it builds the
-hash-verified source archive using separately locked temporary build tools.
-That route also needs the system C compiler and Python development headers
-(`build-essential` and `python3-dev` on Debian/Ubuntu). Preparation never installs
-those system prerequisites automatically. The temporary build packages are
-removed from the Xpra environment after installation.
-
-The repository's `make runtime-venv` prepares both environments, storing the
-Xpra additions in `.venvs/<machine-user-key>/venv-xpra`. Installed and standalone
-commands default to the `elsewindow/<machine-user-key>/xpra-venv` directory beneath
-the user's XDG data directory. The key is an application-specific hash of `/etc/machine-id`
-and the local UID, so a shared data directory keeps each host's interpreter
-and native additions separate. A missing or invalid machine ID is an error.
-`--xpra-venv DIRECTORY` (or its `ELSEWINDOW_XPRA_VENV` alias) selects an exact
-dedicated absolute directory instead; an explicit directory must not be shared
-between hosts. Setup, diagnosis, and session startup all use the same selection. Ordinary
-startup only validates the prepared environment and fails with setup guidance
-if its current lock, system interpreter, or installed package bytes differ.
-Setup, diagnosis, and session startup resolve symbolic links to the same system
-Xpra executable. Installed-file validation allows up to three minutes for slow
-shared storage. A validation timeout is reported separately from a stale
-environment and does not trigger reinstallation; retry the command once storage
-is responsive.
+Elsewindow uses exactly `~/.local/bin/xpra` of the local and of the remote
+account, where the [Xpra installer](getting-started.md#install-xpra) puts it.
+`PATH` is not searched: a login shell adds that directory, but a command that
+SSH starts does not see it. Another Xpra on the host, such as a system package,
+is never used. A missing executable is reported as `xpra_missing` with the
+affected host. The first start of a new Xpra release unpacks it into
+`~/.cache/xpra/`, which can take a few seconds more.
 
 ## SSH Authority
 
@@ -314,11 +284,10 @@ elsewindow --transport quic --ssh-alias workstation -- xterm
 
 ### QUIC Listener
 
-Both hosts need Python `aioquic` 1.2 or newer, from the Debian/Ubuntu
-`python3-aioquic` package, which the
-[Xpra installer](getting-started.md) installs. Elsewindow checks both hosts
-before starting the server and names the package when it is missing.
-`--diagnose` reports local support as `optional-local-quic`.
+The Xpra build contains its own QUIC stack. The remote host also needs
+`/usr/bin/openssl`, which the [Xpra installer](getting-started.md#install-xpra)
+installs, to create the listener's certificate. Elsewindow checks it before
+starting the server and names the package when it is missing.
 
 Each new QUIC session starts its own listener on the remote host:
 
@@ -380,15 +349,14 @@ firewall and NAT between the hosts. If the client cannot complete the QUIC
 handshake, the session fails with `quic_unreachable`, naming the host and
 port: open the port or use `--transport=ssh`.
 
-**Known limitation: no send backpressure.** The QUIC transport comes from
-upstream Xpra, and the maintained fork does not change it yet. Its writes never
+**Known limitation: no send backpressure.** Xpra's QUIC writes never
 wait for the network: data the connection cannot send yet stays in the remote
-server's memory, without a limit. Over SSH, a full TCP socket slows the server's
-encoder down instead. When the server produces updates faster than QUIC
-delivers them, for example large or rapid repaints with the uncompressed `rgb`
-profile, the remote Xpra server's memory grows until the system ends it. Use
-`--transport=ssh` for such workloads until the maintained fork bounds these
-writes.
+server's memory. Over SSH, a full TCP socket slows the server's
+encoder down instead. The current fork release no longer keeps a record of every
+sent packet, which was the main growth, and ordinary windows and dialogs work
+over QUIC with the `rgb` profile. An application that repaints large areas
+without a pause over a slow link can still build up delay and memory; use
+`--transport=ssh` for such workloads.
 
 **Known limitation: WebTransport requests.** The listener also accepts
 WebTransport requests, which the maintained fork handles incorrectly: such a

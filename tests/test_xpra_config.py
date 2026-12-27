@@ -19,21 +19,12 @@ from elsewindow.config import (
     SUPPORTED_NETWORK_PROFILES,
     XpraConfig,
 )
-
-
-def _executable(path: Path) -> None:
-    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    path.chmod(0o755)
+from tests.session_fixtures import install_programs
 
 
 @pytest.fixture
 def executable_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    monkeypatch.setattr(
-        "elsewindow.config.prepared_launcher", lambda path, _directory=None: path
-    )
-    for name in ("ssh", "false", "python3", "xpra"):
-        _executable(tmp_path / name)
-    monkeypatch.setenv("PATH", str(tmp_path))
+    install_programs(tmp_path, monkeypatch)
     return tmp_path
 
 
@@ -214,7 +205,6 @@ def test_invalid_authority_lifecycle_or_application_is_rejected(
         ("--ready-timeout", "0", "between 0.1 and 900"),
         ("--lease-timeout", "nan", "between 0.1 and 900"),
         ("--connect-timeout", "soon", "number of seconds"),
-        ("--xpra-venv", "relative", "dedicated absolute"),
         ("--quic-ports", "14500", "reserved"),
         ("--quic-bind", "host.example", "literal"),
         ("--quic-host", "fe80::1%eth0", "scoped"),
@@ -246,3 +236,14 @@ def test_display_backend_and_title_are_not_public_inputs(option: str) -> None:
         build_parser().parse_args(
             ["--ssh-alias", "workstation", option, "value", "--", "xterm"]
         )
+
+
+def test_local_xpra_is_only_the_owned_executable(executable_path: Path) -> None:
+    args = build_parser().parse_args(["--ssh-alias", "workstation", "--", "xterm"])
+    xpra = executable_path / ".local/bin/xpra"
+    assert XpraConfig.from_namespace(args).xpra_path == xpra
+    # Another Xpra on PATH, such as an old system package, is never used.
+    xpra.rename(executable_path / "xpra")
+    with pytest.raises(SSHError) as raised:
+        XpraConfig.from_namespace(args)
+    assert raised.value.code == "xpra_missing"

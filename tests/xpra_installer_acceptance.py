@@ -21,6 +21,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, NoReturn
 
@@ -43,7 +44,9 @@ SYSTEMS: Final = (
 BUILD_INPUTS: Final = (CONTAINERFILE, INSTALLER)
 COMMAND_TIMEOUT: Final = 1800
 INSTALLER_USER: Final = "xpra-installer"
-PROMPT: Final = b"Purge this exact list and install the newest Xpra release? [y/N]: "
+PROMPT: Final = installer.PROMPT.encode()
+INSTALLER_HOME: Final = f"/home/{INSTALLER_USER}"
+EXECUTABLE: Final = f"{INSTALLER_HOME}/{installer.EXECUTABLE}"
 MAX_TERMINAL_OUTPUT: Final = 2 * 1024 * 1024
 
 
@@ -105,7 +108,7 @@ def interactive_installer_command(container: str, release_name: str) -> tuple[st
         "--user",
         INSTALLER_USER,
         "--env",
-        "HOME=/home/xpra-installer",
+        f"HOME={INSTALLER_HOME}",
         container,
         "/bin/bash",
         "-o",
@@ -177,7 +180,7 @@ def run_terminal_installer(
                     prompt_seen = True
                     if answer is None:
                         raise AcceptanceError(
-                            "fresh installer unexpectedly requested purge confirmation"
+                            "fresh installer unexpectedly requested confirmation"
                         )
                     os.write(master, answer)
                     answered = True
@@ -192,7 +195,7 @@ def run_terminal_installer(
         selector.close()
         os.close(master)
     if answer is not None and not answered:
-        raise AcceptanceError("interactive installer exited before its purge prompt")
+        raise AcceptanceError("interactive installer exited before its prompt")
     return subprocess.CompletedProcess(tuple(arguments), returncode, bytes(output), b"")
 
 
@@ -366,37 +369,21 @@ def prepare_image(distro: str, base: str) -> tuple[str, str, str]:
 def expected_result(
     result: Mapping[str, Any], release: installer.ForkRelease, distro: str
 ) -> None:
-    asset = release.asset(installer.ASSET_FOR_DISTRO[distro])
+    asset = release.executable(distro)
     expected = {
         "asset_id": asset.asset_id,
         "asset_name": asset.name,
         "asset_sha256": asset.sha256,
         "commit": release.commit,
         "distro": distro,
+        "executable": EXECUTABLE,
+        "purged_packages": [],
         "release_id": release.release_id,
         "tag": release.tag,
         "version": release.version,
     }
     if any(result.get(name) != value for name, value in expected.items()):
         raise AcceptanceError("installer result differs from the selected release")
-    if result.get("installed_packages") != list(installer.REQUIRED_XPRA_PACKAGES):
-        raise AcceptanceError("installer result has the wrong package set")
-
-
-def require_pre_purge(value: Any, purpose: str) -> None:
-    """Require one exact native-architecture Xpra package inventory."""
-    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-        raise AcceptanceError(f"{purpose} returned an invalid purge inventory")
-    packages: list[str] = []
-    for binary in value:
-        package, separator, architecture = binary.partition(":")
-        if separator and architecture != "amd64":
-            raise AcceptanceError(f"{purpose} returned a foreign purge inventory")
-        packages.append(package)
-    if len(packages) != len(set(packages)) or sorted(packages) != sorted(
-        installer.REQUIRED_XPRA_PACKAGES
-    ):
-        raise AcceptanceError(f"{purpose} did not purge the exact Xpra set")
 
 
 def assert_no_owned_containers(label: str) -> None:
@@ -454,36 +441,33 @@ def run_system(
         install_command = interactive_installer_command(name, pinned.tag)
         initial = terminal_json_output(install_command, answer=None)
         expected_result(initial, pinned, distro)
-        if initial.get("pre_purge_packages") != []:
-            raise AcceptanceError(
-                "fresh container unexpectedly contained Xpra packages"
-            )
+        if initial.get("replaced_executable") is not False:
+            raise AcceptanceError("fresh container unexpectedly contained Xpra")
 
         inventory_command = (
             PODMAN,
             "exec",
             name,
-            installer.DPKG_QUERY,
-            "--show",
-            "--showformat=${binary:Package}\\t${Version}\\t${db:Status-Abbrev}\\n",
+            "/bin/sh",
+            "-ceu",
+            "dpkg-query --show; stat --format='%n %i %s %Y' \"$1\"",
+            "inventory",
+            EXECUTABLE,
         )
         inventory_before_decline = text(inventory_command)
         cancelled = run_terminal_installer(install_command, answer=b"n\n")
         cancelled_output = terminal_text(cancelled)
         if cancelled.returncode != 1 or "no changes were made" not in cancelled_output:
             raise AcceptanceError("declined installer confirmation did not cancel")
-        prompted = {
-            binary.partition(":")[0]
-            for binary in re.findall(r"^  - (\S+) ", cancelled_output, re.MULTILINE)
-        }
-        if prompted != set(installer.REQUIRED_XPRA_PACKAGES):
-            raise AcceptanceError("installer prompt omitted an installed Xpra package")
+        if re.findall(r"^  - (\S+)", cancelled_output, re.MULTILINE) != [EXECUTABLE]:
+            raise AcceptanceError("installer prompt differs from the installed Xpra")
         if text(inventory_command) != inventory_before_decline:
-            raise AcceptanceError("declined installer confirmation changed packages")
+            raise AcceptanceError("declined installer confirmation changed the system")
 
         replacement = terminal_json_output(install_command, answer=b"yes\n")
         expected_result(replacement, pinned, distro)
-        require_pre_purge(replacement.get("pre_purge_packages"), "pinned replacement")
+        if replacement.get("replaced_executable") is not True:
+            raise AcceptanceError("the replacement did not report the old executable")
         return {
             "base_image_id": base_id,
             "distro": distro,
@@ -511,19 +495,20 @@ def main() -> int:
             api, release_name=pinned_release_name()
         )
         run_id = secrets.token_hex(6)
-        systems = [
-            run_system(
-                distro=distro,
-                base=base,
-                pinned=pinned,
-                run_id=run_id,
+        # The guests share nothing, so both distributions run at the same time.
+        with ThreadPoolExecutor(max_workers=len(SYSTEMS)) as executor:
+            systems = list(
+                executor.map(
+                    lambda system: run_system(
+                        distro=system[0], base=system[1], pinned=pinned, run_id=run_id
+                    ),
+                    SYSTEMS,
+                )
             )
-            for distro, base in SYSTEMS
-        ]
         assert_no_owned_containers(OWNER_LABEL)
         result = {
             "pinned_release": pinned.descriptor(),
-            "schema": 3,
+            "schema": 4,
             "systems": systems,
         }
         sys.stdout.write(installer.canonical_json(result))

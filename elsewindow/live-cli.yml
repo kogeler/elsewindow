@@ -24,6 +24,17 @@ server:
   diagnostics:
     - "-d"
     - "wayland,damage,encoding,encoder,argb,keyboard,-clipboard"
+  # Detach churn: the server's own session bus forwards notifications.
+  churn:
+    - "--notifications=yes"
+    - "--dbus=yes"
+    - "--dbus-control=no"
+  # Private-bus lifecycle coverage; no inherited bus or Xpra-owned dbus-launch.
+  shutdown:
+    - "--notifications=yes"
+    - "--dbus=wait"
+    - "--dbus-control=no"
+    - "--dbus-launch="
   clipboard:
     both:
       - "--clipboard=yes"
@@ -34,6 +45,27 @@ server:
     off:
       - "--clipboard=no"
       - "--clipboard-direction=disabled"
+  # Program scenarios which need more than the exact rgb transport.
+  programs:
+    # what `--minimal` selects without an `--encodings` option:
+    pictures:
+      - "--encodings=rgb,png,jpeg"
+    attach:
+      - "--video=yes"
+      - "--video-encoders=x264"
+      - "--csc-modules=libyuv"
+      - "--encodings=h264,webp,rgb"
+    video:
+      - "--video=yes"
+      - "--video-encoders=x264"
+      - "--csc-modules=libyuv"
+      - "--encodings=h264,webp,rgb"
+    # the strict rgb transport for more than one client:
+    shared:
+      - "--sharing=yes"
+      - "--video-encoders=none"
+      - "--csc-modules=none"
+      - "--encodings=rgb"
   commands:
     version:
       - "--version"
@@ -65,6 +97,7 @@ server:
 client:
   base:
     - "--minimal"
+    - "--seccomp=default"
     - "--modal-windows=yes"
     - "--mousewheel=on"
     - "--compressors=none"
@@ -72,7 +105,10 @@ client:
     - "--bandwidth-detection=no"
   diagnostics:
     - "-d"
-    - "draw,paint,cairo,window,gtk,alpha,libva,keyboard,pointer"
+    - "draw,paint,cairo,window,gtk,alpha,libva,keyboard,pointer,seccomp"
+  # Detach churn cycles also display the forwarded notifications.
+  churn:
+    - "--notifications=yes"
   # Keep unrelated XSettings and XI2 filter leases out of the clipboard gate.
   clipboard:
     both:
@@ -90,6 +126,27 @@ client:
       - "--clipboard-direction=disabled"
       - "--xsettings=no"
       - "--input-devices=noxi2"
+  programs:
+    pictures:
+      - "--opengl=no"
+      - "--encodings=rgb,png,jpeg"
+    # every video decoder of a default client, which take longer to load than the first window:
+    attach:
+      - "--opengl=no"
+      - "--video=yes"
+      - "--encodings=all"
+    video:
+      - "--opengl=no"
+      - "--video=yes"
+      - "--video-decoders=openh264"
+      - "--csc-modules=libyuv"
+      - "--encodings=h264,webp,rgb"
+    shared:
+      - "--sharing=yes"
+      - "--opengl=no"
+      - "--video-decoders=none"
+      - "--csc-modules=none"
+      - "--encodings=rgb"
   commands:
     version:
       - "--version"

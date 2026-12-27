@@ -41,6 +41,7 @@ from elsewindow.journal import (
     JournalError,
     XpraLogStream,
     source_label,
+    xpra_command,
     xpra_environment,
 )
 from elsewindow.log_transport import LOG_PROTOCOL
@@ -785,7 +786,7 @@ def serve(request: dict[str, Any]) -> None:
         for port, attempt in candidates:
             with locked(root, key):
                 process = subprocess.Popen(
-                    attempt,
+                    xpra_command(attempt),
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,

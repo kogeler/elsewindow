@@ -30,6 +30,8 @@ from .desktop import NOTIFICATION_PACKAGES, application_argv, probe_argv, probe_
 from .journal import (
     PRIORITIES,
     REMOTE_LOADER,
+    XPRA_LOCATION,
+    XPRA_MISSING,
     Journal,
     XpraLogStream,
     remote_argv,
@@ -49,8 +51,11 @@ from .persistent import PersistentSession, open_terminal
 
 LOCAL_PROCESS_STOP_TIMEOUT = 5.0
 SSH_CONFIGURATION_TIMEOUT = 15.0
-QUIC_PACKAGES = "python3-aioquic"
+QUIC_PACKAGES = "openssl"
+INSTALL_ADVICE = "run the Elsewindow Xpra installer as that account"
 CAPABILITY_TIMEOUT = 15.0
+# The first start of an Xpra release unpacks it into the account's cache.
+XPRA_START_TIMEOUT = 60.0
 OPENGL_CAPABILITY_TIMEOUT = 45.0
 CLIENT_DIAGNOSTIC_LINES = 8
 CLIENT_DIAGNOSTIC_CHARACTERS = 2 * 1024
@@ -243,9 +248,17 @@ def build_xpra_command_argv(
             command,
             uri,
             f"--ssh={ssh_wrapper}",
+            f"--remote-xpra={XPRA_LOCATION}",
             *options,
         )
     raise RuntimeError("the mirrored auxiliary Xpra command context is invalid")
+
+
+def owned_xpra_program(argv: tuple[str, ...]) -> str:
+    """Quote one direct remote Xpra command; the remote shell expands its home."""
+    if argv[0] != XPRA_LOCATION:
+        raise RuntimeError("the remote command does not run the owned Xpra")
+    return " ".join((XPRA_LOCATION, shlex.join(argv[1:])))
 
 
 def _gpu_mode(profile: str) -> str:
@@ -281,7 +294,7 @@ def build_server_argv(
     return (
         "env",
         f"XPRA_WAYLAND_GPU={_gpu_mode(encoding_profile)}",
-        "xpra",
+        XPRA_LOCATION,
         "seamless",
         *_production_server_base_options(),
         f"--session-name={session_name}",
@@ -578,7 +591,9 @@ class XpraSession:
 
     def _local_required_options(self) -> tuple[str, ...]:
         return _option_names(
-            quic.CLIENT_OPTION_NAMES if self.quic else ("--ssh=owned",),
+            quic.CLIENT_OPTION_NAMES
+            if self.quic
+            else ("--ssh=owned", "--remote-xpra=owned"),
             static_cli_options("client", "base"),
             network_profile(self.config.network_profile).client_options(),
             production_transport_options("client", self.client_encoding_profile),
@@ -707,13 +722,11 @@ class XpraSession:
 
     async def _check_local_capabilities(self) -> None:
         help_status, stdout, stderr = await self._run_local(
-            [str(self.config.xpra_path), "attach", "--help"], CAPABILITY_TIMEOUT
+            [str(self.config.xpra_path), "attach", "--help"], XPRA_START_TIMEOUT
         )
         if help_status != 0:
             raise SSHError("xpra_incompatible", "local Xpra capability probe failed")
         self._require_options(stdout + stderr, self._local_required_options(), "local")
-        if self.quic:
-            await self._check_local_quic()
         if production_encoding(self.client_encoding_profile) == "h264":
             try:
                 opengl_status, stdout, _stderr = await self._run_local(
@@ -754,7 +767,7 @@ class XpraSession:
             PRIORITIES["warning"],
             f"H.264 acceleration disabled for this connection: {reason}; using the "
             f"{DEFAULT_ENCODING_PROFILE} profile. On the {side} host, check GPU access "
-            "and install libva-drm2, python3-opengl and the appropriate VA-API driver "
+            "and install libva-drm2 and the appropriate VA-API driver "
             "(mesa-va-drivers for supported AMD GPUs or intel-media-va-driver for "
             "supported Intel GPUs on Debian/Ubuntu). No packages are installed automatically.",
         )
@@ -811,12 +824,19 @@ class XpraSession:
         status, stdout, stderr = await self._run_mux(
             shlex.join(
                 remote_argv(
-                    ("xpra", "seamless", "--help"),
+                    (XPRA_LOCATION, "seamless", "--help"),
                     self.config.log_level,
                     self.session_id,
                 )
-            )
+            ),
+            XPRA_START_TIMEOUT,
         )
+        if status == XPRA_MISSING:
+            raise SSHError(
+                "xpra_missing",
+                f"Xpra is not installed at {XPRA_LOCATION} of the remote account; "
+                f"{INSTALL_ADVICE}",
+            )
         if status != 0:
             detail = self._diagnostic(stderr.decode("utf-8", errors="replace"))
             raise SSHError(
@@ -907,7 +927,12 @@ class XpraSession:
         if not self.quic:
             if self._wrapper is None:
                 raise RuntimeError("SSH wrapper is not initialized")
-            target: tuple[str, ...] = (self._uri(), f"--ssh={self._wrapper}")
+            target: tuple[str, ...] = (
+                self._uri(),
+                f"--ssh={self._wrapper}",
+                # The remote shell expands the location in its own account.
+                f"--remote-xpra={XPRA_LOCATION}",
+            )
         else:
             if (
                 self.quic_host is None
@@ -1176,36 +1201,6 @@ class XpraSession:
                 f"address; {required}",
             ) from None
 
-    async def _check_local_quic(self) -> None:
-        process = None
-        version = ""
-        try:
-            process = await asyncio.create_subprocess_exec(
-                str(self.config.xpra_path.with_name("python")),
-                "-I",
-                "-c",
-                quic.LOCAL_PROBE,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-                start_new_session=True,
-                env=xpra_environment(self.config.log_level),
-            )
-            stdout, _stderr = await asyncio.wait_for(
-                process.communicate(), timeout=CAPABILITY_TIMEOUT
-            )
-            if process.returncode == 0:
-                version = stdout.decode("utf-8", errors="replace").strip()
-        except (OSError, TimeoutError):
-            await _terminate_local(process)
-        if not quic.aioquic_supported(version):
-            raise SSHError(
-                "quic_unavailable",
-                "the local Xpra environment cannot use QUIC; on Debian/Ubuntu "
-                f"install {QUIC_PACKAGES} (aioquic 1.2 or newer) on this host, "
-                "or use --transport=ssh",
-            )
-
     async def _check_remote_quic(self) -> None:
         facts = await self._quic_call("facts", json.dumps(list(self.config.quic_binds)))
         runtime, busy, unusable = (
@@ -1223,14 +1218,11 @@ class XpraSession:
             or any(type(facts.get(name)) is not bool for name in ("ipv6", "bindv6only"))
         ):
             raise SSHError("quic_operation_failed", "invalid remote QUIC host facts")
-        if (
-            not quic.aioquic_supported(facts.get("aioquic"))
-            or facts.get("cryptography") is not True
-        ):
+        if facts.get("openssl") is not True:
             raise SSHError(
                 "quic_unavailable",
-                "the remote host cannot serve QUIC; on Debian/Ubuntu install "
-                f"{QUIC_PACKAGES} (aioquic 1.2 or newer) there, or use --transport=ssh",
+                "the remote host cannot create a QUIC certificate; on Debian/Ubuntu "
+                f"install {QUIC_PACKAGES} there, or use --transport=ssh",
             )
         self._quic_runtime = runtime
         if unusable:
@@ -1284,8 +1276,10 @@ class XpraSession:
         if display is None:
             raise RuntimeError("remote Xpra display is not initialized")
         status, stdout, _stderr = await self._run_mux(
-            shlex.join(
-                build_xpra_command_argv("server", "info", "xpra", display=display)
+            owned_xpra_program(
+                build_xpra_command_argv(
+                    "server", "info", XPRA_LOCATION, display=display
+                )
             ),
             self.config.probe_timeout,
         )
@@ -1423,6 +1417,12 @@ class XpraSession:
                 return False
         return self.remote is not None and self.remote.returncode is not None
 
+    def _ended_normally(self) -> bool:
+        """Whether an ended remote server reported no failure of its own."""
+        if self.persistent is not None:
+            return self.persistent.outcome is None
+        return self.remote is not None and self.remote.returncode == 0
+
     async def _confirm_quic_attach(self) -> None:
         """Consume the one-time secret as soon as the server counts the client."""
         client = self.client
@@ -1436,19 +1436,38 @@ class XpraSession:
                     raise SSHError("connection_lost", "SSH master was lost")
                 if await self._server_ended():
                     # An application that exits at once ends the server before
-                    # a poll sees the client; Xpra then disconnects an attached
-                    # client with status 0. A lost master also ends the server
-                    # and stays an error.
+                    # a poll sees the client. An ordinary server starts the
+                    # application only for an attached client, so its status 0
+                    # proves the attach. The client may miss the disconnect,
+                    # which Xpra can lose when a QUIC server exits. A lost
+                    # master also ends the server and stays an error.
                     with contextlib.suppress(TimeoutError):
                         await asyncio.wait_for(
                             client.wait(), timeout=LOCAL_PROCESS_STOP_TIMEOUT
                         )
                     if self._master_lost():
                         raise SSHError("connection_lost", "SSH master was lost")
-                    if client.returncode == 0:
+                    if client.returncode == 0 or (
+                        client.returncode is None and self._ended_normally()
+                    ):
+                        if self.persistent is not None and client.returncode is None:
+                            # Its application may also have ended unseen.
+                            self.journal.emit(
+                                PRIORITIES["warning"],
+                                "The persistent session ended before this QUIC "
+                                "attach was confirmed.",
+                            )
                         return
                     diagnostic = self._remote_diagnostic()
-                    message = "remote Xpra exited before the QUIC client attached"
+                    state = (
+                        "is still running"
+                        if client.returncode is None
+                        else f"exited with status {client.returncode}"
+                    )
+                    message = (
+                        "remote Xpra exited before the QUIC client attached; "
+                        f"the local client {state}"
+                    )
                     raise SSHError(
                         "xpra_server_exited",
                         f"{message}: {diagnostic}" if diagnostic else message,

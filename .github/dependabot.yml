@@ -8,8 +8,7 @@
 version: 2
 updates:
   # uv owns pyproject.toml and the universal uv.lock, including transitive
-  # packages and the Xpra groups whose hash locks the build exports. The exact
-  # ssh-wrapper runtime pin is a coordinated contract that a person moves
+  # packages. The exact ssh-wrapper runtime pin is a coordinated contract that a person moves
   # together with the live lifecycle matrix.
   - package-ecosystem: uv
     directory: /

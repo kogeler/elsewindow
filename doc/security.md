@@ -115,8 +115,7 @@ The default SSH transport opens no network listener. `--transport=quic`
 deliberately adds one: a UDP port of the remote Xpra server, reachable from
 every address of the remote host unless `--quic-bind` restricts it. Before
 authentication that port exposes the upstream Xpra QUIC stack, aioquic, TLS 1.3,
-HTTP/3 and WebTransport to the network. The fork carries no QUIC-specific
-patches. Elsewindow reduces that surface and binds its trust to SSH:
+HTTP/3 and WebTransport to the network. Elsewindow reduces that surface and binds its trust to SSH:
 
 - SSH stays the only authentication of the operator. The client takes the
   remote host's UDP address from its own OpenSSH configuration or
@@ -181,41 +180,21 @@ changing or replacing the running process. Fixed diagnostics do not print the
 values; the selected accounts can inspect them in command payloads and private
 persistent state.
 
-Local Xpra additions have a separate project venv. Its preparation and startup
-do not require a matching filesystem UID or private Unix permission bits, so
-shared filesystems with mapped ownership or broader permissions are supported.
-Only explicit
-[environment setup](cli.md#prepare-xpra) downloads or installs its hash-locked
-PyPI packages. Accelerator source builds use a hash-verified archive, separately
-locked temporary build tools, and no unpinned build isolation; no builder
-packages remain in the activated venv. Inherited pip configuration, alternate
-installation destinations, and extra requirement inputs cannot redirect setup;
-explicit index/find-links transport settings still require the locked hashes.
-System Xpra, GTK and native modules
-remain distribution-owned.
-Ordinary startup revalidates the current locks, interpreter, installed versions
-and file hashes; it does not repair or fall back to a different environment.
-Validation reads each installed `RECORD` inventory directly, checking every
-hashed entry without repeated filesystem metadata scans or skipping missing
-files. Up to four concurrent file reads overlap shared-storage latency; their
-results are never cached between invocations. A timeout leaves the environment
-intact and is reported separately from stale inputs.
-Preparation refuses unowned directories and preserves the previous owned
-environment on failure. The Xpra interpreter uses isolated Python imports;
-the frozen launcher also restores the host native-library search path before
-starting system tools. The selected local user remains trusted to control
-their own environment and installed-file metadata.
+The standalone Xpra and Elsewindow executables carry their own Python and every
+Python package. No module of the system Python is loaded into them, and
+Elsewindow removes inherited `PYTHONHOME` and `PYTHONPATH` before it starts Xpra.
+Both unpack once into the account's own `~/.cache/`; the local and remote
+accounts remain trusted to control their executables, caches, and
+installed-file metadata. Elsewindow starts Xpra only from `~/.local/bin/xpra` and
+never searches `PATH` for it. Native libraries, GPU drivers, GTK, and the desktop
+helpers' system Python remain distribution-owned.
 
-Default environment paths are scoped to the local machine and UID, including
-installed and standalone Xpra environments under shared XDG data directories.
-The namespace uses HMAC-SHA-256 with a fixed application-specific key, following
-the [systemd machine-ID guidance](https://www.freedesktop.org/software/systemd/man/latest/machine-id.html).
+Maintainer environments beneath `.venvs/` are scoped to the local machine and
+UID. The namespace uses HMAC-SHA-256 with a fixed application-specific key,
+following the
+[systemd machine-ID guidance](https://www.freedesktop.org/software/systemd/man/latest/machine-id.html).
 Neither the raw `/etc/machine-id` value nor a substring is placed in directory
-names or diagnostics. Missing, invalid, or uninitialized IDs fail closed;
-setup does not change the OS identity or fall back to another host's venv.
-An explicit Xpra directory override must itself be kept host-local. This is
-environment isolation, not protection against another trusted user with write
-access to the checkout or against systems cloned with identical machine IDs.
+names or diagnostics. Missing, invalid, or uninitialized IDs fail closed.
 
 The [diagnostic command](cli.md#informational-commands) performs no SSH
 connection. It reports only public versions, SHA-256 digests of packaged
@@ -223,35 +202,30 @@ profiles, the Linux platform decision,
 and resolved local prerequisite commands. A missing command is emitted with
 the stable `elsewindow: missing_dependency:` prefix.
 
-The standalone [package installer](../tools/install_xpra_release.py) is a
-separate privileged boundary. It refuses unsupported systems, verifies release
-ancestry, checksums, archive structure, DEB metadata, and required runtime
-files before mutation. The default newest release must be an ancestor of current
-`develop`; an operator-named `--release` instead requires its release tag to
-point directly at its transaction commit, since older releases leave the rebased
-`develop` history. It obtains confirmation from the controlling terminal
-when an Xpra inventory exists. It rechecks the inventory immediately before
-purge, stages immutable copies in a root-owned directory, and installs through
-APT. A failed transaction after purge can leave Xpra absent; review recovery
-requirements before running it.
+The [Xpra installer](../tools/install_xpra_release.py) runs as the account that
+uses Xpra. It refuses unsupported systems before network access: only amd64
+Debian 13 and Ubuntu 26.04 are accepted. The default newest release must be an
+ancestor of current `develop`; an operator-named `--release` instead requires
+its release tag to point directly at the commit of its marker, since older
+releases leave the rebased `develop` history. The executable must match the
+size and digest that GitHub reports, the release's `SHA256SUMS`, and a manifest
+that names the same distribution, version, and commit. The fork does not sign
+its executables, so this trust ends at GitHub's release state.
 
-Only amd64 Debian 13 and Ubuntu 26.04 are accepted, and this is checked before
-network access. If packages or retained configuration exist, the installer
-prints every exact package, version, and dpkg status and accepts only `y` or
-`yes` from `/dev/tty`; declining changes nothing and makes no network request.
-There is no non-interactive confirmation switch.
+If Xpra system packages, retained configuration, or an earlier executable
+exist, the installer prints each one and accepts only `y` or `yes` from
+`/dev/tty`; declining changes nothing and makes no network request. There is no
+non-interactive confirmation switch. It rechecks this inventory immediately
+before the first change.
 
-A non-root invocation calls fixed `/usr/bin/sudo`, copies the fully validated
-archive and DEBs into a root-owned mode-`0700` directory, and verifies those
-immutable copies again. It rechecks the confirmed inventory immediately before
-purging only that set. Actual DEB members must provide the native libva encoder
-and decoder, libyuv converter, GTK OpenGL client, common and server assets, X11
-bindings, and required Ubuntu Wayland modules in their declared owners. APT
-installs the exact local set plus `libva-drm2`, `python3-opengl`, `python3-venv`,
-`dbus-daemon`, `python3-dbus`, `python3-gi`, `xdg-desktop-portal`,
-`xdg-desktop-portal-gtk`, and `python3-aioquic`, after which
-every consumed module is imported. The helper never uses `dpkg -i`, runs
-`autoremove`, changes APT sources, or purges an unrelated package.
+Only APT runs as root, through fixed `/usr/bin/sudo`: a metadata update, the
+purge of exactly the confirmed Xpra packages, and the installation of a fixed
+list of distribution packages. A simulation runs first, and a plan that would
+remove any other package is refused. The executable is written atomically with
+the account's own rights, so root never handles a downloaded file. The helper
+refuses to run under `sudo`, never uses `dpkg -i` or `autoremove`, and does not
+change APT sources. A failure after the first change can leave Xpra absent; the
+message says so, and the installer can be run again.
 
 Project container contexts and fixtures cross stdin/stdout only through the
 validated bounded tar helper. Bind mounts, named data volumes, and `podman cp`
@@ -268,5 +242,5 @@ allocation. Installer and release-image verification use 4,096 IDs. Unbounded
 The live target runs systemd as PID 1 and adds only `SETPCAP` to its prior
 capability set so system services can reduce their own capability boundaries.
 It still excludes `SYS_ADMIN`, privileged mode and host namespaces. Its journal
-records SSH authentication, and package-provided Xpra/auxiliary SSH socket
+records SSH authentication, and the auxiliary SSH socket
 activation is masked so only the explicit test resources are started.

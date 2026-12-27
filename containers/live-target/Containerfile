@@ -25,13 +25,15 @@ COPY --chmod=0700 \
     containers/xpra/install-release.py \
     tools/install_xpra_release.py \
     /usr/local/libexec/
-COPY --chmod=0600 \
-    xpra-release/release.json \
-    xpra-release/archive.tar \
-    /tmp/xpra-release/
+COPY --chmod=0600 xpra-release/ /tmp/xpra-release/
+# The account gets its own executable, and the first start unpacks it.
 RUN /usr/bin/python3 /usr/local/libexec/install-release.py \
-    && systemctl mask xpra.socket xpra.service sshd-unix-local.socket \
-    && rm -f /usr/local/libexec/install-release.py
+    && systemctl mask sshd-unix-local.socket \
+    && rm -f /usr/local/libexec/install-release.py \
+    && runuser -u xpra-test -- install -D -m 0755 \
+        /usr/local/share/elsewindow/xpra /home/xpra-test/.local/bin/xpra \
+    && runuser -u xpra-test -- env HOME=/home/xpra-test \
+        /home/xpra-test/.local/bin/xpra --version
 
 EXPOSE 22
 ENTRYPOINT ["/usr/local/sbin/elsewindow-e2e-entrypoint"]

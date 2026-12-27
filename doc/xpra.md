@@ -7,7 +7,7 @@ single-master, mux-only OpenSSH lifecycle.
 
 ## Why The Maintained Xpra Fork Is Required
 
-Elsewindow's supported Xpra packages come from the maintained
+Elsewindow's supported Xpra builds come from the maintained
 [`kogeler/xpra` fork](https://github.com/kogeler/xpra/tree/develop), not from an
 interchangeable upstream package build. During Elsewindow's implementation,
 the required Wayland, GPU, codec, rendering, and remote-application topology
@@ -30,36 +30,33 @@ same behavior.
 
 ## Requirements
 
-Run `make runtime-venv` before using the launcher. The local and remote systems
-need OpenSSH, `false`, Python 3, and the compatible maintained-fork Xpra
-packages, plus an accessible systemd journal on each host. Notification support
-requires the distribution's `dbus-daemon` and `python3-dbus`; the project installer
-installs both explicitly. The optional [QUIC transport](cli.md#data-transport)
-needs `python3-aioquic` (aioquic 1.2 or newer) on both hosts, which the
-installer also installs. The remote Xpra
-installation must provide the `seamless` Wayland server. The local side needs
+Both hosts need OpenSSH, `false`, a system Python 3, the maintained fork's
+standalone Xpra at `~/.local/bin/xpra`, and an accessible systemd journal.
+The Xpra executable contains its own Python and every Python package, including
+PyOpenGL with its accelerator and aioquic; it uses GTK, codecs, GL, VA-API and
+the other native libraries of the system. Elsewindow's own notification bus and
+portal helpers run on the system Python and need the distribution's
+`dbus-daemon`, `python3-dbus` and `python3-gi`. The optional
+[QUIC transport](cli.md#data-transport) needs `openssl` on the remote host. The
+project installer installs all of these explicitly. The local side needs
 a working graphical session. The `h264` profile
 additionally requires a usable DRM render node and a hardware-specific VA-API
 driver on both systems.
 
-If a requested H.264 connection falls back to RGB, run `make xpra-opengl-check`
-from the local graphical session. This runs the public Xpra OpenGL check with
-the same isolated Python environment used by the client and prints its full
-result, including `success`, `safe`, and any failure message. Preparing that
-environment does not install system packages. The fallback warning also includes
+If a requested H.264 connection falls back to RGB, run `~/.local/bin/xpra opengl`
+in the local graphical session. This is the public Xpra OpenGL check that
+Elsewindow uses; it prints `success`, `safe`, and any failure message.
+The fallback warning also includes
 the public check's `error` or `message` field when available. A failed check can
 indicate an Xpra regression even when OpenGL and the driver are installed;
 the maintained fork owns fixes to the check itself. RGB fallback can increase
 bandwidth use and reduce responsiveness.
 
-This repository consumes checksum-bound DEB archives published by
+This repository consumes the checksum-bound standalone releases of
 `kogeler/xpra`. `tools/install_xpra_release.py` can install the newest owned
-release, or a named one with `--release NAME`, on Debian 13 or Ubuntu 26.04; see
-[Development](development.md#standalone-system-installer). The launcher
-itself never installs or changes packages. The installer validates the actual
-DEB payload for the native libva encoder and decoder, libyuv, GTK OpenGL,
-Wayland, and X11 modules before it can purge an existing installation, and
-imports the required modules after APT installs them.
+release, or a named one with `--release NAME`, on amd64 Debian 13 or Ubuntu
+26.04; see [Development](development.md#standalone-system-installer). The
+launcher itself never installs or changes packages.
 
 ## Usage
 
@@ -103,7 +100,7 @@ assembler.
 The CLI reference owns the [encoding profiles](cli.md#encoding-profile) and
 [network profiles](cli.md#network-profile), including the tables checked
 against these mirrors. Detailed codec, GPU, alpha-transition, application, and
-rendering acceptance remains exclusively in the fork that produces the package.
+rendering acceptance remains exclusively in the fork that produces the build.
 
 The mirrored client base supplies ordinary mouse-wheel forwarding. Production
 consumes the canonical base, lifecycle, selected transport, and
@@ -278,7 +275,7 @@ boundary. Use an application option that creates a fresh foreground instance.
 
 ## Errors And Diagnostics
 
-Stable failures include `missing_dependency`, `connection_start_failed`,
+Stable failures include `missing_dependency`, `xpra_missing`, `connection_start_failed`,
 `connection_lost`, `xpra_probe_timeout`, `xpra_ready_timeout`,
 `xpra_identity_mismatch`, `xpra_client_failed`, and `xpra_server_exited`.
 
@@ -286,7 +283,7 @@ The [QUIC transport](cli.md#quic-listener) adds:
 
 | Code | Meaning |
 |---|---|
-| `quic_unavailable` | aioquic 1.2 or newer is missing on the named host. |
+| `quic_unavailable` | `openssl` is missing on the remote host. |
 | `quic_host_required` | OpenSSH reaches the target through `ProxyJump` or `ProxyCommand`, or its `HostName` is not a plain host; set `--quic-host`. |
 | `quic_bind_unavailable` | The remote host cannot listen on a `--quic-bind` address, or a wildcard address covers another one. |
 | `quic_ports_exhausted` | Every UDP port of `--quic-ports` is in use on the remote host. |
@@ -305,20 +302,23 @@ private runtime paths.
 
 ## Release-backed Image Verification
 
-`make xpra-images` freshly resolves the canonical `kogeler/xpra` package
+`make xpra-images` freshly resolves the canonical `kogeler/xpra` standalone
 release pinned in
-[`XPRA_TEST_RELEASE`](development.md#pinned-xpra-test-release), validates both distribution archives, and prepares matching
-Ubuntu 26.04 target and Debian 13 client images. Build inputs and connection
+[`XPRA_TEST_RELEASE`](development.md#pinned-xpra-test-release), validates both
+distribution builds, and prepares matching Ubuntu 26.04 target and Debian 13
+client images. They hold the release's executable and its native libraries, and
+no Xpra system package. Build inputs and connection
 material are streamed through validated archives; no host path is bind-mounted
 and `podman cp` is not used. Consumers execute the images by immutable image ID
-and can require the same release ID, commit, version, package set, and asset
+and can require the same release ID, commit, version, and asset
 provenance on both sides.
 
-`make live-test` first builds and verifies the Python distribution. Its client
-payload excludes the source package, installs that wheel into the disposable
-account, and asserts the installed module path, version metadata, wrapper
-version, and both resources before any lifecycle case. Thus the live result is
-packaged-product evidence, not an editable-checkout result.
+`make live-test` first builds the standalone Elsewindow. Its client
+payload excludes the source package, installs that one executable into the
+disposable account, and asserts that the running modules, version metadata, and
+wrapper come from its unpacked tree before any lifecycle case. The lifecycle
+driver runs on the executable's own interpreter, so the live result is
+evidence for the published product, not for an editable checkout.
 
 Codec, GPU, application, and direct-Xpra behavioral acceptance belongs to
 `kogeler/xpra:develop` under `fork-maintenance/`. This project verifies the

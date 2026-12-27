@@ -28,14 +28,18 @@ from ssh_wrapper.errors import SSHError
 
 from elsewindow import cli, quic
 from elsewindow.config import DEFAULT_CLIPBOARD_POLICY, XpraConfig
+from elsewindow.journal import XPRA_LOCATION, xpra_executable
 from elsewindow.live_config import (
     DEFAULT_ENCODING_PROFILE,
     load_network_profiles,
     production_transport_options,
     static_cli_options,
 )
-from elsewindow.session import XpraSession, build_xpra_command_argv
-from elsewindow.xpra_runtime import prepared_launcher
+from elsewindow.session import (
+    XpraSession,
+    build_xpra_command_argv,
+    owned_xpra_program,
+)
 from tests.live_support.agent_notification import (
     LocalDesktop,
     verify_agent_notification,
@@ -43,7 +47,7 @@ from tests.live_support.agent_notification import (
 from tests.live_support.gui import application_state, verify_gui_defaults
 from tests.live_support.journal import LIVE_LOG_LEVELS
 from tests.live_support.process import (
-    CLIENT_XPRA_VENV,
+    CLIENT_XPRA_TREE,
     LIVE_EVIDENCE_PREFIX,
     PROXIED_ALIAS,
     QUIC_BUSY_PORTS,
@@ -85,13 +89,13 @@ AGENT_NOTIFY_MODE = "all_screens"
 
 
 def verify_packaged_product() -> None:
-    """Fail unless this live case imports the clean-installed wheel."""
+    """Fail unless this live case runs the unpacked standalone Elsewindow."""
     import elsewindow
 
     installed = Path(os.environ["ELSEWINDOW_LIVE_INSTALLED_ROOT"]).resolve()
     package = Path(elsewindow.__file__).resolve()
     if not package.is_relative_to(installed):
-        raise RuntimeError("live case did not import the clean-installed distribution")
+        raise RuntimeError("live case did not import the standalone Elsewindow")
     if importlib.metadata.version("elsewindow") != elsewindow.__version__:
         raise RuntimeError("live package metadata and runtime version differ")
 
@@ -114,17 +118,11 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--transport", choices=quic.TRANSPORTS, required=True)
     parser.add_argument("--ssh-path", type=Path, required=True)
     parser.add_argument("--false-path", type=Path, required=True)
-    parser.add_argument("--xpra-path", type=Path, required=True)
     parser.add_argument(
         "--target-ssh-port", type=int, choices=range(1, 65536), required=True
     )
     parser.add_argument("--verify-local-window", action="store_true")
     return parser.parse_args()
-
-
-def operator_xpra_venv() -> Path | None:
-    """Resolve the client's Xpra environment through the production aliases."""
-    return cli.parse_arguments(cli.build_parser(), ["--prepare-xpra"])[0].xpra_venv
 
 
 def session_config(arguments: argparse.Namespace) -> XpraConfig:
@@ -145,7 +143,7 @@ def session_config(arguments: argparse.Namespace) -> XpraConfig:
         grace_timeout=3,
         ssh_path=arguments.ssh_path,
         false_path=arguments.false_path,
-        xpra_path=prepared_launcher(arguments.xpra_path, operator_xpra_venv()),
+        xpra_path=xpra_executable(),
         persistent=arguments.case not in {"detach", "abrupt", QUIC_CASE},
         log_level=LIVE_LOG_LEVELS[arguments.case],
         transport=arguments.transport,
@@ -426,11 +424,11 @@ async def wait_for_attach(
             if wrapper is None:
                 raise RuntimeError("the Xpra session did not create its mux wrapper")
             status, stdout, _stderr = await session._run_mux(
-                shlex.join(
+                owned_xpra_program(
                     build_xpra_command_argv(
                         "server",
                         "info",
-                        "xpra",
+                        XPRA_LOCATION,
                         display=display,
                     )
                 ),
@@ -750,13 +748,7 @@ async def run_case(
                 arguments.case == "persistent"
                 and mode in {PERSISTENT_DISCONNECTS[0], "exit-zero", "exit-error"}
             ):
-                # Known limitation: Xpra's QUIC writes have no backpressure,
-                # and the large repaints of new dialog windows exhaust the
-                # server's memory. Over QUIC everything else is exercised until
-                # the maintained fork bounds those writes; see doc/cli.md.
-                await verify_gui_defaults(
-                    session, marker, notifications, windows=not session.quic
-                )
+                await verify_gui_defaults(session, marker, notifications)
             if arguments.case == "detach":
                 (
                     other_id,
@@ -889,9 +881,9 @@ def damage_packets(output: bytes) -> int:
 
 async def server_info(session: XpraSession) -> bytes:
     status, stdout, _stderr = await session._run_mux(
-        shlex.join(
+        owned_xpra_program(
             build_xpra_command_argv(
-                "server", "info", "xpra", display=session._remote_display
+                "server", "info", XPRA_LOCATION, display=session._remote_display
             )
         ),
         session.config.probe_timeout,
@@ -1034,7 +1026,7 @@ async def run_quic_case(arguments: argparse.Namespace) -> dict[str, object]:
             raise RuntimeError("the one-time QUIC secret outlived its attach")
         foreign = scratch / "foreign"
         created = await asyncio.create_subprocess_exec(
-            f"{CLIENT_XPRA_VENV}/bin/python",
+            f"{CLIENT_XPRA_TREE}/python/bin/python3.14",
             "-I",
             "-c",
             "import importlib.util,pathlib,sys;"
@@ -1050,7 +1042,7 @@ async def run_quic_case(arguments: argparse.Namespace) -> dict[str, object]:
         # It is generated straight into a private file by another process.
         valid = foreign / "valid"
         generated = await asyncio.create_subprocess_exec(
-            f"{CLIENT_XPRA_VENV}/bin/python",
+            f"{CLIENT_XPRA_TREE}/python/bin/python3.14",
             "-I",
             "-c",
             "import os,sys;"
@@ -1080,7 +1072,7 @@ async def run_quic_case(arguments: argparse.Namespace) -> dict[str, object]:
         ):
             raise RuntimeError(f"an outsider QUIC attach was not refused: {refusals}")
         probe = await asyncio.create_subprocess_exec(
-            f"{CLIENT_XPRA_VENV}/bin/python",
+            f"{CLIENT_XPRA_TREE}/python/bin/python3.14",
             "-I",
             str(Path(__file__).with_name("live_support") / "quic_probe.py"),
             target,

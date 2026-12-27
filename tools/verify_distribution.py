@@ -35,16 +35,12 @@ PACKAGE_FILES = {
     "live_config.py",
     "journal.py",
     "log_transport.py",
-    "machine.py",
     "persistent.py",
     "profiles.yml",
     "py.typed",
     "quic.py",
     "session.py",
     "session_bus.py",
-    "xpra_runtime.py",
-    "requirements-xpra.txt",
-    "requirements-xpra-build.txt",
 }
 PROJECT_URLS = {
     "Homepage, https://kogeler.github.io/elsewindow/",
@@ -258,8 +254,6 @@ def verify_wheel(path: Path, *, root: Path, version: str, epoch: int) -> None:
         for resource in (
             "live-cli.yml",
             "profiles.yml",
-            "requirements-xpra.txt",
-            "requirements-xpra-build.txt",
         ):
             if (
                 archive.read(f"elsewindow/{resource}")

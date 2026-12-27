@@ -64,11 +64,10 @@ control commands, logs and persistent operations. `elsewindow.quic` holds the
 whole listener policy and runs on both hosts: the remote side receives it as
 inert source with the other remote helpers.
 
-1. Before SSH starts, the client checks its own aioquic and resolves the host
-   it will reach over UDP: `--quic-host`, or the `HostName` that `ssh -G`
+1. Before SSH starts, the client resolves the host it will reach over UDP: `--quic-host`, or the `HostName` that `ssh -G`
    prints for the SSH target, refusing targets behind `ProxyJump` or
    `ProxyCommand`.
-2. A remote facts operation reports aioquic, IPv6 support, `bindv6only`, the
+2. A remote facts operation reports `openssl`, IPv6 support, `bindv6only`, the
    runtime directory, the UDP ports already in use, and which explicit bind
    addresses the host cannot listen on. It also removes listener material
    whose recorded owner process died without cleanup. The client refuses
@@ -102,51 +101,33 @@ inert source with the other remote helpers.
    attach fails, the client removes its own secret on both hosts; the remote
    owner also drops a secret older than two minutes.
 
+Both hosts run the maintained fork's standalone Xpra from exactly
+`~/.local/bin/xpra`. Remote command templates carry that location unexpanded;
+the remote helper resolves it in its own account just before it starts Xpra, so
+neither `PATH` nor another installed Xpra can change what runs. The Xpra client
+receives the same location for the SSH proxy command.
+
 `tools/install_xpra_release.py` is intentionally independent of the Python
 package and uses only the standard library. `tools/prepare_xpra_images.py`
-feeds a validated release into the Ubuntu target and Debian client build
-contexts, verifies labels and installed capabilities, and publishes immutable
+feeds a validated release build into the Ubuntu target and Debian client build
+contexts, verifies labels and the installed executable, and publishes immutable
 image IDs to a private atomic descriptor.
 
 No application code is imported from another project tree. `pyproject.toml`
-declares the one exact runtime pin, the lower-bounded maintainer dependency
-groups, and the `xpra` and `xpra-build` groups; the universal `uv.lock` binds
-the complete graph with hashes. Every maintainer environment syncs the runtime
+declares the one exact runtime pin and the lower-bounded maintainer dependency
+groups; the universal `uv.lock` binds the complete graph with hashes. Every maintainer environment syncs the runtime
 pin plus one group, so all of them bind the exact published `ssh-wrapper`
-wheel obtained from PyPI. The local Xpra PyOpenGL additions and their
-temporary build tools are not Elsewindow import dependencies: every route that
-ships or prepares them exports their hashed requirement sets from the lock
-into the package.
+wheel obtained from PyPI.
 
-`elsewindow.machine` is a standard-library-only namespace selector. Make and the
-repository launcher execute it with isolated system Python before selecting
-any prepared interpreter. An application-specific keyed hash of the OS machine
-ID and local UID separates every repository environment beneath `.venvs/`,
-including tooling and the Xpra additions. Installed and standalone commands
-reuse that key in their default XDG Xpra environment location. Explicit Xpra
-directory overrides remain exact operator-owned locations.
+`tools/machine.py` is a standard-library-only namespace selector for Make's
+maintainer environments. An application-specific keyed hash of the OS machine
+ID and local UID separates them beneath `.venvs/`. None of them is used at run
+time.
 
-The repository launcher validates its recorded `uv.lock` before execution. It
-replaces inherited `PYTHONPATH` with the repository root: `elsewindow` comes
-from that reviewed source tree and `ssh_wrapper` comes from the prepared
-runtime environment. Launcher startup never installs or repairs either
-component.
-
-`elsewindow.xpra_runtime` owns explicit preparation and read-only validation of
-the local Xpra environment. Its venv is based on the system Xpra interpreter,
-with system site-packages for GTK and native distribution modules. The matched
-PyOpenGL pair is installed locally from hash-locked PyPI artifacts. Wheels are
-preferred; otherwise the accelerator is compiled from its verified source
-archive with separately locked temporary tools and system development headers.
-There are no unpinned build-isolation downloads, and only the PyOpenGL pair
-remains in the activated venv. An exact owned
-launcher invokes the distribution Xpra script through that venv's Python with
-isolated imports. Every local session command, including capability checks,
-uses this launcher; remote Xpra continues to use its system installation.
-Preparation stages a replacement privately and restores the previous owned
-environment if activation fails. Startup rechecks both current bundled locks,
-system interpreter identity, exact installed versions, and installed file
-hashes instead of trusting a previous successful check.
+The repository launcher `bin/elsewindow` starts the standalone executable that
+`make standalone` built from the checkout. It compares the recorded source
+digest first and refuses a missing or stale build instead of running the
+sources.
 
 Production session startup, attach, and the live harness's auxiliary Xpra
 commands share the package's strict YAML assembler. Auxiliary command builders
@@ -227,25 +208,28 @@ application delegation to another instance are outside the survival guarantee.
 
 PyPI receives one normalized pure-Python wheel and one normalized sdist. Both
 contain only the package, metadata, license, README, version source, and build
-inputs required by their format. Both package the two Xpra hash locks exported
-from `uv.lock` at build time.
+inputs required by their format.
 Runtime metadata is static in `pyproject.toml`; `uv.lock` and the maintainer
 groups remain outside the public archive and are never published as extras. Clean smoke installs the exact published `ssh-wrapper`
 wheel separately and proves that imports do not resolve from the checkout.
 
-GitHub additionally receives native amd64 and arm64 PyInstaller one-file ELF
-executables. They bundle the Python runtime, `ssh-wrapper`, `.version`,
-`live-cli.yml`, `profiles.yml`, and the standard-library remote agent source.
-They do not contain Xpra or system drivers.
-Their `--prepare-xpra` route uses the bundled locks and external system Python,
-not the frozen Python or extraction directory, to create the same persistent
-Xpra venv as installed wheels. Before invoking system tools, the frozen process
-restores the host library search path so bundled native libraries cannot leak
-into Xpra or its Python bootstrap.
-`--diagnose` reports the bundled dependency and resource identities and probes
-the external `ssh`, `false`, and `xpra` commands and the prepared Xpra environment.
+GitHub additionally receives one native amd64 executable.
+`tools/build_standalone.py` installs the built wheel and the locked
+`ssh-wrapper` wheel into a pinned python-build-standalone interpreter, removes
+what Elsewindow never uses, and packs the tree with a pinned `scie-jump`, the
+same scheme that the Xpra fork uses. The inputs are pinned in
+`tools/standalone/inputs.toml`. Equal inputs give equal bytes. The first start
+unpacks the tree into `~/.cache/elsewindow/<digest>/`, and later starts run from
+there. A start-up hook in every process of that interpreter removes the
+launcher's variables before any child can inherit them, holds a shared lock on
+its own release, and lets a new release remove the ones that no process holds.
+The interpreter runs isolated, so the caller's Python environment has no effect.
+The executable contains neither Xpra nor system drivers. Builds for arm64 stay
+disabled until the Xpra fork publishes arm64 executables.
+`--diagnose` reports the bundled dependency and resource identities, probes
+the external `ssh` and `false` commands, and starts the installed Xpra once.
 
 The live harness uses the same distribution boundary: it removes package
-source from the payload, clean-installs the verified wheel in the confined
-client, and proves the imported file and distribution metadata before running
-the production lifecycle matrix.
+source from the payload, installs the standalone executable in the confined
+client, and runs the production lifecycle matrix on that executable's own
+unpacked interpreter and modules.

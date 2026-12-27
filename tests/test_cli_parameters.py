@@ -16,6 +16,7 @@ from elsewindow.config import (
     SUPPORTED_NETWORK_PROFILES,
     XpraConfig,
 )
+from tests.session_fixtures import install_programs
 
 
 def _parse(
@@ -59,14 +60,12 @@ def test_flag_wins_over_alias_which_wins_over_default() -> None:
         "ELSEWINDOW_CONNECT_TIMEOUT": "30.5",
         "ELSEWINDOW_LOG_LEVEL": "debug",
         "ELSEWINDOW_PERSISTENT": "yes",
-        "ELSEWINDOW_XPRA_VENV": "/aliased/xpra",
     }
     args, explicit = _parse(["--ssh-alias", "workstation", "--", "xterm"], environment)
     assert args.network_profile == profile
     assert args.connect_timeout == 30.5
     assert args.log_level == "debug"
     assert args.persistent is True
-    assert args.xpra_venv == Path("/aliased/xpra")
     assert args.clipboard == cli.build_parser().get_default("clipboard")
     assert explicit == {"ssh_alias"}
 
@@ -78,7 +77,6 @@ def test_flag_wins_over_alias_which_wins_over_default() -> None:
             "--connect-timeout=7",
             "--log-level=error",
             "--no-persistent",
-            "--xpra-venv=/explicit/xpra",
             "--",
             "xterm",
         ],
@@ -88,14 +86,12 @@ def test_flag_wins_over_alias_which_wins_over_default() -> None:
     assert args.connect_timeout == 7
     assert args.log_level == "error"
     assert args.persistent is False
-    assert args.xpra_venv == Path("/explicit/xpra")
     assert "persistent" in explicit
 
     args, _explicit = _parse(["--", "xterm"], {})
     assert args.persistent is False
     assert args.env is None
     assert args.port == 22
-    assert args.xpra_venv is None
 
 
 @pytest.mark.parametrize(
@@ -151,7 +147,6 @@ def test_alias_errors_name_the_variable_and_the_reason(
         ("ELSEWINDOW_QUIC_PORTS", "80", "QUIC ports"),
         ("ELSEWINDOW_QUIC_BIND", "192.0.2.4,host.example", "literal"),
         ("ELSEWINDOW_READY_TIMEOUT", "0", "between 0.1 and 900"),
-        ("ELSEWINDOW_XPRA_VENV", "", "dedicated absolute"),
         ("ELSEWINDOW_ENV", "BAD NAME=x", "application variable"),
     ):
         with pytest.raises(SystemExit):
@@ -215,26 +210,10 @@ def test_command_line_authority_replaces_every_authority_alias() -> None:
     )
 
 
-@pytest.fixture
-def programs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[Path | None]:
-    directories: list[Path | None] = []
-
-    def launcher(path: Path, directory: Path | None = None) -> Path:
-        directories.append(directory)
-        return path
-
-    monkeypatch.setattr("elsewindow.config.prepared_launcher", launcher)
-    for name in ("ssh", "false", "xpra"):
-        executable = tmp_path / name
-        executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        executable.chmod(0o755)
-    monkeypatch.setenv("PATH", str(tmp_path))
-    return directories
-
-
 def test_aliased_session_reaches_the_validated_configuration(
-    programs: list[Path | None], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    install_programs(tmp_path, monkeypatch)
     selected: list[XpraConfig] = []
 
     async def started(config: XpraConfig) -> int:
@@ -245,7 +224,6 @@ def test_aliased_session_reaches_the_validated_configuration(
     monkeypatch.setenv("ELSEWINDOW_SSH_ALIAS", "workstation")
     monkeypatch.setenv("ELSEWINDOW_PERSISTENT", "true")
     monkeypatch.setenv("ELSEWINDOW_ENV", "APP_MODE=debug\nAPP_LABEL=a=b")
-    monkeypatch.setenv("ELSEWINDOW_XPRA_VENV", "/aliased/xpra")
     assert cli.main(["--clipboard=off", "--", "xterm"]) == 0
     config = selected[0]
     assert config.connection.ssh_alias == "workstation"
@@ -255,7 +233,6 @@ def test_aliased_session_reaches_the_validated_configuration(
         "APP_MODE": "debug",
         "APP_LABEL": "a=b",
     }
-    assert programs == [Path("/aliased/xpra")]
 
     monkeypatch.setenv("ELSEWINDOW_ENV", "BAD NAME=value")
     with pytest.raises(SystemExit) as raised:
@@ -263,36 +240,27 @@ def test_aliased_session_reaches_the_validated_configuration(
     assert raised.value.code == 2
 
 
-@pytest.mark.parametrize("command", ("--diagnose", "--prepare-xpra"))
-def test_commands_ignore_aliased_session_inputs_but_refuse_their_flags(
-    command: str, monkeypatch: pytest.MonkeyPatch
+def test_diagnosis_ignores_aliased_session_inputs_but_refuses_their_flags(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    used: list[Path | None] = []
+    runs: list[None] = []
 
-    def diagnose(directory: Path | None = None) -> int:
-        used.append(directory)
+    def diagnose() -> int:
+        runs.append(None)
         return 0
 
-    def prepare(_xpra: Path, directory: Path | None = None) -> Path:
-        used.append(directory)
-        return Path("/prepared/bin/xpra")
-
     monkeypatch.setattr(cli, "_diagnose", diagnose)
-    monkeypatch.setattr(cli, "prepare", prepare)
-    monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/" + name)
     for name, value in (
         ("ELSEWINDOW_SSH_ALIAS", "workstation"),
         # Session aliases are not even read: an invalid one never blocks setup.
         ("ELSEWINDOW_PORT", "not-a-port"),
         ("ELSEWINDOW_ENV", "BAD NAME"),
         ("ELSEWINDOW_QUIC_HOST", "user@host"),
-        ("ELSEWINDOW_XPRA_VENV", "/aliased/xpra"),
     ):
         monkeypatch.setenv(name, value)
-    assert cli.main([command]) == 0
-    assert cli.main([command, "--xpra-venv=/explicit/xpra"]) == 0
-    assert used == [Path("/aliased/xpra"), Path("/explicit/xpra")]
+    assert cli.main(["--diagnose"]) == 0
+    assert len(runs) == 1
     for flag in ("--port=22", "--env=LANG", "--host=direct.example"):
         with pytest.raises(SystemExit) as raised:
-            cli.main([command, flag])
+            cli.main(["--diagnose", flag])
         assert raised.value.code == 2

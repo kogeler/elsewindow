@@ -3,7 +3,7 @@
 
 """Probe a live Xpra QUIC listener before authentication, like an outsider.
 
-Run with the client's Xpra environment, which provides the system aioquic:
+Run with the interpreter of the client's unpacked Xpra, which has aioquic:
 ``quic_probe.py HOST PORT CAFILE SERVER_NAME``. It trusts only the pinned
 certificate, requests every Xpra HTTP info script over HTTP/3, and prints one
 JSON object with each answer's status and the start of its body.

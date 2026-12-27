@@ -16,8 +16,7 @@ from ssh_wrapper.errors import SSHError
 
 from . import live_config, quic
 from .desktop import validate_application_environment
-from .journal import DEFAULT_LOG_LEVEL, LOG_LEVELS
-from .xpra_runtime import XpraRuntimeError, prepared_launcher
+from .journal import DEFAULT_LOG_LEVEL, LOG_LEVELS, xpra_executable
 
 DEFAULT_CONNECT_TIMEOUT = 120.0
 DEFAULT_READY_TIMEOUT = 45.0
@@ -47,11 +46,13 @@ def _bounded_float(name: str, value: float, minimum: float = MIN_TIMEOUT) -> flo
     return value
 
 
-def _local_xpra(directory: Path | None) -> Path:
+def _local_xpra() -> Path:
     try:
-        return prepared_launcher(resolve_program("xpra"), directory)
-    except XpraRuntimeError as error:
-        raise SSHError("xpra_environment_unprepared", str(error)) from error
+        return xpra_executable()
+    except FileNotFoundError as error:
+        raise SSHError(
+            "xpra_missing", f"{error}; run the Elsewindow Xpra installer"
+        ) from error
 
 
 def _application_environment(entries: list[str] | None) -> tuple[tuple[str, str], ...]:
@@ -209,7 +210,7 @@ class XpraConfig:
             grace_timeout=_bounded_float("cleanup grace", args.cleanup_grace),
             ssh_path=resolve_program("ssh"),
             false_path=resolve_program("false"),
-            xpra_path=_local_xpra(args.xpra_venv),
+            xpra_path=_local_xpra(),
             log_level=args.log_level,
             persistent=args.persistent,
             application_environment=application_environment,

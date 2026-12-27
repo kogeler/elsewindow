@@ -11,7 +11,6 @@ import hashlib
 import json
 import shlex
 import stat
-import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -21,11 +20,12 @@ from ssh_wrapper.connection import ConnectionSpec
 from ssh_wrapper.errors import SSHError
 
 import elsewindow.session as session_module
-from elsewindow import quic
+from elsewindow import journal, quic
 from elsewindow.cli import build_parser
 from elsewindow.config import XpraConfig
 from elsewindow.live_config import network_profile, static_cli_options
 from elsewindow.session import XpraSession
+from tests.session_fixtures import install_programs
 from tests.session_fixtures import session_config as _config
 
 
@@ -157,8 +157,7 @@ async def test_quic_host_is_where_openssh_connects_unless_a_proxy_carries_ssh(
 
 
 FACTS = {
-    "aioquic": "1.2.0",
-    "cryptography": True,
+    "openssl": True,
     "ipv6": True,
     "bindv6only": False,
     "runtime": "/run/user/1000",
@@ -198,15 +197,14 @@ async def test_remote_facts_select_binds_and_free_candidate_ports(
     assert session.quic_ports == session.config.quic_ports
 
     for broken in (
-        FACTS | {"aioquic": "1.1.0"},
-        FACTS | {"aioquic": None},
-        FACTS | {"cryptography": False},
+        FACTS | {"openssl": False},
+        FACTS | {"openssl": None},
     ):
         replies.append(broken)
         with pytest.raises(SSHError) as raised:
             await session._check_remote_quic()
         assert raised.value.code == "quic_unavailable"
-        assert "python3-aioquic" in raised.value.message
+        assert "openssl" in raised.value.message
     for invalid in (
         FACTS | {"runtime": "relative"},
         FACTS | {"busy": ["14600"]},
@@ -475,11 +473,12 @@ async def test_attach_confirmation_consumes_the_secret_on_every_outcome(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("client_exit", (None, 1))
+@pytest.mark.parametrize(("server_exit", "client_exit"), ((0, 1), (1, None), (1, 1)))
 async def test_attach_confirmation_stops_when_the_server_exits(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     certificate: str,
+    server_exit: int,
     client_exit: int | None,
 ) -> None:
     monkeypatch.setattr(session_module, "LOCAL_PROCESS_STOP_TIMEOUT", 0.01)
@@ -487,7 +486,7 @@ async def test_attach_confirmation_stops_when_the_server_exits(
     session = _attach_session(tmp_path, monkeypatch, remote)
     await session._prepare_quic_attach()
     session.client = Client(None, client_exit)  # type: ignore[assignment]
-    session.remote = Client(0)  # type: ignore[assignment]
+    session.remote = Client(server_exit)  # type: ignore[assignment]
     with pytest.raises(SSHError) as raised:
         await session._confirm_quic_attach()
     assert raised.value.code == "xpra_server_exited"
@@ -526,15 +525,20 @@ async def test_master_loss_during_attach_is_never_a_normal_end(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("client_exit", (0, None))
 async def test_an_application_that_exits_at_once_ends_the_attach_normally(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, certificate: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    certificate: str,
+    client_exit: int | None,
 ) -> None:
+    monkeypatch.setattr(session_module, "LOCAL_PROCESS_STOP_TIMEOUT", 0.01)
     remote = Remote(certificate, [["::", 14601]])
     session = _attach_session(tmp_path, monkeypatch, remote)
     await session._prepare_quic_attach()
     # The server ended before any poll saw the client, which Xpra then
-    # disconnected normally.
-    session.client = Client(None, 0)  # type: ignore[assignment]
+    # disconnected normally or left running without a word.
+    session.client = Client(None, client_exit)  # type: ignore[assignment]
     session.remote = Client(0)  # type: ignore[assignment]
     await session._confirm_quic_attach()
     assert remote.calls[-1] == ("secret-remove", session.quic_directory)
@@ -575,7 +579,11 @@ async def test_attached_clients_are_read_from_public_xpra_info(
     for _ in range(2):
         with pytest.raises(SSHError, match="cannot read the remote Xpra clients"):
             await session._attached_clients()
-    assert shlex.split(programs[0])[:3] == ["xpra", "info", "wayland-3"]
+    assert shlex.split(programs[0])[:3] == [
+        journal.XPRA_LOCATION,
+        "info",
+        "wayland-3",
+    ]
 
 
 @pytest.mark.asyncio
@@ -761,14 +769,7 @@ async def test_ordinary_quic_server_runs_under_the_relay_with_its_listener(
 def test_quic_options_are_validated_even_for_ssh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(
-        "elsewindow.config.prepared_launcher", lambda path, _directory=None: path
-    )
-    for name in ("ssh", "false", "xpra"):
-        executable = tmp_path / name
-        executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        executable.chmod(0o755)
-    monkeypatch.setenv("PATH", str(tmp_path))
+    install_programs(tmp_path, monkeypatch)
 
     def parse(*options: str) -> XpraConfig:
         return XpraConfig.from_namespace(
@@ -819,35 +820,6 @@ def replace_namespace(namespace: Any, **changes: Any) -> Any:
     import argparse
 
     return argparse.Namespace(**(vars(namespace) | changes))
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("script", "available"),
-    (
-        ("print('1.2.0')", True),
-        ("print('1.1.9')", False),
-        ("raise SystemExit(1)", False),
-    ),
-)
-async def test_local_quic_support_is_checked_in_the_xpra_environment(
-    tmp_path: Path, script: str, available: bool
-) -> None:
-    launcher = tmp_path / "venv/bin/xpra"
-    launcher.parent.mkdir(parents=True)
-    python = launcher.with_name("python")
-    python.write_text(
-        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c {shlex.quote(script)}\n"
-    )
-    python.chmod(0o755)
-    session = _quic(tmp_path, xpra_path=launcher)
-    if available:
-        await session._check_local_quic()
-        return
-    with pytest.raises(SSHError) as raised:
-        await session._check_local_quic()
-    assert raised.value.code == "quic_unavailable"
-    assert "python3-aioquic" in raised.value.message
 
 
 @pytest.mark.asyncio
@@ -908,20 +880,33 @@ async def test_attach_confirmation_survives_a_late_info_answer(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", (None, "quic_listener_failed"))
 async def test_attach_confirmation_notices_a_persistent_server_exit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, certificate: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    certificate: str,
+    capsys: pytest.CaptureFixture[str],
+    outcome: str | None,
 ) -> None:
     remote = Remote(certificate, [["::", 14601]])
     session = _attach_session(tmp_path, monkeypatch, remote)
     await session._prepare_quic_attach()
 
     class Ended:
+        def __init__(self) -> None:
+            self.outcome = outcome
+
         async def refresh(self) -> bool:
             return False
 
     monkeypatch.setattr(session_module, "LOCAL_PROCESS_STOP_TIMEOUT", 0.01)
     session.persistent = Ended()  # type: ignore[assignment]
     session.client = Client(None)  # type: ignore[assignment]
+    if outcome is None:
+        # The service records no failure, as after an ordinary application exit.
+        await session._confirm_quic_attach()
+        assert "ended before this QUIC attach" in capsys.readouterr().err
+        return
     with pytest.raises(SSHError) as raised:
         await session._confirm_quic_attach()
     assert raised.value.code == "xpra_server_exited"

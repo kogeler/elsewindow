@@ -67,7 +67,7 @@ def test_mirrors_drive_every_production_block_without_option_copies() -> None:
     configured = live_config.load_live_cli()
     for role, blocks in configured.items():
         for block, options in blocks.items():
-            if block in {"commands", "transports", "clipboard"}:
+            if block in {"commands", "transports", *live_config.NAMED_BLOCKS}:
                 continue
             assert live_config.static_cli_options(role, block) == options
         for command, options in blocks["commands"].items():
@@ -134,3 +134,21 @@ def test_unknown_profile_and_policy_are_rejected() -> None:
         live_config.production_transport_options("client", "unreviewed")
     with pytest.raises(live_config.LiveConfigError, match="transport"):
         live_config.transport_options("client", transport, "unreviewed")
+
+
+def test_named_scenario_blocks_are_validated_like_clipboard_policies(
+    tmp_path: Path,
+) -> None:
+    source = live_config.LIVE_CLI_PATH.read_text(encoding="utf-8")
+    candidate = tmp_path / "live-cli.yml"
+    candidate.write_text(
+        source.replace("  programs:\n", '  programs:\n    broken: "--x"\n', 1),
+        encoding="utf-8",
+    )
+    with pytest.raises(live_config.LiveConfigError, match="programs"):
+        live_config.load_live_cli(candidate)
+    candidate.write_text(
+        source.replace("  programs:\n", "  progs:\n", 1), encoding="utf-8"
+    )
+    with pytest.raises(live_config.LiveConfigError, match="fields are inconsistent"):
+        live_config.load_live_cli(candidate)

@@ -11,18 +11,8 @@ import pytest
 
 from elsewindow import cli
 from elsewindow.config import DEFAULT_NETWORK_PROFILE, SUPPORTED_NETWORK_PROFILES
+from tests.session_fixtures import install_programs
 from tools.runtime_dependency import runtime_version
-
-
-def _path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "elsewindow.config.prepared_launcher", lambda path, _directory=None: path
-    )
-    for name in ("ssh", "false", "python3", "xpra"):
-        executable = tmp_path / name
-        executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        executable.chmod(0o755)
-    monkeypatch.setenv("PATH", str(tmp_path))
 
 
 def test_help_is_english_and_documents_both_authority_forms(
@@ -47,23 +37,22 @@ def test_help_is_english_and_documents_both_authority_forms(
     assert "application argv after --" in output
 
 
-@pytest.mark.parametrize("option", ("--prepare-xpra", "--diagnose"))
-def test_setup_rejects_application_environment(option: str) -> None:
+def test_diagnosis_rejects_application_environment() -> None:
     with pytest.raises(SystemExit) as raised:
-        cli.main([option, "--env", "LANG=C"])
+        cli.main(["--diagnose", "--env", "LANG=C"])
     assert raised.value.code == 2
 
 
 @pytest.mark.parametrize("error_type", (cli.JournalError, OSError))
 def test_optional_diagnostics_warn_without_failing(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     error_type: type[Exception],
 ) -> None:
     import subprocess
 
-    monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/" + name)
-    monkeypatch.setattr(cli, "prepared_launcher", lambda path, _directory=None: path)
+    install_programs(tmp_path, monkeypatch)
     monkeypatch.setattr(
         cli.subprocess,
         "run",
@@ -79,23 +68,25 @@ def test_optional_diagnostics_warn_without_failing(
     assert cli.main(["--diagnose"]) == 0
     output = capsys.readouterr()
     assert "optional-local-notifications: unavailable" in output.out
-    assert "optional-local-quic: unavailable" in output.out
-    assert "python3-aioquic" in output.err
     assert "python3-dbus" in output.err and "dunst" in output.err
     assert "journald is unavailable" in output.err
     assert "optional-remote-features: checked after SSH" in output.out
 
 
-def test_diagnose_reports_available_local_quic(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("script", ("exit 1", "exit 0"))
+def test_diagnose_fails_when_xpra_does_not_report_a_version(
+    script: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    launcher = tmp_path / "bin/xpra"
-    launcher.parent.mkdir()
-    python = launcher.with_name("python")
-    python.write_text("#!/bin/sh\necho 1.2.0\n", encoding="utf-8")
-    python.chmod(0o755)
-    cli._diagnose_quic(launcher)
-    assert "optional-local-quic: available (aioquic 1.2.0)" in capsys.readouterr().out
+    xpra = install_programs(tmp_path, monkeypatch)
+    xpra.write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
+    assert cli.main(["--diagnose"]) == 1
+    assert "xpra_failed" in capsys.readouterr().err
+    xpra.write_text("#!/bin/sh\necho xpra v9.9\n", encoding="utf-8")
+    assert cli._diagnose_xpra() is True
+    assert "xpra-version: xpra v9.9" in capsys.readouterr().out
 
 
 def test_diagnose_reports_versions_resources_and_missing_commands(
@@ -104,6 +95,7 @@ def test_diagnose_reports_versions_resources_and_missing_commands(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
 
     assert cli.main(["--diagnose"]) == 1
 
@@ -115,7 +107,10 @@ def test_diagnose_reports_versions_resources_and_missing_commands(
     assert captured.err.splitlines() == [
         "elsewindow: missing_dependency: required command not found on PATH: ssh",
         "elsewindow: missing_dependency: required command not found on PATH: false",
-        "elsewindow: missing_dependency: required command not found on PATH: xpra",
+        (
+            "elsewindow: missing_dependency: Xpra is not installed at "
+            "~/.local/bin/xpra; run the Elsewindow Xpra installer"
+        ),
     ]
 
 
@@ -162,7 +157,7 @@ def test_main_returns_session_status(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _path(tmp_path, monkeypatch)
+    install_programs(tmp_path, monkeypatch)
 
     selected: list[object] = []
     network_profile = next(
@@ -196,7 +191,7 @@ def test_main_sanitizes_expected_runtime_failure(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _path(tmp_path, monkeypatch)
+    install_programs(tmp_path, monkeypatch)
 
     async def failed(_config: object) -> int:
         from ssh_wrapper.errors import SSHError

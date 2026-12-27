@@ -3,7 +3,11 @@
 # Copyright (c) 2026 kogeler
 # SPDX-License-Identifier: MIT
 
-"""Resolve and install the newest or a named canonical Xpra fork package release."""
+"""Install the newest or a named standalone Xpra release for this account.
+
+The Xpra executable of the maintained fork goes to ``~/.local/bin/xpra`` without
+root. Only APT, for the native libraries, runs through sudo.
+"""
 
 from __future__ import annotations
 
@@ -20,13 +24,12 @@ import ssl
 import stat
 import subprocess
 import sys
-import tarfile
 import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, BinaryIO, Final, TextIO
 
 REPOSITORY: Final = "kogeler/xpra"
@@ -34,20 +37,23 @@ DEVELOP_BRANCH: Final = "develop"
 RELEASES_API: Final = f"https://api.github.com/repos/{REPOSITORY}/releases"
 COMPARE_API: Final = f"https://api.github.com/repos/{REPOSITORY}/compare"
 TAG_REF_API: Final = f"https://api.github.com/repos/{REPOSITORY}/git/ref/tags"
-WORKFLOW: Final = ".github/workflows/deb-packages.yml"
-TRANSACTION_OWNER: Final = "xpra-deb-packages"
-TRANSACTION_PREFIX: Final = "<!-- xpra-deb-transaction:"
-TRANSACTION_PATTERN: Final = re.compile(
-    r"<!-- xpra-deb-transaction:(\{.*?\}) -->", re.DOTALL
+TAG_PREFIX: Final = "standalone-"
+MARKER_OWNER: Final = "xpra-standalone-release"
+MARKER_PREFIX: Final = "<!-- xpra-standalone-release:"
+MARKER_PATTERN: Final = re.compile(
+    r"^<!-- xpra-standalone-release: (\{.*\}) -->$", re.MULTILINE
 )
-ASSET_NAMES: Final = (
-    "xpra-debian-13-amd64-debs.tar",
-    "xpra-ubuntu-26.04-amd64-debs.tar",
-)
-ASSET_FOR_DISTRO: Final = {
-    "debian-13": ASSET_NAMES[0],
-    "ubuntu-26.04": ASSET_NAMES[1],
+MARKER_KEYS: Final = frozenset({"commit", "owner", "run_id", "schema", "tag"})
+# arm64: disabled until the Xpra fork publishes arm64 standalone builds. Every
+# "amd64" of this file then becomes a second dimension beside the distribution.
+ARCHITECTURE: Final = "amd64"
+SUPPORTED_SYSTEMS: Final = {
+    ("debian", "13"): "debian-13",
+    ("ubuntu", "26.04"): "ubuntu-26.04",
 }
+DISTROS: Final = tuple(sorted(SUPPORTED_SYSTEMS.values()))
+CHECKSUMS: Final = "SHA256SUMS"
+DOCUMENT: Final = "standalone.md"
 ALLOWED_DOWNLOAD_HOSTS: Final = frozenset(
     {
         "github.com",
@@ -58,168 +64,74 @@ ALLOWED_DOWNLOAD_HOSTS: Final = frozenset(
 MAX_RELEASE_PAGES: Final = 100
 RELEASES_PER_PAGE: Final = 100
 MAX_JSON_BYTES: Final = 8 * 1024 * 1024
-MAX_ASSET_BYTES: Final = 2 * 1024 * 1024 * 1024
+MAX_ASSET_BYTES: Final = 512 * 1024 * 1024
 MAX_RELEASE_SELECTOR_BYTES: Final = 256
 RELEASE_SELECTOR_PATTERN: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+~:_-]*$")
-MAX_ARCHIVE_MEMBERS: Final = 256
-MAX_MANIFEST_BYTES: Final = 2 * 1024 * 1024
-MAX_PACKAGE_BYTES: Final = 512 * 1024 * 1024
+VERSION_PATTERN: Final = re.compile(r"^[0-9]+(?:\.[0-9]+)+-r[0-9]+-[0-9]+$")
 HTTP_TIMEOUT: Final = 60.0
 SHA256_PATTERN: Final = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_PATTERN: Final = re.compile(r"^[0-9a-f]{40}$")
-PACKAGE_PATTERN: Final = re.compile(r"^xpra(?:-[a-z0-9][a-z0-9+.-]*)?$")
-PACKAGE_FILE_PATTERN: Final = re.compile(
-    r"^(xpra(?:-[a-z0-9][a-z0-9+.-]*)?)_([^/]+)_amd64\.deb$"
-)
-TRANSACTION_KEYS: Final = frozenset(
-    {
-        "assets",
-        "attempt",
-        "commit",
-        "owner",
-        "repository",
-        "run_id",
-        "schema",
-        "version",
-        "workflow",
-    }
-)
-TRANSACTION_ASSET_KEYS: Final = frozenset({"digest", "size"})
-MANIFEST_KEYS: Final = frozenset(
-    {
-        "architecture",
-        "base_image_id",
-        "base_version",
-        "builder_image_id",
-        "builder_image_input_sha256",
-        "checkout_commit",
-        "debian_version",
-        "distro",
-        "packages",
-        "revision",
-        "revision_first_parent_count",
-        "schema",
-        "selection",
-        "selection_cache_sha256",
-        "selection_resolution_sha256",
-        "selection_sha256",
-        "source_commit",
-        "source_ref",
-        "source_ref_commit",
-        "workflow_sha256",
-    }
-)
-PACKAGE_KEYS: Final = frozenset(
-    {"architecture", "name", "package", "sha256", "size", "version"}
+# Python packages that Elsewindow's transports and rendering need in the build.
+REQUIRED_PYTHON_PACKAGES: Final = frozenset(
+    {"aioquic", "pyopengl", "pyopengl-accelerate"}
 )
 IMAGE_LABEL_PREFIX: Final = "io.elsewindow.xpra-release"
-REQUIRED_XPRA_PACKAGES: Final = (
-    "xpra",
-    "xpra-client",
-    "xpra-client-gtk3",
-    "xpra-codecs",
-    "xpra-common",
-    "xpra-server",
-    "xpra-server-wayland",
-    "xpra-wayland",
-    "xpra-x11",
-)
+# One symmetric set for both roles and both distributions: what the fork's
+# document requires, and its optional packages for the features Elsewindow uses.
 REQUIRED_APT_PACKAGES: Final = (
+    # Required by a server or a client.
+    "ca-certificates",
+    "dbus-x11",
+    "gir1.2-gtk-3.0",
+    "libegl1",
+    "libgirepository-2.0-0",
+    "libgl1",
+    "libgl1-mesa-dri",
+    "libglx-mesa0",
+    "liblz4-1",
+    "libturbojpeg0",
+    "libwebpdemux2",
+    "libwebpmux3",
+    "libxkbfile1",
+    "libxpresent1",
+    "libxres1",
+    "libxtst6",
+    "openssl",
+    "x11-xkb-utils",
+    "xauth",
+    "xkb-data",
+    "xserver-xorg-core",
+    "xserver-xorg-video-dummy",
+    # The Wayland server that runs the remote application.
+    "libgles2",
+    "libwayland-server0",
+    # Hardware H.264.
     "libva-drm2",
-    "python3-opengl",
-    "python3-venv",
+    "libvpl2",
+    "libyuv0",
+    "mesa-va-drivers",
+    # Notification presentation on the client.
+    "gir1.2-ayatanaappindicator3-0.1",
+    "gir1.2-notify-0.7",
+    # Elsewindow's own notification bus and portal helpers on the system Python.
     "dbus-daemon",
     "python3-dbus",
     "python3-gi",
     "xdg-desktop-portal",
     "xdg-desktop-portal-gtk",
-    # Xpra lists it only as a recommendation; Elsewindow's QUIC transport needs it.
-    "python3-aioquic",
 )
-PYTHON_PACKAGE_ROOT: Final = "usr/lib/python3/dist-packages/xpra"
-CPYTHON_EXTENSION: Final = r"\.cpython-[0-9]+-x86_64-linux-gnu\.so"
-COMMON_RUNTIME_FILES: Final = (
-    re.compile(r"usr/bin/xpra"),
-    re.compile(rf"{PYTHON_PACKAGE_ROOT}/client/base/client\.py"),
-    re.compile(rf"{PYTHON_PACKAGE_ROOT}/client/gtk3/opengl/client_window\.py"),
-    re.compile(rf"{PYTHON_PACKAGE_ROOT}/codecs/checks\.py"),
-    re.compile(rf"{PYTHON_PACKAGE_ROOT}/codecs/libva/__init__\.py"),
-    re.compile(rf"{PYTHON_PACKAGE_ROOT}/codecs/libva/encoder{CPYTHON_EXTENSION}"),
-    re.compile(rf"{PYTHON_PACKAGE_ROOT}/codecs/libva/decoder{CPYTHON_EXTENSION}"),
-    re.compile(rf"{PYTHON_PACKAGE_ROOT}/codecs/libyuv/converter{CPYTHON_EXTENSION}"),
-    re.compile(rf"{PYTHON_PACKAGE_ROOT}/codecs/video\.py"),
-    re.compile(rf"{PYTHON_PACKAGE_ROOT}/opengl/backing\.py"),
-    re.compile(rf"{PYTHON_PACKAGE_ROOT}/scripts/main\.py"),
-    re.compile(rf"{PYTHON_PACKAGE_ROOT}/server/core\.py"),
-    re.compile(
-        rf"{PYTHON_PACKAGE_ROOT}/wayland/client/wait_for_display{CPYTHON_EXTENSION}"
-    ),
-    re.compile(rf"{PYTHON_PACKAGE_ROOT}/x11/bindings/core{CPYTHON_EXTENSION}"),
-)
-DISTRO_RUNTIME_FILES: Final = {
-    "ubuntu-26.04": (
-        re.compile(rf"{PYTHON_PACKAGE_ROOT}/wayland/server/display{CPYTHON_EXTENSION}"),
-        re.compile(rf"{PYTHON_PACKAGE_ROOT}/wayland/server/events{CPYTHON_EXTENSION}"),
-        re.compile(
-            rf"{PYTHON_PACKAGE_ROOT}/wayland/server/compositor{CPYTHON_EXTENSION}"
-        ),
-        re.compile(rf"{PYTHON_PACKAGE_ROOT}/wayland/server/seamless\.py"),
-    ),
-    "debian-13": (),
-}
-COMMON_RUNTIME_IMPORTS: Final = (
-    "OpenGL",
-    "aioquic",
-    "xpra.client.gtk3.opengl.client_window",
-    "xpra.codecs.libva.decoder",
-    "xpra.codecs.libva.encoder",
-    "xpra.codecs.libyuv.converter",
-    "xpra.net.quic.client",
-    "xpra.net.quic.listener",
-    "xpra.opengl.backing",
-    "xpra.server.core",
-    "xpra.x11.bindings.core",
-)
-# The oldest aioquic release whose QUIC transport Elsewindow accepts.
-MINIMUM_AIOQUIC: Final = (1, 2)
-AIOQUIC_VERSION_CHECK: Final = (
-    "import re, sys, aioquic; "
-    "version = tuple(int(part) for part in re.findall(r'[0-9]+', aioquic.__version__)[:2]); "
-    f"sys.exit(0 if version >= {MINIMUM_AIOQUIC!r} else 1)"
-)
-DISTRO_RUNTIME_IMPORTS: Final = {
-    "ubuntu-26.04": (
-        "xpra.wayland.server.compositor",
-        "xpra.wayland.server.display",
-        "xpra.wayland.server.events",
-        "xpra.wayland.server.seamless",
-    ),
-    "debian-13": (),
-}
-SUPPORTED_SYSTEMS: Final = {
-    ("debian", "13"): "debian-13",
-    ("ubuntu", "26.04"): "ubuntu-26.04",
-}
+EXECUTABLE: Final = Path(".local/bin/xpra")
 APT_GET: Final = "/usr/bin/apt-get"
 DPKG: Final = "/usr/bin/dpkg"
-DPKG_DEB: Final = "/usr/bin/dpkg-deb"
 DPKG_QUERY: Final = "/usr/bin/dpkg-query"
 ENV: Final = "/usr/bin/env"
-INSTALL: Final = "/usr/bin/install"
-MKTEMP: Final = "/usr/bin/mktemp"
 PYTHON: Final = "/usr/bin/python3"
-RM: Final = "/usr/bin/rm"
-SHA256SUM: Final = "/usr/bin/sha256sum"
-STAT: Final = "/usr/bin/stat"
 SUDO: Final = "/usr/bin/sudo"
-XPRA: Final = "/usr/bin/xpra"
-ROOT_STAGE_PATTERN: Final = re.compile(r"^xpra-release-install\.[A-Za-z0-9]{10}$")
 BINARY_NAME_PATTERN: Final = re.compile(
     r"^[a-z0-9][a-z0-9+.-]*(?::[a-z0-9][a-z0-9-]*)?$"
 )
-APT_INSTALL_PATTERN: Final = re.compile(
-    r"^Inst\s+(\S+)(?:\s+\[[^\]\r\n]+\])?\s+\((\S+)"
-)
+APT_REMOVE_PATTERN: Final = re.compile(r"^(?:Remv|Purg)\s+(\S+)", re.MULTILINE)
+PROMPT: Final = "Replace exactly these with the selected Xpra release? [y/N]: "
 
 
 class ReleaseError(RuntimeError):
@@ -227,7 +139,7 @@ class ReleaseError(RuntimeError):
 
 
 class InstallationCancelled(RuntimeError):
-    """Raised when the operator declines an installed-package replacement."""
+    """Raised when the operator declines to replace an installed Xpra."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -241,17 +153,37 @@ class ReleaseAsset:
     url: str
 
 
+def executable_name(version: str, distro: str) -> str:
+    """Return the fork's name of one distribution's executable."""
+    return f"xpra-{version}-{distro}-{ARCHITECTURE}"
+
+
+def manifest_name(version: str, distro: str) -> str:
+    return f"{executable_name(version, distro)}.manifest.json"
+
+
+def asset_names(version: str) -> frozenset[str]:
+    """Return the complete asset set of one release."""
+    return frozenset(
+        {
+            CHECKSUMS,
+            DOCUMENT,
+            *(executable_name(version, distro) for distro in DISTROS),
+            *(manifest_name(version, distro) for distro in DISTROS),
+        }
+    )
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class ForkRelease:
-    """One canonical package release from the Xpra fork."""
+    """One canonical standalone release of the Xpra fork."""
 
     release_id: int
     tag: str
     version: str
     commit: str
     published_at: str
-    run_id: int
-    attempt: int
+    run_id: str
     assets: tuple[ReleaseAsset, ...]
 
     def asset(self, name: str) -> ReleaseAsset:
@@ -260,6 +192,12 @@ class ForkRelease:
         if len(matches) != 1:
             raise ReleaseError(f"release does not contain one asset named {name}")
         return matches[0]
+
+    def executable(self, distro: str) -> ReleaseAsset:
+        """Return the executable for one supported distribution."""
+        if distro not in DISTROS:
+            raise ReleaseError("release has no executable for this distribution")
+        return self.asset(executable_name(self.version, distro))
 
     def descriptor(self) -> dict[str, Any]:
         """Return canonical serializable release provenance."""
@@ -273,40 +211,15 @@ class ForkRelease:
                 }
                 for asset in self.assets
             },
-            "attempt": self.attempt,
             "commit": self.commit,
             "published_at": self.published_at,
             "release_id": self.release_id,
             "repository": REPOSITORY,
             "run_id": self.run_id,
-            "schema": 1,
+            "schema": 2,
             "tag": self.tag,
             "version": self.version,
-            "workflow": WORKFLOW,
         }
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class PackageRecord:
-    """Validated package entry from one release tar."""
-
-    filename: str
-    package: str
-    version: str
-    architecture: str
-    size: int
-    sha256: str
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class PackageArchive:
-    """Validated release-tar manifest and package inventory."""
-
-    distro: str
-    version: str
-    checkout_commit: str
-    packages: tuple[PackageRecord, ...]
-    manifest: Mapping[str, Any]
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -331,16 +244,15 @@ class InstalledPackage:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class RootPackageStage:
-    """One root-owned immutable copy of the validated transaction payload."""
+class InstalledXpra:
+    """Everything of an earlier Xpra that an installation replaces."""
 
-    directory: Path
-    archive: Path
-    packages: tuple[Path, ...]
+    packages: tuple[InstalledPackage, ...]
+    executable: Path | None
 
 
 CommandRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
-PurgeConfirmation = Callable[[tuple[InstalledPackage, ...]], bool]
+Confirmation = Callable[[InstalledXpra], bool]
 
 
 def _plain_int(value: Any, name: str, *, positive: bool = True) -> int:
@@ -427,65 +339,56 @@ def parse_release(value: Any) -> tuple[ForkRelease, dt.datetime] | None:
         if body is None:
             return None
         raise ReleaseError("release body has the wrong type")
-    marker_count = body.count(TRANSACTION_PREFIX)
-    matches = TRANSACTION_PATTERN.findall(body)
-    if marker_count == 0:
+    markers = body.count(MARKER_PREFIX)
+    # GitHub may return the body with CRLF line endings.
+    matches = MARKER_PATTERN.findall(body.replace("\r\n", "\n"))
+    if markers == 0:
         return None
-    if marker_count != 1 or len(matches) != 1:
-        raise ReleaseError("release has an ambiguous package transaction marker")
+    if markers != 1 or len(matches) != 1:
+        raise ReleaseError("release has an ambiguous standalone marker")
     try:
-        transaction_value = json.loads(matches[0])
+        marker = _mapping(json.loads(matches[0]), "release marker")
     except json.JSONDecodeError as error:
-        raise ReleaseError(
-            "release package transaction marker is invalid JSON"
-        ) from error
-    transaction = _mapping(transaction_value, "release transaction")
-    _exact_keys(transaction, TRANSACTION_KEYS, "release transaction")
-    if _plain_int(transaction["schema"], "release transaction schema") != 1:
-        raise ReleaseError("release transaction schema is unsupported")
-    if (
-        _plain_string(transaction["owner"], "release transaction owner")
-        != TRANSACTION_OWNER
-    ):
-        raise ReleaseError("release transaction owner is not canonical")
-    if _plain_string(transaction["repository"], "release repository") != REPOSITORY:
-        raise ReleaseError("release transaction repository is not canonical")
-    if _plain_string(transaction["workflow"], "release workflow") != WORKFLOW:
-        raise ReleaseError("release transaction workflow is not canonical")
+        raise ReleaseError("release marker is invalid JSON") from error
+    _exact_keys(marker, MARKER_KEYS, "release marker")
+    if _plain_int(marker["schema"], "release marker schema") != 1:
+        raise ReleaseError("release marker schema is unsupported")
+    if _plain_string(marker["owner"], "release marker owner") != MARKER_OWNER:
+        raise ReleaseError("release marker owner is not canonical")
+    run_id = _plain_string(marker["run_id"], "release run id")
+    if re.fullmatch(r"[1-9][0-9]*", run_id) is None:
+        raise ReleaseError("release run id is invalid")
+    commit = _commit(marker["commit"], "release commit")
 
     release_id = _plain_int(release.get("id"), "release id")
-    run_id = _plain_int(transaction["run_id"], "release run id")
-    attempt = _plain_int(transaction["attempt"], "release attempt")
-    version = _plain_string(transaction["version"], "release version")
-    commit = _commit(transaction["commit"], "release commit")
     if release.get("draft") is not False or release.get("prerelease") is not False:
-        raise ReleaseError("canonical package release is not an ordinary release")
-    if _plain_string(release.get("name"), "release name") != version:
-        raise ReleaseError("release name does not match its package version")
+        raise ReleaseError("standalone release is not an ordinary release")
     tag = _plain_string(release.get("tag_name"), "release tag")
-    expected_tag = f"kogeler-deb-{version}-run{run_id}-attempt{attempt}"
-    if tag != expected_tag:
-        raise ReleaseError("release tag does not match its transaction")
+    version = tag.removeprefix(TAG_PREFIX)
+    if (
+        tag != _plain_string(marker["tag"], "release marker tag")
+        or tag != f"{TAG_PREFIX}{version}"
+        or VERSION_PATTERN.fullmatch(version) is None
+    ):
+        raise ReleaseError("release tag does not match its marker")
+    if _plain_string(release.get("name"), "release name") != f"Xpra {version}":
+        raise ReleaseError("release name does not match its version")
     if _commit(release.get("target_commitish"), "release target") != commit:
-        raise ReleaseError("release target does not match its transaction")
+        raise ReleaseError("release target does not match its marker")
     published_at, published = _timestamp(release.get("published_at"))
 
-    transaction_assets = _mapping(transaction["assets"], "transaction assets")
-    if frozenset(transaction_assets) != frozenset(ASSET_NAMES):
-        raise ReleaseError("release transaction has the wrong asset set")
     api_assets = release.get("assets")
-    if not isinstance(api_assets, list) or len(api_assets) != len(ASSET_NAMES):
+    expected = asset_names(version)
+    if not isinstance(api_assets, list) or len(api_assets) != len(expected):
         raise ReleaseError("release API has the wrong asset set")
-    parsed_assets: list[ReleaseAsset] = []
-    seen_names: set[str] = set()
-    seen_ids: set[int] = set()
+    parsed: list[ReleaseAsset] = []
     for index, raw_asset in enumerate(api_assets):
         asset = _mapping(raw_asset, f"release asset {index}")
         name = _plain_string(asset.get("name"), f"release asset {index} name")
-        if name not in ASSET_NAMES or name in seen_names:
+        if name not in expected or any(item.name == name for item in parsed):
             raise ReleaseError("release API contains an unknown or duplicate asset")
         asset_id = _plain_int(asset.get("id"), f"release asset {name} id")
-        if asset_id in seen_ids:
+        if any(item.asset_id == asset_id for item in parsed):
             raise ReleaseError("release API contains a duplicate asset id")
         size = _plain_int(asset.get("size"), f"release asset {name} size")
         if size > MAX_ASSET_BYTES:
@@ -498,33 +401,11 @@ def parse_release(value: Any) -> tuple[ForkRelease, dt.datetime] | None:
             f"release asset {name} URL",
             frozenset({"github.com"}),
         )
-        marker_asset = _mapping(transaction_assets[name], f"transaction asset {name}")
-        _exact_keys(marker_asset, TRANSACTION_ASSET_KEYS, f"transaction asset {name}")
-        if _plain_int(marker_asset["size"], f"transaction asset {name} size") != size:
-            raise ReleaseError(
-                f"release asset {name} size differs from its transaction"
-            )
-        marker_digest = _sha256(
-            marker_asset["digest"], f"transaction asset {name} digest", prefixed=True
-        )
-        if marker_digest != digest:
-            raise ReleaseError(
-                f"release asset {name} digest differs from its transaction"
-            )
-        parsed_assets.append(ReleaseAsset(asset_id, name, size, digest, url))
-        seen_names.add(name)
-        seen_ids.add(asset_id)
-    parsed_assets.sort(key=lambda item: item.name)
+        parsed.append(ReleaseAsset(asset_id, name, size, digest, url))
+    parsed.sort(key=lambda item: item.name)
     return (
         ForkRelease(
-            release_id,
-            tag,
-            version,
-            commit,
-            published_at,
-            run_id,
-            attempt,
-            tuple(parsed_assets),
+            release_id, tag, version, commit, published_at, run_id, tuple(parsed)
         ),
         published,
     )
@@ -651,7 +532,7 @@ def release_selector(value: str) -> str:
 def resolve_latest_release(
     api: GitHubApi, *, release_name: str | None = None
 ) -> ForkRelease:
-    """Resolve and verify the unique newest canonical fork package release.
+    """Resolve and verify the unique newest canonical standalone fork release.
 
     With ``release_name``, only canonical releases whose name (the package
     version) or exact tag equals the selector are candidates. The fork rebases
@@ -680,9 +561,9 @@ def resolve_latest_release(
     if not candidates:
         if selector is not None:
             raise ReleaseError(
-                f"no canonical Xpra fork package release is named {selector}"
+                f"no canonical Xpra standalone fork release is named {selector}"
             )
-        raise ReleaseError("no canonical Xpra fork package release exists")
+        raise ReleaseError("no canonical Xpra standalone fork release exists")
     candidates.sort(key=lambda item: (item[0], item[1].release_id), reverse=True)
     newest_time, newest = candidates[0]
     if len(candidates) > 1:
@@ -702,14 +583,16 @@ def verify_release_is_current(
     """Fail if fresh discovery no longer resolves to the selected release."""
     current = resolve_latest_release(api, release_name=release_name)
     if current != selected:
-        raise ReleaseError("a newer or changed canonical package release is available")
+        raise ReleaseError(
+            "a newer or changed canonical standalone release is available"
+        )
 
 
 def image_release_labels(
     release: ForkRelease, asset: ReleaseAsset, distro: str
 ) -> dict[str, str]:
     """Return the complete immutable image-cache binding for one asset."""
-    if ASSET_FOR_DISTRO.get(distro) != asset.name:
+    if release.executable(distro) != asset:
         raise ReleaseError("release asset does not match the selected distribution")
     prefix = IMAGE_LABEL_PREFIX
     return {
@@ -826,213 +709,76 @@ def download_asset(
             destination.unlink(missing_ok=True)
 
 
-def _safe_member_name(name: str) -> str:
-    try:
-        pure = PurePosixPath(name)
-    except ValueError as error:
-        raise ReleaseError("release archive contains an invalid member name") from error
-    if (
-        not name
-        or pure.is_absolute()
-        or len(pure.parts) != 1
-        or pure.parts[0] in {".", ".."}
-        or "\x00" in name
-    ):
-        raise ReleaseError("release archive member escapes its flat namespace")
-    return name
-
-
-def _read_member(
-    archive: tarfile.TarFile, member: tarfile.TarInfo, limit: int
-) -> bytes:
-    if member.size > limit:
-        raise ReleaseError(f"release archive member is too large: {member.name}")
-    source = archive.extractfile(member)
-    if source is None:
-        raise ReleaseError(f"cannot read release archive member: {member.name}")
-    with source:
-        value = source.read(limit + 1)
-    if len(value) != member.size or len(value) > limit:
-        raise ReleaseError(f"release archive member size changed: {member.name}")
-    return value
-
-
-def _digest_member(
-    archive: tarfile.TarFile, member: tarfile.TarInfo, limit: int
-) -> tuple[int, str]:
-    if member.size > limit:
-        raise ReleaseError(f"release archive member is too large: {member.name}")
-    source = archive.extractfile(member)
-    if source is None:
-        raise ReleaseError(f"cannot read release archive member: {member.name}")
-    size = 0
-    digest = hashlib.sha256()
-    with source:
-        while block := source.read(1024 * 1024):
-            size += len(block)
-            if size > member.size or size > limit:
-                raise ReleaseError(
-                    f"release archive member size changed: {member.name}"
-                )
-            digest.update(block)
-    if size != member.size:
-        raise ReleaseError(f"release archive member size changed: {member.name}")
-    return size, digest.hexdigest()
-
-
-def _parse_sha256sums(value: bytes) -> dict[str, str]:
+def parse_checksums(value: bytes) -> dict[str, str]:
+    """Parse the exact ``sha256sum`` lines of one release."""
     try:
         text = value.decode("ascii")
     except UnicodeDecodeError as error:
         raise ReleaseError("SHA256SUMS is not ASCII") from error
-    if not text.endswith("\n"):
-        raise ReleaseError("SHA256SUMS lacks a final newline")
     parsed: dict[str, str] = {}
     for line in text.splitlines():
-        digest, separator, filename = line.partition("  ")
-        name = _safe_member_name(filename)
-        if separator != "  " or SHA256_PATTERN.fullmatch(digest) is None:
+        digest, separator, name = line.partition("  ")
+        if (
+            not separator
+            or SHA256_PATTERN.fullmatch(digest) is None
+            or not name
+            or "/" in name
+            or name in parsed
+        ):
             raise ReleaseError("SHA256SUMS contains an invalid line")
-        if name in parsed:
-            raise ReleaseError("SHA256SUMS contains a duplicate filename")
         parsed[name] = digest
-    if not parsed:
-        raise ReleaseError("SHA256SUMS is empty")
+    if not parsed or not text.endswith("\n"):
+        raise ReleaseError("SHA256SUMS is incomplete")
     return parsed
 
 
-def _package_record(value: Any, index: int, version: str) -> PackageRecord:
-    package = _mapping(value, f"manifest package {index}")
-    _exact_keys(package, PACKAGE_KEYS, f"manifest package {index}")
-    filename = _safe_member_name(
-        _plain_string(package["name"], f"manifest package {index} filename")
-    )
-    match = PACKAGE_FILE_PATTERN.fullmatch(filename)
-    if match is None:
-        raise ReleaseError(f"manifest package {index} has an invalid filename")
-    package_name = _plain_string(package["package"], f"manifest package {index} name")
-    if (
-        PACKAGE_PATTERN.fullmatch(package_name) is None
-        or match.group(1) != package_name
-    ):
-        raise ReleaseError(f"manifest package {index} has an invalid package name")
-    package_version = _plain_string(
-        package["version"], f"manifest package {index} version"
-    )
-    if package_version != version or match.group(2) != version:
-        raise ReleaseError(f"manifest package {index} has a mixed version")
-    architecture = _plain_string(
-        package["architecture"], f"manifest package {index} architecture"
-    )
-    if architecture != "amd64":
-        raise ReleaseError(f"manifest package {index} has a wrong architecture")
-    size = _plain_int(package["size"], f"manifest package {index} size")
-    if size > MAX_PACKAGE_BYTES:
-        raise ReleaseError(f"manifest package {index} is too large")
-    digest = _sha256(package["sha256"], f"manifest package {index} digest")
-    return PackageRecord(
-        filename, package_name, package_version, architecture, size, digest
+def build_assets(release: ForkRelease, distro: str) -> tuple[ReleaseAsset, ...]:
+    """Return the files that prove and hold one distribution's executable."""
+    return (
+        release.asset(CHECKSUMS),
+        release.asset(manifest_name(release.version, distro)),
+        release.executable(distro),
     )
 
 
-def validate_package_archive(
-    path: Path,
-    *,
-    release: ForkRelease,
-    asset: ReleaseAsset,
-    distro: str,
-) -> PackageArchive:
-    """Validate a complete plain-tar package asset without extracting it."""
-    if ASSET_FOR_DISTRO.get(distro) != asset.name:
-        raise ReleaseError("release asset does not match the selected distribution")
-    verify_file(path, size=asset.size, sha256=asset.sha256)
+def validate_build(directory: Path, *, release: ForkRelease, distro: str) -> Path:
+    """Verify one downloaded build against every record of its release."""
+    for asset in build_assets(release, distro):
+        verify_file(directory / asset.name, size=asset.size, sha256=asset.sha256)
+    sums = parse_checksums((directory / CHECKSUMS).read_bytes())
+    recorded = {item.name: item.sha256 for item in release.assets}
+    del recorded[CHECKSUMS]
+    if sums != recorded:
+        raise ReleaseError("SHA256SUMS differs from the release assets")
     try:
-        with path.open("rb") as raw, tarfile.open(fileobj=raw, mode="r:") as archive:
-            members = archive.getmembers()
-            if not members or len(members) > MAX_ARCHIVE_MEMBERS:
-                raise ReleaseError("release archive member count is invalid")
-            by_name: dict[str, tarfile.TarInfo] = {}
-            for member in members:
-                name = _safe_member_name(member.name)
-                if name in by_name:
-                    raise ReleaseError("release archive contains duplicate members")
-                if not member.isreg() or member.issparse() or member.pax_headers:
-                    raise ReleaseError("release archive contains a non-plain member")
-                if member.size < 0 or member.size > MAX_PACKAGE_BYTES:
-                    raise ReleaseError("release archive member size is invalid")
-                by_name[name] = member
-            if "manifest.json" not in by_name or "SHA256SUMS" not in by_name:
-                raise ReleaseError("release archive lacks its metadata files")
-            manifest_bytes = _read_member(
-                archive, by_name["manifest.json"], MAX_MANIFEST_BYTES
-            )
-            sums_bytes = _read_member(
-                archive, by_name["SHA256SUMS"], MAX_MANIFEST_BYTES
-            )
-            package_digests = {
-                name: _digest_member(archive, member, MAX_PACKAGE_BYTES)
-                for name, member in by_name.items()
-                if name.endswith(".deb")
-            }
-    except (OSError, tarfile.TarError) as error:
-        raise ReleaseError("release asset is not a valid plain tar") from error
-    if frozenset(by_name) != frozenset(
-        {"manifest.json", "SHA256SUMS", *package_digests}
-    ):
-        raise ReleaseError("release archive contains an unexpected member")
-    try:
-        manifest_value = json.loads(manifest_bytes)
+        document = json.loads(
+            (directory / manifest_name(release.version, distro)).read_bytes()
+        )
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise ReleaseError("release manifest is invalid JSON") from error
-    manifest = _mapping(manifest_value, "release manifest")
-    _exact_keys(manifest, MANIFEST_KEYS, "release manifest")
-    if _plain_int(manifest["schema"], "release manifest schema") != 2:
-        raise ReleaseError("release manifest schema is unsupported")
-    if _plain_string(manifest["distro"], "release manifest distro") != distro:
-        raise ReleaseError("release manifest has the wrong distribution")
-    if (
-        _plain_string(manifest["architecture"], "release manifest architecture")
-        != "amd64"
+        raise ReleaseError("build manifest is invalid JSON") from error
+    manifest = _mapping(document, "build manifest")
+    executable = executable_name(release.version, distro)
+    for name, expected in (
+        ("schema", 1),
+        ("distro", distro),
+        ("architecture", ARCHITECTURE),
+        ("version", release.version),
+        ("commit", release.commit),
+        ("executable", executable),
     ):
-        raise ReleaseError("release manifest has the wrong architecture")
-    version = _plain_string(manifest["debian_version"], "release manifest version")
-    if version != release.version:
-        raise ReleaseError("release manifest version differs from the release")
-    checkout = _commit(manifest["checkout_commit"], "release manifest checkout")
-    if checkout != release.commit:
-        raise ReleaseError("release manifest checkout differs from the release")
-    raw_packages = manifest["packages"]
-    if not isinstance(raw_packages, list) or not raw_packages:
-        raise ReleaseError("release manifest packages are invalid")
-    packages = tuple(
-        _package_record(value, index, version)
-        for index, value in enumerate(raw_packages)
-    )
-    if tuple(sorted(item.filename for item in packages)) != tuple(
-        item.filename for item in packages
-    ):
-        raise ReleaseError("release manifest packages are not sorted")
-    if len({item.filename for item in packages}) != len(packages) or len(
-        {item.package for item in packages}
-    ) != len(packages):
-        raise ReleaseError("release manifest contains duplicate packages")
-    expected_names = {item.filename for item in packages}
-    if set(package_digests) != expected_names:
-        raise ReleaseError("release archive package members differ from its manifest")
-    sums = _parse_sha256sums(sums_bytes)
-    if set(sums) != expected_names:
-        raise ReleaseError("SHA256SUMS package set differs from the manifest")
-    for package in packages:
-        size, digest = package_digests[package.filename]
-        if (
-            size != package.size
-            or digest != package.sha256
-            or sums[package.filename] != package.sha256
-        ):
-            raise ReleaseError(
-                f"package bytes differ from metadata: {package.filename}"
-            )
-    return PackageArchive(distro, version, checkout, packages, manifest)
+        if manifest.get(name) != expected:
+            raise ReleaseError(f"build manifest has the wrong {name}")
+    packages = _mapping(manifest.get("python_packages"), "build Python packages")
+    if not REQUIRED_PYTHON_PACKAGES <= set(packages):
+        raise ReleaseError("the build lacks a required Python package")
+    return directory / executable
+
+
+def download_build(release: ForkRelease, distro: str, directory: Path) -> Path:
+    """Download and verify one distribution's executable into a private stage."""
+    for asset in build_assets(release, distro):
+        download_asset(asset, directory / asset.name)
+    return validate_build(directory, release=release, distro=distro)
 
 
 def run_command(arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -1158,365 +904,9 @@ def detect_system(
     architecture = _checked(
         runner, (DPKG, "--print-architecture"), "architecture detection"
     ).stdout.strip()
-    if architecture != "amd64":
+    if architecture != ARCHITECTURE:
         raise ReleaseError("installation supports only amd64")
     return SystemTarget(os_id, version_id, distro, architecture)
-
-
-def select_required_packages(archive: PackageArchive) -> PackageArchive:
-    """Select the one symmetric package set consumed by both roles and OSes."""
-    available = {package.package: package for package in archive.packages}
-    if not set(REQUIRED_XPRA_PACKAGES).issubset(available):
-        raise ReleaseError(
-            f"release lacks required packages: expected={list(REQUIRED_XPRA_PACKAGES)}, "
-            f"actual={sorted(available)}"
-        )
-    selected = tuple(available[package] for package in REQUIRED_XPRA_PACKAGES)
-    return PackageArchive(
-        archive.distro,
-        archive.version,
-        archive.checkout_commit,
-        selected,
-        archive.manifest,
-    )
-
-
-def extract_package_files(
-    archive_path: Path, archive: PackageArchive, destination: Path
-) -> tuple[Path, ...]:
-    """Copy verified DEB members into one new private directory."""
-    if destination.exists() or destination.is_symlink():
-        raise ReleaseError("package extraction destination already exists")
-    destination.mkdir(mode=0o700)
-    destination.chmod(0o700)
-    expected = {record.filename: record for record in archive.packages}
-    written: list[Path] = []
-    try:
-        with (
-            archive_path.open("rb") as raw,
-            tarfile.open(fileobj=raw, mode="r:") as tar,
-        ):
-            members = {member.name: member for member in tar.getmembers()}
-            for filename in sorted(expected):
-                record = expected[filename]
-                member = members.get(filename)
-                if member is None or not member.isreg() or member.size != record.size:
-                    raise ReleaseError(f"verified package member changed: {filename}")
-                source = tar.extractfile(member)
-                if source is None:
-                    raise ReleaseError(f"cannot read verified package: {filename}")
-                target = destination / filename
-                flags = (
-                    os.O_WRONLY
-                    | os.O_CREAT
-                    | os.O_EXCL
-                    | getattr(os, "O_CLOEXEC", 0)
-                    | getattr(os, "O_NOFOLLOW", 0)
-                )
-                descriptor = os.open(target, flags, 0o600)
-                digest = hashlib.sha256()
-                size = 0
-                try:
-                    os.fchmod(descriptor, 0o600)
-                    with source, os.fdopen(os.dup(descriptor), "wb") as output:
-                        while block := source.read(1024 * 1024):
-                            size += len(block)
-                            if size > record.size:
-                                raise ReleaseError(
-                                    f"verified package size changed: {filename}"
-                                )
-                            digest.update(block)
-                            output.write(block)
-                        output.flush()
-                        os.fsync(output.fileno())
-                finally:
-                    os.close(descriptor)
-                if size != record.size or digest.hexdigest() != record.sha256:
-                    raise ReleaseError(f"verified package bytes changed: {filename}")
-                written.append(target)
-    except (OSError, tarfile.TarError) as error:
-        raise ReleaseError("cannot extract verified package archive") from error
-    return tuple(written)
-
-
-def _deb_field(path: Path, field: str, runner: CommandRunner) -> str:
-    completed = _checked(
-        runner,
-        (DPKG_DEB, "--field", str(path), field),
-        f"DEB {field} validation",
-    )
-    value = completed.stdout.strip()
-    if not value or "\n" in value or "\r" in value or "\x00" in value:
-        raise ReleaseError(f"DEB {field} metadata is invalid")
-    return value
-
-
-def _deb_regular_files(path: Path, runner: CommandRunner) -> frozenset[str]:
-    """Return the exact regular-file paths reported by one validated DEB."""
-    completed = _checked(
-        runner,
-        (DPKG_DEB, "--contents", str(path)),
-        "DEB content validation",
-    )
-    files: set[str] = set()
-    seen: set[str] = set()
-    for line_number, line in enumerate(completed.stdout.splitlines(), 1):
-        fields = line.split(maxsplit=5)
-        if len(fields) != 6:
-            raise ReleaseError(f"DEB content line {line_number} is invalid")
-        mode, _owner, size, _date, _time, raw_name = fields
-        if (
-            re.fullmatch(r"[bcdlps-][rwxStTs-]{9}", mode) is None
-            or not size.isdecimal()
-            or not raw_name.startswith("./")
-        ):
-            raise ReleaseError(f"DEB content line {line_number} is invalid")
-        if mode.startswith("l"):
-            name, separator, target = raw_name.partition(" -> ")
-            if separator != " -> " or not target:
-                raise ReleaseError(f"DEB content line {line_number} is invalid")
-        else:
-            name = raw_name
-            if " -> " in name:
-                raise ReleaseError(f"DEB content line {line_number} is invalid")
-        relative = name.removeprefix("./").rstrip("/")
-        if not relative:
-            continue
-        try:
-            pure = PurePosixPath(relative)
-        except ValueError as error:
-            raise ReleaseError(f"DEB content line {line_number} is invalid") from error
-        if (
-            pure.is_absolute()
-            or any(part in {"", ".", ".."} for part in pure.parts)
-            or "\x00" in relative
-            or relative in seen
-        ):
-            raise ReleaseError(f"DEB content line {line_number} is invalid")
-        seen.add(relative)
-        if mode.startswith("-"):
-            files.add(relative)
-    if not seen:
-        raise ReleaseError("DEB content listing is empty")
-    return frozenset(files)
-
-
-def _required_runtime_files(distro: str) -> tuple[re.Pattern[str], ...]:
-    try:
-        return (*COMMON_RUNTIME_FILES, *DISTRO_RUNTIME_FILES[distro])
-    except KeyError as error:
-        raise ReleaseError("package content distribution is unsupported") from error
-
-
-def verify_deb_metadata(
-    archive: PackageArchive,
-    paths: Sequence[Path],
-    *,
-    runner: CommandRunner = run_command,
-) -> None:
-    """Bind DEB controls and the set's runtime files to the validated manifest."""
-    by_filename = {path.name: path for path in paths}
-    if set(by_filename) != {record.filename for record in archive.packages}:
-        raise ReleaseError("extracted DEB set differs from the manifest")
-    requirements = _required_runtime_files(archive.distro)
-    files: list[str] = []
-    for record in archive.packages:
-        path = by_filename[record.filename]
-        if _deb_field(path, "Package", runner) != record.package:
-            raise ReleaseError(f"DEB package name differs: {record.filename}")
-        if _deb_field(path, "Version", runner) != record.version:
-            raise ReleaseError(f"DEB package version differs: {record.filename}")
-        if _deb_field(path, "Architecture", runner) != record.architecture:
-            raise ReleaseError(f"DEB package architecture differs: {record.filename}")
-        files.extend(_deb_regular_files(path, runner))
-    for pattern in requirements:
-        matches = tuple(name for name in files if pattern.fullmatch(name))
-        if len(matches) != 1:
-            raise ReleaseError(
-                "DEB set lacks one exact required runtime file: "
-                f"pattern={pattern.pattern!r}, matches={list(matches)}"
-            )
-
-
-def _root_stage_path(value: str, parent: Path) -> Path:
-    """Validate the exact directory name returned by root-owned mktemp."""
-    lines = value.splitlines()
-    if (
-        len(lines) != 1
-        or not lines[0]
-        or lines[0] != lines[0].strip()
-        or "\x00" in lines[0]
-    ):
-        raise ReleaseError("root staging directory path is invalid")
-    value = lines[0]
-    path = Path(value)
-    if (
-        not path.is_absolute()
-        or not parent.is_absolute()
-        or path.parent != parent
-        or ROOT_STAGE_PATTERN.fullmatch(path.name) is None
-    ):
-        raise ReleaseError("root staging directory is outside its private boundary")
-    return path
-
-
-def _root_stat(
-    path: Path, runner: CommandRunner
-) -> tuple[str, int, int, int, int, int]:
-    """Return one root-observed filesystem identity without following links."""
-    completed = _checked(
-        runner,
-        (
-            STAT,
-            "--format=%F\t%a\t%u\t%g\t%h\t%s",
-            "--",
-            str(path),
-        ),
-        "root staging identity check",
-    )
-    fields = completed.stdout.strip().split("\t")
-    if len(fields) != 6:
-        raise ReleaseError("root staging identity is invalid")
-    kind, mode_text, uid_text, gid_text, links_text, size_text = fields
-    try:
-        mode = int(mode_text, 8)
-        uid = int(uid_text)
-        gid = int(gid_text)
-        links = int(links_text)
-        size = int(size_text)
-    except ValueError as error:
-        raise ReleaseError("root staging identity is invalid") from error
-    if min(mode, uid, gid, links, size) < 0:
-        raise ReleaseError("root staging identity is invalid")
-    return kind, mode, uid, gid, links, size
-
-
-def _verify_root_directory(path: Path, runner: CommandRunner) -> None:
-    kind, mode, uid, gid, _links, _size = _root_stat(path, runner)
-    if kind != "directory" or mode != 0o700 or uid != 0 or gid != 0:
-        raise ReleaseError("root staging directory is not private and root-owned")
-
-
-def _verify_root_file(
-    path: Path,
-    *,
-    size: int,
-    sha256: str,
-    runner: CommandRunner,
-) -> None:
-    kind, mode, uid, gid, links, observed_size = _root_stat(path, runner)
-    if (
-        kind != "regular file"
-        or mode != 0o600
-        or uid != 0
-        or gid != 0
-        or links != 1
-        or observed_size != size
-    ):
-        raise ReleaseError("root staging file identity or size differs")
-    completed = _checked(
-        runner,
-        (SHA256SUM, "--", str(path)),
-        "root staging checksum validation",
-    )
-    if completed.stdout.strip() != f"{sha256}  {path}":
-        raise ReleaseError("root staging file checksum differs")
-
-
-def _install_root_file(
-    source: Path,
-    destination: Path,
-    *,
-    size: int,
-    sha256: str,
-    runner: CommandRunner,
-) -> None:
-    _checked(
-        runner,
-        (
-            INSTALL,
-            "--mode=0600",
-            "--owner=0",
-            "--group=0",
-            "--",
-            str(source),
-            str(destination),
-        ),
-        "root staging file publication",
-    )
-    _verify_root_file(destination, size=size, sha256=sha256, runner=runner)
-
-
-def create_root_package_stage(
-    *,
-    parent: Path,
-    asset: ReleaseAsset,
-    archive_path: Path,
-    archive: PackageArchive,
-    package_paths: Sequence[Path],
-    runner: CommandRunner,
-) -> RootPackageStage:
-    """Copy and revalidate the complete transaction below a root-owned path."""
-    completed = _checked(
-        runner,
-        (
-            MKTEMP,
-            "--directory",
-            f"--tmpdir={parent}",
-            "xpra-release-install.XXXXXXXXXX",
-        ),
-        "root staging directory creation",
-    )
-    directory = _root_stage_path(completed.stdout, parent)
-    _verify_root_directory(directory, runner)
-    records = {record.filename: record for record in archive.packages}
-    by_filename = {path.name: path for path in package_paths}
-    if set(by_filename) != set(records):
-        raise ReleaseError("validated package paths differ before root staging")
-    try:
-        root_archive = directory / asset.name
-        _install_root_file(
-            archive_path,
-            root_archive,
-            size=asset.size,
-            sha256=asset.sha256,
-            runner=runner,
-        )
-        root_packages: list[Path] = []
-        for filename in sorted(records):
-            record = records[filename]
-            destination = directory / filename
-            _install_root_file(
-                by_filename[filename],
-                destination,
-                size=record.size,
-                sha256=record.sha256,
-                runner=runner,
-            )
-            root_packages.append(destination)
-        verify_deb_metadata(archive, root_packages, runner=runner)
-    except Exception:
-        remove_root_stage(directory, parent=parent, runner=runner)
-        raise
-    return RootPackageStage(directory, root_archive, tuple(root_packages))
-
-
-def remove_root_stage(directory: Path, *, parent: Path, runner: CommandRunner) -> None:
-    """Remove only one validated root staging directory."""
-    checked = _root_stage_path(str(directory), parent)
-    _verify_root_directory(checked, runner)
-    _checked(
-        runner,
-        (
-            RM,
-            "--recursive",
-            "--force",
-            "--one-file-system",
-            "--",
-            str(checked),
-        ),
-        "root staging cleanup",
-    )
 
 
 def list_xpra_packages(
@@ -1561,14 +951,23 @@ def list_xpra_packages(
     return tuple(selected)
 
 
+def installed_xpra(home: Path, *, runner: CommandRunner = run_command) -> InstalledXpra:
+    """Report the system packages and the account's executable, if any."""
+    executable = home / EXECUTABLE
+    return InstalledXpra(
+        list_xpra_packages(runner=runner),
+        executable if executable.exists() or executable.is_symlink() else None,
+    )
+
+
 def confirm_xpra_replacement(
-    packages: tuple[InstalledPackage, ...],
+    installed: InstalledXpra,
     *,
     input_stream: TextIO | None = None,
     output_stream: TextIO | None = None,
 ) -> bool:
     """Show the exact Xpra inventory and require an interactive affirmative."""
-    if not packages:
+    if not installed.packages and installed.executable is None:
         return True
     terminal_input: TextIO | None = None
     terminal_output: TextIO | None = None
@@ -1598,22 +997,19 @@ def confirm_xpra_replacement(
     destination = output_stream or terminal_output or sys.stderr
     try:
         print(
-            "The following installed Xpra packages and retained configurations "
-            "will be purged:",
+            "This Xpra is already installed. Its system packages will be purged and "
+            "its executable replaced:",
             file=destination,
         )
-        for package in packages:
+        for package in installed.packages:
             print(
                 f"  - {package.binary} {package.version} "
                 f"(dpkg status: {package.status.strip()})",
                 file=destination,
             )
-        print(
-            "Purge this exact list and install the newest Xpra release? [y/N]: ",
-            end="",
-            file=destination,
-            flush=True,
-        )
+        if installed.executable is not None:
+            print(f"  - {installed.executable}", file=destination)
+        print(PROMPT, end="", file=destination, flush=True)
         answer = source.readline()
     except (OSError, UnicodeError):
         return False
@@ -1625,58 +1021,48 @@ def confirm_xpra_replacement(
     return answer.strip().casefold() in {"y", "yes"}
 
 
-def recheck_confirmed_inventory(
-    confirmed: tuple[InstalledPackage, ...],
-    *,
-    runner: CommandRunner = run_command,
-) -> tuple[InstalledPackage, ...]:
-    """Require the final pre-mutation inventory to equal the confirmed list."""
-    current = list_xpra_packages(runner=runner)
-    if current != confirmed:
-        raise ReleaseError(
-            "installed Xpra package inventory changed after confirmation"
-        )
-    return current
+def refresh_apt_metadata(*, runner: CommandRunner = run_command) -> None:
+    """Refresh configured distribution dependency metadata before simulation."""
+    _checked(runner, (APT_GET, "update"), "APT metadata refresh")
 
 
-def simulate_install(
-    paths: Sequence[Path], version: str, *, runner: CommandRunner = run_command
-) -> None:
-    """Require APT to plan the exact local Xpra set and runtime dependencies."""
+def simulate_runtime_packages(*, runner: CommandRunner = run_command) -> None:
+    """Refuse a plan that would remove anything except old Xpra packages."""
     completed = _checked(
         runner,
         (
             APT_GET,
             "--simulate",
             "--no-install-recommends",
-            "--reinstall",
-            "--allow-downgrades",
             "install",
             *REQUIRED_APT_PACKAGES,
-            *(str(path) for path in paths),
         ),
         "APT installation simulation",
     )
-    planned: dict[str, str] = {}
-    for line in completed.stdout.splitlines():
-        match = APT_INSTALL_PATTERN.match(line)
-        if match is None:
-            continue
-        binary, planned_version = match.groups()
-        package = binary.partition(":")[0]
-        if package == "xpra" or package.startswith("xpra-"):
-            if package in planned:
-                raise ReleaseError("APT simulation contains duplicate Xpra packages")
-            planned[package] = planned_version
-    if set(planned) != set(REQUIRED_XPRA_PACKAGES) or any(
-        planned[package] != version for package in planned
-    ):
-        raise ReleaseError("APT simulation did not select the exact local Xpra set")
+    removed = sorted(
+        name
+        for name in APT_REMOVE_PATTERN.findall(completed.stdout)
+        if name.partition(":")[0] != "xpra" and not name.startswith("xpra-")
+    )
+    if removed:
+        raise ReleaseError(
+            f"APT would remove other packages: {', '.join(removed)}; no changes were made"
+        )
 
 
-def refresh_apt_metadata(*, runner: CommandRunner = run_command) -> None:
-    """Refresh configured distribution dependency metadata before simulation."""
-    _checked(runner, (APT_GET, "update"), "APT metadata refresh")
+def install_runtime_packages(*, runner: CommandRunner = run_command) -> None:
+    """Install the native libraries and helper packages through APT."""
+    _checked(
+        runner,
+        (
+            APT_GET,
+            "install",
+            "--yes",
+            "--no-install-recommends",
+            *REQUIRED_APT_PACKAGES,
+        ),
+        "APT runtime installation",
+    )
 
 
 def purge_xpra_packages(
@@ -1695,105 +1081,99 @@ def purge_xpra_packages(
         raise ReleaseError("Xpra packages or configuration remain after purge")
 
 
-def install_local_packages(
-    paths: Sequence[Path], *, runner: CommandRunner = run_command
-) -> None:
-    """Install one complete local-DEB transaction and its required runtime."""
-    _checked(
-        runner,
-        (
-            APT_GET,
-            "install",
-            "--yes",
-            "--no-install-recommends",
-            *REQUIRED_APT_PACKAGES,
-            *(str(path) for path in paths),
-        ),
-        "APT local Xpra installation",
-    )
+def place_executable(source: Path, home: Path) -> Path:
+    """Publish the verified executable atomically; a running one keeps its file."""
+    destination = home / EXECUTABLE
+    destination.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    if destination.is_dir() and not destination.is_symlink():
+        raise ReleaseError(f"{destination} is a directory")
+    descriptor, temporary = tempfile.mkstemp(prefix=".xpra-", dir=destination.parent)
+    staged = Path(temporary)
+    try:
+        with os.fdopen(descriptor, "wb") as output, source.open("rb") as stream:
+            shutil.copyfileobj(stream, output, 1024 * 1024)
+            output.flush()
+            os.fchmod(output.fileno(), 0o700)
+            os.fsync(output.fileno())
+        staged.replace(destination)
+    finally:
+        staged.unlink(missing_ok=True)
+    return destination
 
 
-def verify_installed_system(
+def verify_installed(
+    executable: Path,
     version: str,
-    distro: str,
+    sha256: str,
     *,
     runner: CommandRunner = run_command,
-    root: Path = Path("/"),
-) -> tuple[InstalledPackage, ...]:
-    """Verify exact package inventory plus the commands and modules we consume."""
-    try:
-        distro_imports = DISTRO_RUNTIME_IMPORTS[distro]
-    except KeyError as error:
-        raise ReleaseError("installed Xpra distribution is unsupported") from error
-    packages = list_xpra_packages(runner=runner)
-    if tuple(package.package for package in packages) != REQUIRED_XPRA_PACKAGES:
-        raise ReleaseError("installed Xpra package set is not exact")
-    if any(
-        package.status != "ii " or package.version != version for package in packages
-    ):
-        raise ReleaseError("installed Xpra package status or version differs")
+) -> None:
+    """Verify the installed bytes, the package state and one real start."""
+    if list_xpra_packages(runner=runner):
+        raise ReleaseError("Xpra system packages remain installed")
     audit = _checked(runner, (DPKG, "--audit"), "dpkg audit")
     if audit.stdout.strip() or audit.stderr.strip():
         raise ReleaseError("dpkg audit reported package state")
-    xpra_path = root / XPRA.removeprefix("/")
-    css_path = root / "usr/share/xpra/css"
-    if xpra_path.is_symlink() or not xpra_path.is_file():
-        raise ReleaseError("installed Xpra command is missing")
-    if css_path.is_symlink() or not css_path.is_dir() or not any(css_path.iterdir()):
-        raise ReleaseError("installed Xpra shared CSS assets are missing")
-    _checked(
-        runner,
-        (
-            PYTHON,
-            "-c",
-            "; ".join(
-                f"import {module}"
-                for module in (*COMMON_RUNTIME_IMPORTS, *distro_imports)
-            ),
-        ),
-        "Xpra required runtime import",
-    )
-    _checked(runner, (PYTHON, "-c", AIOQUIC_VERSION_CHECK), "aioquic version")
-    _checked(runner, (XPRA, "--version"), "Xpra version command")
-    return packages
+    if executable.is_symlink() or not executable.is_file():
+        raise ReleaseError("the installed Xpra executable is missing")
+    if hashlib.sha256(executable.read_bytes()).hexdigest() != sha256:
+        raise ReleaseError("the installed Xpra executable differs from its release")
+    _checked(runner, (PYTHON, "-I", "-c", "import dbus, gi"), "helper module import")
+    # The first start unpacks the release into the account's cache.
+    reported = _checked(
+        runner, (str(executable), "--version"), "Xpra version command"
+    ).stdout
+    # Xpra reports its upstream version and revision, not the fork's number.
+    if version.rpartition("-")[0] not in reported:
+        raise ReleaseError("the installed Xpra reports another version")
+
+
+def account_home(euid: int, environment: Mapping[str, str]) -> Path:
+    """Return the home that Elsewindow uses, never root's through sudo."""
+    if euid == 0 and environment.get("SUDO_UID", "0") != "0":
+        raise ReleaseError(
+            "run the installer as the account that uses Xpra, without sudo; "
+            "it calls sudo for APT itself"
+        )
+    home = Path(environment.get("HOME", ""))
+    if not home.is_absolute() or not home.is_dir() or home.stat().st_uid != euid:
+        raise ReleaseError("HOME is not this account's own directory")
+    return home
 
 
 def install_latest_release(
     *,
     release_name: str | None = None,
-    confirmation: PurgeConfirmation | None = None,
+    confirmation: Confirmation | None = None,
     runner: CommandRunner = run_command,
     privileged_runner: CommandRunner | None = None,
     api: GitHubApi | None = None,
     os_release_path: Path = Path("/etc/os-release"),
     euid: int | None = None,
+    environment: Mapping[str, str] | None = None,
     staging_parent: Path = Path("/var/tmp"),
 ) -> dict[str, Any]:
-    """Perform the destructive, validated newest or named release transaction."""
+    """Install the newest or a named release for the calling account."""
     if release_name is not None:
         release_selector(release_name)
+    selected_environment = os.environ if environment is None else environment
     effective_uid = os.geteuid() if euid is None else euid
-    if (
-        not isinstance(effective_uid, int)
-        or isinstance(effective_uid, bool)
-        or effective_uid < 0
-    ):
-        raise ReleaseError("effective UID is invalid")
     target = detect_system(os_release_path=os_release_path, runner=runner)
-    confirmed_inventory = list_xpra_packages(runner=runner)
+    home = account_home(effective_uid, selected_environment)
+    replaced = installed_xpra(home, runner=runner)
     confirm = confirm_xpra_replacement if confirmation is None else confirmation
-    if confirmed_inventory and not confirm(confirmed_inventory):
+    if (replaced.packages or replaced.executable) and not confirm(replaced):
         raise InstallationCancelled("installation cancelled; no changes were made")
     if effective_uid == 0:
-        transaction_runner = runner
+        root_runner = runner
     elif privileged_runner is not None:
-        transaction_runner = privileged_runner
+        root_runner = privileged_runner
     else:
         require_sudo()
-        transaction_runner = run_sudo_command
+        root_runner = run_sudo_command
     selected_api = api or GitHubApi(token=os.environ.get("GITHUB_TOKEN") or None)
     release = resolve_latest_release(selected_api, release_name=release_name)
-    asset = release.asset(ASSET_FOR_DISTRO[target.distro])
+    asset = release.executable(target.distro)
     try:
         stage = Path(
             tempfile.mkdtemp(prefix="xpra-release-download-", dir=staging_parent)
@@ -1801,120 +1181,41 @@ def install_latest_release(
         stage.chmod(0o700)
     except OSError as error:
         raise ReleaseError("cannot create private installer staging") from error
-    mutation_started = False
-    pre_purge: tuple[InstalledPackage, ...] = ()
-    root_payload: RootPackageStage | None = None
+    changing = False
     try:
-        archive_path = stage / asset.name
-        download_asset(asset, archive_path)
-        complete_archive = validate_package_archive(
-            archive_path, release=release, asset=asset, distro=target.distro
-        )
-        archive = select_required_packages(complete_archive)
-        package_paths = extract_package_files(archive_path, archive, stage / "packages")
-        verify_deb_metadata(archive, package_paths, runner=runner)
-        transaction_paths = package_paths
-        if effective_uid != 0:
-            root_payload = create_root_package_stage(
-                parent=staging_parent,
-                asset=asset,
-                archive_path=archive_path,
-                archive=archive,
-                package_paths=package_paths,
-                runner=transaction_runner,
-            )
-            transaction_paths = root_payload.packages
-        refresh_apt_metadata(runner=transaction_runner)
-        simulate_install(
-            transaction_paths,
-            release.version,
-            runner=transaction_runner,
-        )
-        pre_purge = recheck_confirmed_inventory(
-            confirmed_inventory,
-            runner=transaction_runner,
-        )
-        mutation_started = True
-        purge_xpra_packages(pre_purge, runner=transaction_runner)
-        install_local_packages(transaction_paths, runner=transaction_runner)
-        installed = verify_installed_system(
-            release.version,
-            target.distro,
-            runner=transaction_runner,
-        )
+        source = download_build(release, target.distro, stage)
+        refresh_apt_metadata(runner=root_runner)
+        simulate_runtime_packages(runner=root_runner)
         verify_release_is_current(release, selected_api, release_name=release_name)
-        result = {
-            "architecture": target.architecture,
-            "asset_id": asset.asset_id,
-            "asset_name": asset.name,
-            "asset_sha256": asset.sha256,
-            "commit": release.commit,
-            "distro": target.distro,
-            "installed_packages": [package.package for package in installed],
-            "pre_purge_packages": [package.binary for package in pre_purge],
-            "release_id": release.release_id,
-            "schema": 1,
-            "tag": release.tag,
-            "version": release.version,
-        }
-    except Exception as error:
-        if mutation_started:
-            diagnostic_value = canonical_json(
-                {
-                    "asset": asset.name,
-                    "distro": target.distro,
-                    "pre_purge_packages": [package.binary for package in pre_purge],
-                    "release": release.descriptor(),
-                    "schema": 1,
-                    "status": "failed",
-                }
-            )
-            diagnostic = stage / "FAILED-TRANSACTION.json"
-            diagnostic.write_text(diagnostic_value, encoding="utf-8")
-            diagnostic.chmod(0o600)
-            recovery_stage = stage
-            if root_payload is not None:
-                recovery_stage = root_payload.directory
-                try:
-                    encoded = diagnostic_value.encode("utf-8")
-                    _install_root_file(
-                        diagnostic,
-                        recovery_stage / diagnostic.name,
-                        size=len(encoded),
-                        sha256=hashlib.sha256(encoded).hexdigest(),
-                        runner=transaction_runner,
-                    )
-                except ReleaseError:
-                    pass
-                shutil.rmtree(stage, ignore_errors=True)
-            if isinstance(error, ReleaseError):
-                raise ReleaseError(
-                    f"{error}; verified recovery payload preserved at {recovery_stage}"
-                ) from error
-            raise ReleaseError(
-                "package transaction failed; verified recovery payload preserved "
-                f"at {recovery_stage}"
-            ) from error
-        if root_payload is not None:
-            remove_root_stage(
-                root_payload.directory,
-                parent=staging_parent,
-                runner=transaction_runner,
-            )
-        shutil.rmtree(stage, ignore_errors=True)
-        if isinstance(error, ReleaseError):
-            raise
-        raise ReleaseError("installer preflight failed") from error
-    try:
-        if root_payload is not None:
-            remove_root_stage(
-                root_payload.directory,
-                parent=staging_parent,
-                runner=transaction_runner,
-            )
+        if installed_xpra(home, runner=runner) != replaced:
+            raise ReleaseError("installed Xpra changed after confirmation")
+        changing = True
+        purge_xpra_packages(replaced.packages, runner=root_runner)
+        install_runtime_packages(runner=root_runner)
+        executable = place_executable(source, home)
+        verify_installed(executable, release.version, asset.sha256, runner=runner)
+    except (OSError, ReleaseError) as error:
+        detail = str(error) if isinstance(error, ReleaseError) else "file access failed"
+        if changing:
+            detail += "; the installation is incomplete, fix the cause and run it again"
+        raise ReleaseError(detail) from error
     finally:
-        shutil.rmtree(stage)
-    return result
+        shutil.rmtree(stage, ignore_errors=True)
+    return {
+        "architecture": target.architecture,
+        "asset_id": asset.asset_id,
+        "asset_name": asset.name,
+        "asset_sha256": asset.sha256,
+        "commit": release.commit,
+        "distro": target.distro,
+        "executable": str(executable),
+        "purged_packages": [package.binary for package in replaced.packages],
+        "release_id": release.release_id,
+        "replaced_executable": replaced.executable is not None,
+        "schema": 2,
+        "tag": release.tag,
+        "version": release.version,
+    }
 
 
 def release_from_environment(release_name: str | None = None) -> ForkRelease:
@@ -1954,11 +1255,11 @@ def parser() -> argparse.ArgumentParser:
     resolve = commands.add_parser(
         "resolve", help="print the newest or selected release descriptor"
     )
-    resolve.add_argument("--asset-for", choices=tuple(sorted(ASSET_FOR_DISTRO)))
+    resolve.add_argument("--asset-for", choices=DISTROS)
     _add_release_option(resolve, default=argparse.SUPPRESS)
     install = commands.add_parser(
         "install",
-        help="purge existing Xpra packages and install the newest or selected release",
+        help="install the newest or selected release for this account",
     )
     _add_release_option(install, default=argparse.SUPPRESS)
     return value
@@ -1971,8 +1272,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             release = release_from_environment(arguments.release_name)
             descriptor = release.descriptor()
             if arguments.asset_for is not None:
-                asset_name = ASSET_FOR_DISTRO[arguments.asset_for]
-                descriptor["selected_asset"] = asset_name
+                descriptor["selected_asset"] = release.executable(
+                    arguments.asset_for
+                ).name
             result = descriptor
         else:
             result = install_latest_release(release_name=arguments.release_name)

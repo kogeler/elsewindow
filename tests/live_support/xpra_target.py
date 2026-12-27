@@ -8,6 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from elsewindow.config import DEFAULT_CLIPBOARD_POLICY
+from elsewindow.journal import XPRA_LOCATION
 from elsewindow.live_config import DEFAULT_ENCODING_PROFILE
 from elsewindow.session import build_server_argv
 
@@ -20,6 +21,7 @@ APPLICATION_ENVIRONMENT = (
 )
 FIXTURE_HOME = "/home/xpra-test"
 FIXTURE_DIRECTORY = ".local/elsewindow-live"
+TARGET_XPRA = f"{FIXTURE_HOME}/.local/bin/xpra"
 REMOTE_APP = f"{FIXTURE_HOME}/{FIXTURE_DIRECTORY}/app"
 AGENT_CASE = "agent-notification"
 # Relative to the remote home, like an operator's `.local/<app>/...` command.
@@ -141,7 +143,7 @@ def live_identity(
 
 def xpra_id(resources: LiveResources, target: str, display: str) -> bool:
     completed = run_process(
-        [resources.podman, *_target_user_argv(target, "xpra", "id", display)],
+        [resources.podman, *_target_user_argv(target, TARGET_XPRA, "id", display)],
         capture_output=True,
         check=False,
     )
@@ -222,11 +224,14 @@ def start_unrelated_resources(resources: LiveResources, target: str) -> None:
     server = (
         "dbus-run-session",
         "--",
-        *build_server_argv(
-            ("/bin/sleep", "3600"),
-            "elsewindow-unrelated",
-            DEFAULT_ENCODING_PROFILE,
-            DEFAULT_CLIPBOARD_POLICY,
+        *(
+            TARGET_XPRA if item == XPRA_LOCATION else item
+            for item in build_server_argv(
+                ("/bin/sleep", "3600"),
+                "elsewindow-unrelated",
+                DEFAULT_ENCODING_PROFILE,
+                DEFAULT_CLIPBOARD_POLICY,
+            )
         ),
     )
     checked(

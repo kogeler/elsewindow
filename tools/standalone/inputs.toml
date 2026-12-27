@@ -1,0 +1,29 @@
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
+
+# The pinned downloads of the standalone build. The Python packages inside come
+# from the built wheel and uv.lock.
+schema = 1
+
+[amd64.python]
+version = "3.14.11"
+url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.14.11%2B20261215-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
+sha256 = "af8720bd1e0d71d84f3da6cbf0d8ac93fc1bc381e868f173c880a3f134bd0b19"
+
+# Makes one executable, which unpacks itself once into the user's cache.
+[amd64.scie_jump]
+version = "1.13.1"
+url = "https://github.com/a-scie/jump/releases/download/v1.13.1/scie-jump-linux-x86_64"
+sha256 = "9a6fa13caf100758105baab33be4d66df6bac68a1b0572a964254779b65a3e80"
+
+# arm64 is disabled until the Xpra fork publishes arm64 standalone builds. Then
+# pin these two inputs, restore every "arm64" comment in this repository, and
+# test that architecture on its own.
+# [arm64.python]
+# version = "3.14.11"
+# url = ".../cpython-3.14.11%2B20261215-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz"
+# sha256 = ""
+# [arm64.scie_jump]
+# version = "1.13.1"
+# url = ".../scie-jump-linux-aarch64"
+# sha256 = ""

@@ -1,32 +1,75 @@
 # Copyright (c) 2026 kogeler
 # SPDX-License-Identifier: MIT
 
-"""Build and describe one native Linux one-file Elsewindow executable."""
+"""Build one native Linux Elsewindow executable with its own Python.
+
+A pinned python-build-standalone interpreter, the built Elsewindow wheel and
+the locked ssh-wrapper wheel become one plain directory tree. scie-jump packs
+it into one file, which unpacks itself once into ``~/.cache/elsewindow`` and
+runs from there. Equal inputs give equal bytes. Standard library only.
+"""
 
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
-import importlib.metadata
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
+import tarfile
+import tomllib
+import urllib.error
+import urllib.request
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from tools.runtime_dependency import runtime_version
+
+INPUTS = Path("tools/standalone/inputs.toml")
+STARTUP = Path("tools/standalone/sitecustomize.py")
+DOWNLOADS = Path(".artifacts/standalone-inputs")
+CACHE_BASE = "~/.cache/elsewindow"
+PAYLOAD = "elsewindow.tar.gz"
 ARCHITECTURES = {
     "amd64": "amd64",
     "x86_64": "amd64",
-    "aarch64": "arm64",
-    "arm64": "arm64",
+    # arm64: disabled until the Xpra fork publishes arm64 standalone builds.
+    # "aarch64": "arm64",
+    # "arm64": "arm64",
 }
+SHA256 = re.compile(r"[0-9a-f]{64}")
+MAX_DOWNLOAD = 256 * 1024 * 1024
+# Parts of the interpreter that Elsewindow never uses.
+UNUSED = (
+    "include",
+    "share",
+    "lib/pkgconfig",
+    "lib/libpython3.so",
+    "lib/*tcl*",
+    "lib/*tk*",
+    "lib/thread*",
+    "lib/python3.*/config-*",
+    "lib/python3.*/ensurepip",
+    "lib/python3.*/idlelib",
+    "lib/python3.*/lib-dynload/_tkinter*",
+    "lib/python3.*/site-packages/pip",
+    "lib/python3.*/site-packages/pip-*",
+    "lib/python3.*/test",
+    "lib/python3.*/tkinter",
+    "lib/python3.*/turtledemo",
+)
 
 
 class StandaloneBuildError(RuntimeError):
-    """The standalone build target or output is invalid."""
+    """The standalone build target, inputs or output are invalid."""
 
 
 def standalone_architecture(machine: str = platform.machine()) -> str:
@@ -49,30 +92,16 @@ def standalone_name(
     return f"elsewindow-linux-{architecture}"
 
 
-def _remove_owned(path: Path, *, root: Path) -> None:
-    resolved = path.resolve()
-    try:
-        resolved.relative_to(root.resolve())
-    except ValueError as error:
-        raise StandaloneBuildError(
-            f"refusing to remove outside the root: {path}"
-        ) from error
-    if resolved == root.resolve():
-        raise StandaloneBuildError("refusing to remove the repository root")
-    if path.is_dir():
-        shutil.rmtree(path)
-    elif path.exists():
-        path.unlink()
-
-
-def _source_digest(root: Path) -> str:
+def source_digest(root: Path) -> str:
+    """Identify every maintained file that decides the executable's bytes."""
     digest = hashlib.sha256()
     paths = [
         root / ".version",
         root / "pyproject.toml",
         root / "uv.lock",
         root / "tools/build_standalone.py",
-        root / "tools/standalone_entry.py",
+        root / INPUTS,
+        root / STARTUP,
         *sorted(
             path
             for path in (root / "elsewindow").rglob("*")
@@ -80,28 +109,240 @@ def _source_digest(root: Path) -> str:
         ),
     ]
     for path in paths:
-        relative = path.relative_to(root).as_posix().encode("utf-8")
-        digest.update(relative)
+        digest.update(path.relative_to(root).as_posix().encode("utf-8"))
         digest.update(b"\0")
         digest.update(path.read_bytes())
         digest.update(b"\0")
     return digest.hexdigest()
 
 
+def load_inputs(root: Path, architecture: str) -> dict[str, dict[str, str]]:
+    """Read the pinned downloads of one architecture and refuse a loose pin."""
+    document = tomllib.loads((root / INPUTS).read_text(encoding="utf-8"))
+    selected = document.get(architecture)
+    if document.get("schema") != 1 or not isinstance(selected, dict):
+        raise StandaloneBuildError(f"no standalone inputs for {architecture}")
+    if set(selected) != {"python", "scie_jump"}:
+        raise StandaloneBuildError("standalone inputs must be python and scie_jump")
+    for name, pin in selected.items():
+        if (
+            not isinstance(pin, dict)
+            or set(pin) != {"version", "url", "sha256"}
+            or not all(isinstance(value, str) and value for value in pin.values())
+            or not pin["url"].startswith("https://")
+            or SHA256.fullmatch(pin["sha256"]) is None
+        ):
+            raise StandaloneBuildError(f"standalone input {name} is not pinned")
+    return selected
+
+
+def fetch(pin: dict[str, str], directory: Path) -> Path:
+    """Return one verified download, reusing it only while its digest is exact."""
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / pin["sha256"]
+    if path.is_file():
+        if hashlib.sha256(path.read_bytes()).hexdigest() == pin["sha256"]:
+            return path
+        path.unlink()
+    try:
+        # The scheme is https: load_inputs refuses any other.
+        with urllib.request.urlopen(pin["url"], timeout=60) as response:  # nosec B310
+            data = response.read(MAX_DOWNLOAD + 1)
+    except (OSError, urllib.error.URLError) as error:
+        raise StandaloneBuildError(f"cannot download {pin['url']}") from error
+    if hashlib.sha256(data).hexdigest() != pin["sha256"]:
+        raise StandaloneBuildError(f"the download differs from its pin: {pin['url']}")
+    partial = path.with_suffix(".partial")
+    partial.write_bytes(data)
+    partial.replace(path)
+    return path
+
+
+def _remove_owned(path: Path, *, root: Path) -> None:
+    resolved = path.resolve()
+    if resolved == root.resolve() or not resolved.is_relative_to(root.resolve()):
+        raise StandaloneBuildError(f"refusing to remove outside the root: {path}")
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def _run(command: list[str], *, cwd: Path, environment: dict[str, str]) -> None:
+    completed = subprocess.run(
+        command,
+        cwd=cwd,
+        env=environment,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=600,
+    )
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout).strip()[-4096:]
+        raise StandaloneBuildError(f"{Path(command[0]).name} failed: {detail}")
+
+
+def _files(tree: Path) -> list[Path]:
+    return sorted(
+        path for path in tree.rglob("*") if path.is_file() and not path.is_symlink()
+    )
+
+
+def assemble(
+    tree: Path,
+    *,
+    root: Path,
+    python_archive: Path,
+    wheels: tuple[Path, ...],
+    epoch: int,
+) -> None:
+    """Create the directory tree that the executable unpacks."""
+    with tarfile.open(python_archive, mode="r:gz") as archive:
+        archive.extractall(tree, filter="data")
+    python = tree / "python"
+    interpreters = [
+        path
+        for path in (python / "bin").glob("python3.*")
+        if path.is_file() and not path.is_symlink() and "-" not in path.name
+    ]
+    if len(interpreters) != 1:
+        raise StandaloneBuildError("the pinned Python has no single interpreter")
+    interpreter = interpreters[0]
+    library = python / "lib" / interpreter.name
+    site = library / "site-packages"
+    environment = {
+        "HOME": str(tree.parent),
+        "LC_ALL": "C.UTF-8",
+        "PATH": "/usr/bin:/bin",
+        "PYTHONHASHSEED": "0",
+        "SOURCE_DATE_EPOCH": str(epoch),
+        "TZ": "UTC",
+    }
+    version = (root / ".version").read_text(encoding="utf-8").strip()
+    # Names instead of paths: pip records the origin of a path argument.
+    _run(
+        [
+            str(interpreter),
+            "-m",
+            "pip",
+            "--isolated",
+            "--disable-pip-version-check",
+            "install",
+            "--quiet",
+            "--no-index",
+            "--no-deps",
+            "--no-compile",
+            "--no-warn-script-location",
+            "--root-user-action=ignore",
+            *(f"--find-links={directory}" for directory in wheels),
+            f"elsewindow=={version}",
+            f"ssh-wrapper=={runtime_version(root)}",
+        ],
+        cwd=tree.parent,
+        environment=environment,
+    )
+    for path in sorted({item for pattern in UNUSED for item in python.glob(pattern)}):
+        _remove_owned(path, root=tree)
+    for path in (python / "bin").iterdir():
+        if path != interpreter:
+            path.unlink()
+    # The console script names the build directory; the launcher replaces it.
+    for record in site.glob("*.dist-info/RECORD"):
+        lines = record.read_text(encoding="utf-8").splitlines(keepends=True)
+        record.write_text(
+            "".join(line for line in lines if not line.startswith("../")),
+            encoding="utf-8",
+        )
+    for cache in [path for path in tree.rglob("__pycache__") if path.is_dir()]:
+        shutil.rmtree(cache)
+    shutil.copyfile(root / STARTUP, site / STARTUP.name)
+    for path in [tree, *tree.rglob("*")]:
+        if not path.is_symlink():
+            executable = path.is_dir() or path.stat().st_mode & 0o100
+            path.chmod(0o755 if executable else 0o644)
+    # Unpacking changes file times, so the bytecode is never checked by time.
+    _run(
+        [
+            str(interpreter),
+            "-I",
+            "-S",
+            "-m",
+            "compileall",
+            "-q",
+            "-f",
+            "--invalidation-mode=unchecked-hash",
+            "-s",
+            str(tree),
+            str(library),
+        ],
+        cwd=tree.parent,
+        environment=environment,
+    )
+    marker = os.fsencode(tree.resolve())
+    named = [path.name for path in _files(tree) if marker in path.read_bytes()]
+    if named:
+        raise StandaloneBuildError(f"files name the build directory: {named[:5]}")
+
+
+def pack(tree: Path, payload: Path, epoch: int) -> None:
+    """Write the tree as one archive whose bytes depend only on its content."""
+
+    def normalize(member: tarfile.TarInfo) -> tarfile.TarInfo:
+        member.uid = member.gid = 0
+        member.uname = member.gname = ""
+        member.mtime = epoch
+        return member
+
+    with (
+        payload.open("wb") as raw,
+        gzip.GzipFile("", "wb", 9, raw, mtime=0) as compressed,
+        tarfile.open(
+            fileobj=compressed, mode="w", format=tarfile.GNU_FORMAT
+        ) as archive,
+    ):
+        for path in sorted(tree.rglob("*")):
+            archive.add(
+                path,
+                path.relative_to(tree).as_posix(),
+                recursive=False,
+                filter=normalize,
+            )
+
+
+def lift_manifest(name: str, interpreter: str) -> dict[str, Any]:
+    """Describe the one launch command for scie-jump."""
+    return {
+        "scie": {
+            "lift": {
+                "name": name,
+                "base": CACHE_BASE,
+                "files": [{"name": PAYLOAD, "key": "elsewindow"}],
+                "boot": {
+                    "commands": {
+                        "": {
+                            "exe": f"{{elsewindow}}/python/bin/{interpreter}",
+                            "args": ["-I", "-m", "elsewindow"],
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+
 def build(
-    *, root: Path, python: Path, output: Path, epoch: int, expected_arch: str | None
+    *,
+    root: Path,
+    output: Path,
+    epoch: int,
+    wheels: tuple[Path, ...],
+    expected_arch: str | None = None,
 ) -> tuple[Path, Path]:
     """Build one native executable and its non-release provenance record."""
     root = root.resolve()
-    python = python.absolute()
-    if not python.is_file() or not os.access(python, os.X_OK):
-        raise StandaloneBuildError(
-            f"standalone interpreter is not executable: {python}"
-        )
-    if sys.platform != "linux":
-        raise StandaloneBuildError(
-            f"standalone builds require Linux, found {sys.platform}"
-        )
+    name = standalone_name()
     architecture = standalone_architecture()
     if expected_arch is not None and expected_arch != architecture:
         raise StandaloneBuildError(
@@ -109,137 +350,124 @@ def build(
         )
     if epoch < 315_532_800:
         raise StandaloneBuildError("SOURCE_DATE_EPOCH must be at or after 1980-01-01")
-    output = output if output.is_absolute() else root / output
-    output = output.resolve()
-    try:
-        output.relative_to(root)
-    except ValueError as error:
-        raise StandaloneBuildError(
-            "standalone output must be inside the root"
-        ) from error
-    name = standalone_name()
+    output = (root / output).resolve()
+    if not output.is_relative_to(root):
+        raise StandaloneBuildError("standalone output must be inside the root")
+    inputs = load_inputs(root, architecture)
     artifact = output / name
-    work = root / "build" / f"pyinstaller-{architecture}"
+    work = root / "build" / f"standalone-{architecture}"
     provenance = root / ".artifacts" / f"standalone-provenance-{architecture}.json"
     for path in (artifact, work, provenance):
         _remove_owned(path, root=root)
+    tree = work / "tree"
+    tree.mkdir(parents=True)
     output.mkdir(parents=True, exist_ok=True)
-    (work / "spec").mkdir(parents=True)
     provenance.parent.mkdir(parents=True, exist_ok=True)
 
-    environment = os.environ.copy()
-    environment.update(
-        {
-            "LC_ALL": "C.UTF-8",
-            "PYINSTALLER_CONFIG_DIR": str(work / "config"),
-            "PYTHONHASHSEED": "0",
-            "SOURCE_DATE_EPOCH": str(epoch),
-            "TZ": "UTC",
-        }
+    python_archive = fetch(inputs["python"], root / DOWNLOADS)
+    assemble(
+        tree,
+        root=root,
+        python_archive=python_archive,
+        wheels=tuple((root / directory).resolve() for directory in wheels),
+        epoch=epoch,
     )
-    environment.pop("PYTHONPATH", None)
-    separator = os.pathsep
-    command = [
-        str(python),
-        "-m",
-        "PyInstaller",
-        str(root / "tools/standalone_entry.py"),
-        "--name",
-        name,
-        "--onefile",
-        "--console",
-        "--clean",
-        "--noconfirm",
-        "--noupx",
-        "--log-level=WARN",
-        "--distpath",
-        str(output),
-        "--workpath",
-        str(work / "work"),
-        "--specpath",
-        str(work / "spec"),
-        "--paths",
-        str(root),
-        "--collect-submodules",
-        "ssh_wrapper",
-        "--copy-metadata",
-        "ssh-wrapper",
-        "--add-data",
-        f"{root / '.version'}{separator}elsewindow",
-        "--add-data",
-        f"{root / 'elsewindow/live-cli.yml'}{separator}elsewindow",
-        "--add-data",
-        f"{root / 'elsewindow/profiles.yml'}{separator}elsewindow",
-        "--add-data",
-        f"{root / 'elsewindow/py.typed'}{separator}elsewindow",
-        "--add-data",
-        f"{root / 'elsewindow/_persistent_agent.py'}{separator}elsewindow",
-        "--add-data",
-        f"{root / 'elsewindow/journal.py'}{separator}elsewindow",
-        "--add-data",
-        f"{root / 'elsewindow/session_bus.py'}{separator}elsewindow",
-        "--add-data",
-        f"{root / 'elsewindow/desktop.py'}{separator}elsewindow",
-        "--add-data",
-        f"{root / 'elsewindow/log_transport.py'}{separator}elsewindow",
-        "--add-data",
-        f"{root / 'elsewindow/quic.py'}{separator}elsewindow",
-        "--add-data",
-        f"{root / 'elsewindow/requirements-xpra.txt'}{separator}elsewindow",
-        "--add-data",
-        f"{root / 'elsewindow/requirements-xpra-build.txt'}{separator}elsewindow",
-    ]
-    completed = subprocess.run(
-        command, cwd=root, env=environment, check=False, text=True, timeout=900
+    interpreter = next((tree / "python/bin").iterdir()).name
+    pack(tree, work / PAYLOAD, epoch)
+    jump = work / "scie-jump"
+    shutil.copyfile(fetch(inputs["scie_jump"], root / DOWNLOADS), jump)
+    jump.chmod(0o755)
+    (work / "lift.json").write_text(
+        json.dumps(lift_manifest(name, interpreter)), encoding="utf-8"
     )
-    if completed.returncode != 0:
-        raise StandaloneBuildError(
-            f"PyInstaller exited with status {completed.returncode}"
-        )
-    if not artifact.is_file() or artifact.is_symlink() or artifact.stat().st_size <= 0:
-        raise StandaloneBuildError(f"PyInstaller did not create {artifact.name}")
+    _run(
+        [str(jump), "lift.json"],
+        cwd=work,
+        environment={"HOME": str(work), "LC_ALL": "C.UTF-8", "PATH": "/usr/bin:/bin"},
+    )
+    built = work / name
+    if not built.is_file() or built.is_symlink() or built.stat().st_size <= 0:
+        raise StandaloneBuildError(f"scie-jump did not create {name}")
+    built.replace(artifact)
     artifact.chmod(0o755)
     document = {
-        "schema": 2,
+        "schema": 3,
         "artifact": {
             "name": artifact.name,
             "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
             "size": artifact.stat().st_size,
         },
         "architecture": architecture,
-        "python": platform.python_version(),
-        "pyinstaller": importlib.metadata.version("pyinstaller"),
+        "python": inputs["python"]["version"],
+        "scie_jump": inputs["scie_jump"]["version"],
         "source_date_epoch": epoch,
-        "source_sha256": _source_digest(root),
+        "source_sha256": source_digest(root),
         "lock_sha256": hashlib.sha256((root / "uv.lock").read_bytes()).hexdigest(),
     }
     provenance.write_text(
         json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     provenance.chmod(0o644)
+    shutil.rmtree(work)
     return artifact, provenance
+
+
+def current(root: Path, output: Path = Path("dist")) -> Path:
+    """Return the built executable only while it matches the current sources."""
+    root = root.resolve()
+    artifact = root / output / standalone_name()
+    provenance = (
+        root / ".artifacts" / f"standalone-provenance-{standalone_architecture()}.json"
+    )
+    try:
+        document = json.loads(provenance.read_text(encoding="utf-8"))
+        recorded = document["source_sha256"], document["artifact"]["size"]
+        observed = source_digest(root), artifact.stat().st_size
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise StandaloneBuildError(
+            "Elsewindow is not built; run: make standalone"
+        ) from error
+    if recorded != observed or not os.access(artifact, os.X_OK):
+        raise StandaloneBuildError("Elsewindow is stale; run: make standalone")
+    return artifact
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=ROOT)
-    parser.add_argument("--python", type=Path, required=True)
     parser.add_argument("--output", type=Path, default=Path("dist"))
-    parser.add_argument("--epoch", type=int, required=True)
-    parser.add_argument("--expected-architecture", choices=("amd64", "arm64"))
+    parser.add_argument("--epoch", type=int)
+    parser.add_argument("--wheels", type=Path, action="append", default=[])
+    parser.add_argument("--expected-architecture", choices=("amd64",))
+    parser.add_argument(
+        "--current",
+        action="store_true",
+        help="print the built executable if it matches the current sources",
+    )
     arguments = parser.parse_args()
     try:
+        if arguments.current:
+            print(current(arguments.root, arguments.output))
+            return 0
+        if arguments.epoch is None or not arguments.wheels:
+            parser.error("a build needs --epoch and --wheels")
         artifact, provenance = build(
             root=arguments.root,
-            python=arguments.python,
             output=arguments.output,
             epoch=arguments.epoch,
+            wheels=tuple(arguments.wheels),
             expected_arch=arguments.expected_architecture,
         )
-    except (OSError, StandaloneBuildError, subprocess.SubprocessError) as error:
-        print(f"standalone build failed: {error}", file=sys.stderr)
+    except (
+        OSError,
+        ValueError,
+        StandaloneBuildError,
+        subprocess.SubprocessError,
+        tarfile.TarError,
+    ) as error:
+        print(f"elsewindow standalone: {error}", file=sys.stderr)
         return 1
-    print(f"Built {artifact.name}; provenance: {provenance.relative_to(ROOT)}")
+    print(f"Built {artifact.name}; provenance: {provenance.name}")
     return 0
 
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from ssh_wrapper.connection import ConnectionSpec
 
 from elsewindow.config import DEFAULT_CLIPBOARD_POLICY, XpraConfig
@@ -34,3 +35,15 @@ def session_config(tmp_path: Path) -> XpraConfig:
         false_path=executable,
         xpra_path=executable,
     )
+
+
+def install_programs(home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Provide the local programs: Xpra in its fixed place, the rest on PATH."""
+    xpra = home / ".local/bin/xpra"
+    xpra.parent.mkdir(parents=True)
+    for executable in (home / "ssh", home / "false", home / "python3", xpra):
+        executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        executable.chmod(0o755)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", str(home))
+    return xpra

@@ -32,6 +32,10 @@ DEFAULT_LOG_LEVEL = "warning"
 LOG_LEVELS = ("critical", "error", "warning", "info", "debug", "debug-clipboard")
 PRIORITIES = {"critical": 2, "error": 3, "warning": 4, "info": 6, "debug": 7}
 JOURNAL_SOCKET = "/run/systemd/journal/socket"
+# The one place of the standalone Xpra executable on both hosts. An SSH command
+# does not get this directory on PATH, so it is never looked up there.
+XPRA_LOCATION = "~/.local/bin/xpra"
+XPRA_MISSING = 127
 MAX_LINE = MAX_MESSAGE
 LOG_FORMAT = "ELSEWINDOW_LOG|%(levelname)s|%(name)s|%(message)s"
 LOG_HEADER = re.compile(
@@ -69,6 +73,22 @@ def terminal_lines(label: str, data: bytes) -> list[str]:
     ]
 
 
+def xpra_executable() -> Path:
+    """Return this account's Xpra, or fail when it is not an executable file."""
+    path = Path(os.path.expanduser(XPRA_LOCATION))
+    if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
+        raise FileNotFoundError(f"Xpra is not installed at {XPRA_LOCATION}")
+    return path
+
+
+def xpra_command(argv: list[str]) -> list[str]:
+    """Replace the location placeholder of one Xpra command on its own host."""
+    if XPRA_LOCATION not in argv:
+        return argv
+    executable = str(xpra_executable())
+    return [executable if item == XPRA_LOCATION else item for item in argv]
+
+
 def xpra_environment(level: str) -> dict[str, str]:
     """Use the fork's public logging environment, never import Xpra internals."""
     if level not in LOG_LEVELS:
@@ -76,15 +96,11 @@ def xpra_environment(level: str) -> dict[str, str]:
     environment = {
         name: value
         for name, value in os.environ.items()
+        # The standalone Xpra runs its own Python: the caller's module paths must
+        # not reach it.
         if not name.startswith(quic.XPRA_QUIC_VARIABLES)
+        and name not in {"PYTHONHOME", "PYTHONPATH"}
     }
-    # Frozen launchers must not pass their bundled native libraries to Xpra.
-    if getattr(sys, "frozen", False):
-        original = environment.pop("LD_LIBRARY_PATH_ORIG", "")
-        if original:
-            environment["LD_LIBRARY_PATH"] = original
-        else:
-            environment.pop("LD_LIBRARY_PATH", None)
     environment.update(
         XPRA_LOG_FORMAT=LOG_FORMAT,
         XPRA_LOG_PREFIX="",
@@ -484,7 +500,12 @@ def remote_main(arguments: list[str], *, with_session_bus: bool = False) -> int:
         signal.signal(selected, stop)
     try:
         journal.open_optional()
-        argv = json.loads(base64.b64decode(encoded))
+        try:
+            argv = xpra_command(json.loads(base64.b64decode(encoded)))
+        except FileNotFoundError as error:
+            journal.emit(PRIORITIES["error"], str(error))
+            forwarding.feed(2, f"elsewindow: {error}\n".encode())
+            return XPRA_MISSING
         request = json.loads(base64.b64decode(extra[0])) if extra else None
         environment = xpra_environment(level)
         if with_session_bus:

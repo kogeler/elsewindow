@@ -22,7 +22,7 @@ from ssh_wrapper.errors import SSHError
 
 import elsewindow.session as session_module
 from elsewindow.desktop import application_argv
-from elsewindow.journal import xpra_environment
+from elsewindow.journal import XPRA_LOCATION, xpra_environment
 from elsewindow.live_config import (
     DEFAULT_ENCODING_PROFILE,
     command_cli_options,
@@ -107,7 +107,7 @@ def test_exact_server_metadata_probe_and_mirrored_default_profiles(
     assert server == (
         "env",
         f"XPRA_WAYLAND_GPU={session_module._gpu_mode(config.encoding_profile)}",
-        "xpra",
+        XPRA_LOCATION,
         "seamless",
         *session_module._production_server_base_options(),
         f"--session-name={session.session_name}",
@@ -131,6 +131,7 @@ def test_exact_server_metadata_probe_and_mirrored_default_profiles(
         "attach",
         session._uri(),
         f"--ssh={session._wrapper}",
+        f"--remote-xpra={XPRA_LOCATION}",
         *static_cli_options("client", "base"),
         *network_profile(config.network_profile).client_options(),
         *production_transport_options("client", config.encoding_profile),
@@ -182,6 +183,7 @@ def test_every_canonical_auxiliary_command_flows_to_runtime_argv() -> None:
         "detach",
         uri,
         f"--ssh={wrapper}",
+        f"--remote-xpra={XPRA_LOCATION}",
         *command_cli_options("client", "detach"),
     )
 
@@ -235,7 +237,7 @@ def test_h264_uses_the_mirrored_adaptive_alpha_and_selected_network_profile(
     assert server == (
         "env",
         f"XPRA_WAYLAND_GPU={session_module._gpu_mode(encoding_profile)}",
-        "xpra",
+        XPRA_LOCATION,
         "seamless",
         *session_module._production_server_base_options(),
         f"--session-name={session.session_name}",
@@ -251,6 +253,7 @@ def test_h264_uses_the_mirrored_adaptive_alpha_and_selected_network_profile(
         "attach",
         session._uri(),
         f"--ssh={session._wrapper}",
+        f"--remote-xpra={XPRA_LOCATION}",
         *static_cli_options("client", "base"),
         *network_profile(selected_network).client_options(),
         *production_transport_options("client", encoding_profile),
@@ -367,7 +370,11 @@ def assert_remote_capability_probe(calls: list[str]) -> None:
     assert len(calls) == 1
     argv = shlex.split(calls[0])
     assert argv[:2] == ["python3", "-c"]
-    assert json.loads(base64.b64decode(argv[-1])) == ["xpra", "seamless", "--help"]
+    assert json.loads(base64.b64decode(argv[-1])) == [
+        XPRA_LOCATION,
+        "seamless",
+        "--help",
+    ]
 
 
 def test_session_name_uses_the_normalized_application_basename(tmp_path: Path) -> None:
@@ -639,7 +646,7 @@ async def test_native_video_local_opengl_failure_falls_back_without_changing_ser
     assert session.server_argv() == server
     warning = capsys.readouterr().err
     assert "H.264 acceleration disabled" in warning
-    assert "python3-opengl" in warning and "private diagnostic" not in warning
+    assert "libva-drm2" in warning and "private diagnostic" not in warning
 
 
 @pytest.mark.asyncio

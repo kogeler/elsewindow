@@ -29,48 +29,45 @@ make test-focused TESTS=tests/test_desktop.py
 ```
 
 All Make environments live beneath `.venvs/<machine-user-key>/`; the standard-
-library-only `elsewindow/machine.py` selects the same namespace for Make and the
-repository launcher before any venv exists. It uses an application-specific
+library-only `tools/machine.py` selects the namespace before any venv exists. It
+uses an application-specific
 hash of `/etc/machine-id` and the local UID, independently of the checkout path,
 hostname, or boot. Shared checkouts cannot reuse another machine's Python or
 native extensions. A missing or invalid OS identity fails explicitly instead
 of selecting a common directory. Cloned systems must have distinct OS machine
 IDs. Old root-level venvs are neither reused nor migrated or deleted.
 
-The five maintainer environments are separated by responsibility, while
-`venv-runtime` contains only production requirements. Each one syncs the
+The maintainer environments are separated by responsibility and serve only
+development; the product never runs from them. Each one syncs the
 runtime pin plus exactly one dependency group of the same lock, and
 `venv-uv` holds only the pinned uv:
 
 - `venv-quality` for Ruff, mypy, Bandit, audit, and licenses;
-- `venv-test` for pytest and coverage;
+- `venv-test` for pytest, coverage, and the live-test harness;
 - `venv-package` for deterministic wheel/sdist construction;
-- `venv-standalone` for native PyInstaller builds;
 - `venv-docs` for strict MkDocs rendering.
 
-`make runtime-venv` also depends on `make xpra-venv`. This separate environment
-uses the system Xpra Python with system site-packages; only its hash-locked
-PyOpenGL pair overrides distribution Python modules. The runtime-only bootstrap
-target `make runtime-python-venv` is used by the container harness, which does
-not need Xpra installed on its orchestration host. Every session validates the
-current Xpra lock, interpreter identity, versions, installed file hashes and
-launcher. Explicit setup alone may repair an owned stale environment. Local
-venv validation does not require matching filesystem ownership or private Unix
-permission bits, including on shared filesystems.
+To run Elsewindow from a checkout, build and start the standalone executable:
+
+```bash
+make standalone
+./bin/elsewindow --help
+```
+
+The launcher compares the digest of the maintained sources with the one that
+the build recorded and refuses a stale build. A rebuild after a change takes a
+few seconds; the pinned interpreter and launcher are downloaded once into
+`.artifacts/standalone-inputs/` and reused only while their digests are exact.
+The local Xpra is `~/.local/bin/xpra`, installed by
+[the installer](#standalone-system-installer).
 
 `make clean` removes environments only from the current machine/user namespace;
 it still removes shared build artifacts and caches as before. The complete
 `.venvs/` tree is excluded from Git, source distributions, and container payloads.
-The shared wheel/sdist/standalone smoke prepares the default machine-scoped XDG
-location before testing an exact explicit override and stale-environment repair.
-The CPython 3.13 compatibility image includes Make and the distribution's
-`/usr/bin/python3` to exercise the real pre-venv launcher bootstrap as well.
 
-`make runtime-venv` and `make dev-venv` sync every environment against the
-current lock on each run and then revalidate the installed wrapper and its
-distribution version. uv recreates an environment whose interpreter changed,
-and the repository launcher refuses a runtime whose recorded `uv.lock` differs
-from the current one.
+`make dev-venv` syncs every environment against the
+current lock on each run and then revalidates the installed wrapper and its
+distribution version. uv recreates an environment whose interpreter changed.
 
 The unit suite covers public configuration, strict profile parsing, complete
 YAML-to-argv assembly, lifecycle failures and cleanup, public Xpra command
@@ -90,8 +87,8 @@ make xpra-installer-test
 It builds fresh Debian 13 and Ubuntu 26.04 containers and installs the
 [pinned Xpra test release](#pinned-xpra-test-release) by running the installer
 with `--release` and that release's exact tag. Each guest validates a clean
-installation, a declined replacement, and a confirmed purge/reinstallation of
-that same release. The gate never requires any other release and never installs
+installation as an ordinary user, a declined replacement, and a confirmed
+replacement by that same release. The gate never requires any other release and never installs
 host packages.
 
 ### Standalone system installer
@@ -100,33 +97,28 @@ host packages.
 system APT/dpkg commands. It supports only amd64 Debian 13 and Ubuntu 26.04,
 checked before network access. With no arguments it installs; `resolve` is the
 read-only release diagnostic. Both select the newest canonical release by
-default; `--release NAME` selects the canonical release whose name (its package
-version) or exact tag equals `NAME`, preferring the newest when a version was
-republished. Because the fork rebases `develop`, a named release replaces the
+default; `--release NAME` selects the canonical release whose version or exact
+tag equals `NAME`. Because the fork rebases `develop`, a named release replaces the
 current develop-ancestry check with an exact lightweight release tag that must
-point at the commit recorded in its transaction marker. All checksum and payload
-validation is unchanged, and the post-install freshness check re-resolves the
-same selector.
+point at the commit recorded in its marker. All other validation is unchanged,
+and a freshness check before the first change re-resolves the same selector.
 
-When an Xpra inventory exists, the helper prints every package, version, and
-dpkg status and accepts only interactive `y` or `yes` from `/dev/tty`. It then
-validates release metadata and ancestry, asset size and SHA-256, manifest,
-checksum list, archive structure, exact versions and architectures, and actual
-DEB members. A non-root process invokes `/usr/bin/sudo` itself, copies the
-validated payload into a root-owned mode-`0700` stage, revalidates it, simulates
-the local-DEB APT transaction, rechecks the inventory, purges only that set,
-and installs through APT.
+The helper runs as the account that uses Xpra and refuses to run under `sudo`.
+When Xpra system packages or an earlier executable exist, it prints each one
+and accepts only interactive `y` or `yes` from `/dev/tty`. It then
+validates release metadata and ancestry, downloads the build into a private
+stage, and checks sizes, SHA-256 digests, `SHA256SUMS`, and the build manifest.
+It calls `/usr/bin/sudo` itself for APT only: update, a simulation that must not
+remove any unrelated package, the purge of the confirmed Xpra packages, and the
+installation of one fixed package list for both roles and distributions. That
+list, `REQUIRED_APT_PACKAGES`, holds what the fork's `standalone.md` requires for
+a server and a client, its optional packages for the features Elsewindow uses,
+and Elsewindow's own notification and portal prerequisites. Compare it with
+that document when moving the pin.
 
-Capability validation requires the native libva encoder and decoder, libyuv,
-GTK OpenGL, common/server modules, X11 bindings, and Ubuntu Wayland modules
-exactly once across the selected DEB set, not in one named package, so a release
-can move a file between selected packages. APT explicitly requests `libva-drm2`,
-`python3-opengl`, `python3-venv`, `dbus-daemon`, `python3-dbus`, `python3-gi`,
-`xdg-desktop-portal`, `xdg-desktop-portal-gtk`, and `python3-aioquic`;
-post-install verification imports every
-required module, including Xpra's QUIC client and listener, and requires
-aioquic 1.2 or newer. Any
-missing, duplicate, symlinked, or unsafe payload fails before mutation.
+The executable replaces `~/.local/bin/xpra` atomically. Finally the helper
+verifies its digest, the absence of Xpra system packages, the system Python
+modules of the desktop helpers, and one real `xpra --version`.
 
 Resolve and prepare the pinned release-backed client and target images with:
 
@@ -142,12 +134,12 @@ images. `XPRA_RELEASE=NAME` resolves another named release, and an empty
 ### Pinned Xpra test release
 
 The root file [`XPRA_TEST_RELEASE`](../XPRA_TEST_RELEASE) is the only place
-that selects which `kogeler/xpra` package release the test gates use. It holds
-one release name (package version) or exact release tag; comment lines start
+that selects which `kogeler/xpra` standalone release the test gates use. It
+holds one release version or exact release tag; comment lines start
 with `#`. `tools/xpra_test_release.py` reads and validates it for
 `make xpra-images`, every `make live-test` that consumes those images, and
 `make xpra-installer-test`. Named-release rules are those of the installer's
-`--release` option: the release tag must point at its transaction commit
+`--release` option: the release tag must point at its marker's commit
 instead of current `develop` ancestry.
 
 The pin only stabilizes the gates. The standalone installer and the documented
@@ -167,8 +159,8 @@ To move the pin:
 
 The project owns one automatic live topology. Preflight confirms that the two
 immutable images and rootless Podman are available; the full target streams
-the current project into a confined client image that already contains the
-hash-locked published wrapper, without exposing host paths:
+the current project and its standalone executable into a confined client image,
+without exposing host paths:
 
 ```bash
 make live-preflight
@@ -213,12 +205,9 @@ that a QUIC resume of an SSH-started service fails with
 refused runs under a deadline, so a regression fails the case instead of
 hanging the matrix.
 
-The QUIC cases run the whole GUI-defaults exercise except the steps that open
-new dialog windows (the portal file chooser and the modal dialog). Their large
-repaints hit the [known QUIC limitation](cli.md#quic-listener): without send
-backpressure the remote server runs out of memory, so those steps would only
-report that known defect. Restore them once the maintained fork bounds QUIC
-writes.
+The QUIC cases run the same GUI-defaults exercise as the SSH cases, including the
+new dialog windows whose large repaints exhausted the server's memory with older
+fork releases.
 
 The `quic` case covers the listener's protections and refusals. Its main
 session comes from the production parser with `--quic-host` set to the
@@ -248,13 +237,14 @@ target's address and two explicit `--quic-bind` addresses:
 Unit tests alone cover what the topology cannot produce on demand: a port lost
 to another socket between the check and the bind, a non-port listener
 failure, a changed persistent certificate or listener, secret expiry,
-`bindv6only=1`, IPv6 client connections, and a missing aioquic.
+`bindv6only=1`, IPv6 client connections, and a missing `openssl`.
 
-The full test builds and verifies the wheel, excludes package source from its
-payload, clean-installs the wheel as the disposable client user, and proves
-that installed import before the real cases. It prepares the Xpra venv through
-the installed command, using hash-verified wheels cached in the immutable client
-image and no access to PyPI from the runtime network. The public OpenGL command
+The full test builds and verifies the standalone executable, excludes package
+source from its payload, and installs only that executable and the pinned
+release's Xpra into the home of the disposable client user, each at its real
+place in `~/.local/bin`. It proves that no other Xpra exists on either host and
+that the running modules come from the unpacked executable. The lifecycle driver
+runs on that executable's own interpreter. The public OpenGL command
 must report the matching accelerator and `zerocopy=True`. It uses the same production
 profile assembler as the launcher and proves a remote Wayland application
 window, picture updates, one authentication per invocation, normal detach,
@@ -371,24 +361,20 @@ make smoke-wheel
 make smoke-sdist
 ```
 
-Build and smoke the current native Linux architecture with:
+Build and smoke the native amd64 executable with:
 
 ```bash
 make standalone
 make smoke-standalone
 ```
 
-CI performs the standalone commands independently on native amd64 and arm64
-runners. `make checksums` deliberately fails until all four release artifacts
+`make checksums` deliberately fails until all release artifacts
 are assembled in `dist/`; it then writes the one exact release inventory.
-Wheel, sdist and standalone smoke share the same environment-setup acceptance:
-outside the checkout, install real locked PyPI wheels without an index, execute
-an argv fixture through the prepared interpreter, reject changed installed
-bytes, then repair them explicitly using the hash-verified source archive and
-locked temporary builder without network access. A compiler and system Python
-development headers are required for these smoke tests, even on amd64.
-Frozen smoke also exercises independent
-invocations so an environment cannot depend on a previous extraction directory.
+Wheel and sdist smoke clean-installs each artifact outside the checkout.
+Standalone smoke runs the executable in an empty home with hostile import
+state, starts a fixture Xpra, and proves that it inherits none of the launcher's
+variables. arm64 stays disabled, with its code commented out, until the Xpra
+fork publishes arm64 builds; it must then be tested on its own.
 
 Render and audit the documentation site with:
 

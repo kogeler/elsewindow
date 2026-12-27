@@ -21,7 +21,6 @@ from contextlib import suppress
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as distribution_version
 from importlib.resources import files
-from pathlib import Path
 from typing import Any
 
 from ssh_wrapper.connection import (
@@ -31,7 +30,7 @@ from ssh_wrapper.connection import (
 )
 from ssh_wrapper.errors import SSHError
 
-from . import __version__, xpra_runtime
+from . import __version__
 from .config import (
     DEFAULT_CLIPBOARD_POLICY,
     DEFAULT_CONNECT_TIMEOUT,
@@ -63,27 +62,25 @@ from .journal import (
     Journal,
     JournalError,
     xpra_environment,
+    xpra_executable,
 )
 from .quic import (
     DEFAULT_PORTS,
     DEFAULT_TRANSPORT,
-    LOCAL_PROBE,
     TRANSPORTS,
-    aioquic_supported,
     parse_binds,
     parse_ports,
 )
-from .session import ReportedSSHError, XpraSession
-from .xpra_runtime import (
-    XpraRuntimeError,
-    prepare,
-    prepared_launcher,
-    runtime_directory,
+from .session import (
+    XPRA_START_TIMEOUT,
+    ReportedSSHError,
+    XpraSession,
+    build_xpra_command_argv,
 )
 
 ALIAS_PREFIX = "ELSEWINDOW_"
 # Commands and the application argv are not operator parameters.
-COMMANDS = frozenset({"help", "version", "diagnose", "prepare_xpra"})
+COMMANDS = frozenset({"help", "version", "diagnose"})
 # The remote host: any of these on the command line replaces every alias of the
 # group, so an exported alias for one host never mixes with another host.
 TARGET = frozenset({"ssh_alias", "host", "user", "port", "quic_host", "quic_bind"})
@@ -100,8 +97,8 @@ BOOLEAN_ALIAS_VALUES = {
 }
 _UNSET = object()
 ALIASES_EPILOG = (
-    "Every option except --help, --version, --diagnose and --prepare-xpra can "
-    "come from its environment alias: ELSEWINDOW_ followed by the long option "
+    "Every option except --help, --version and --diagnose can come "
+    "from its environment alias: ELSEWINDOW_ followed by the long option "
     "name in upper case with dashes as underscores. An explicit option wins over "
     "its alias, and the alias over the default. There are no configuration files."
 )
@@ -115,7 +112,7 @@ def _checked(validate: Callable[[str], Any], subject: str) -> Callable[[str], An
             return validate(raw)
         except SSHError as error:
             raise argparse.ArgumentTypeError(f"{subject}: {error.message}") from None
-        except (ValueError, XpraRuntimeError) as error:
+        except ValueError as error:
             raise argparse.ArgumentTypeError(f"{subject}: {error}") from None
 
     convert.__name__ = subject
@@ -150,10 +147,6 @@ def _quic_host(raw: str) -> str:
     return validate_ssh_host(raw)
 
 
-def _xpra_venv(raw: str) -> Path:
-    return runtime_directory(Path(raw))
-
-
 SECONDS = _checked(_seconds, "duration")
 
 
@@ -167,16 +160,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--version", action="version", version=f"%(prog)s {__version__}"
     )
-    setup = parser.add_mutually_exclusive_group()
-    setup.add_argument(
+    parser.add_argument(
         "--diagnose",
         action="store_true",
         help="report bundled versions, profile digests, and local prerequisites",
-    )
-    setup.add_argument(
-        "--prepare-xpra",
-        action="store_true",
-        help="prepare the isolated local Xpra Python environment without opening SSH",
     )
     authority = parser.add_mutually_exclusive_group()
     authority.add_argument(
@@ -274,12 +261,6 @@ def build_parser() -> argparse.ArgumentParser:
     ):
         parser.add_argument(option, type=SECONDS, default=default, metavar="SECONDS")
     parser.add_argument(
-        "--xpra-venv",
-        type=_checked(_xpra_venv, "Xpra environment"),
-        metavar="DIRECTORY",
-        help="exact dedicated absolute local Xpra environment directory",
-    )
-    parser.add_argument(
         "application",
         nargs=argparse.REMAINDER,
         metavar="APP [ARG ...]",
@@ -358,9 +339,7 @@ def parse_arguments(
         dest for dest, marker in unset.items() if getattr(args, dest) is not marker
     )
     # Setup and diagnosis never read aliases meant for sessions.
-    command = bool(
-        getattr(args, "diagnose", False) or getattr(args, "prepare_xpra", False)
-    )
+    command = bool(getattr(args, "diagnose", False))
     for alias, action in aliases.items():
         if action.dest in explicit:
             continue
@@ -382,12 +361,11 @@ def parse_arguments(
     return args, explicit
 
 
-def _diagnose(directory: Path | None = None) -> int:
+def _diagnose() -> int:
     """Report immutable bundled inputs and actionable host prerequisites."""
     from .live_config import LIVE_CLI_PATH, NETWORK_PROFILES_PATH
 
     failed = False
-    launcher: Path | None = None
     print(f"elsewindow: {__version__}")
     try:
         wrapper_version = distribution_version("ssh-wrapper")
@@ -404,8 +382,6 @@ def _diagnose(directory: Path | None = None) -> int:
         ("desktop.py", files("elsewindow").joinpath("desktop.py")),
         ("log_transport.py", files("elsewindow").joinpath("log_transport.py")),
         ("quic.py", files("elsewindow").joinpath("quic.py")),
-        (xpra_runtime.LOCK_PATH.name, xpra_runtime.LOCK_PATH),
-        (xpra_runtime.BUILD_LOCK_PATH.name, xpra_runtime.BUILD_LOCK_PATH),
     ):
         try:
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -422,7 +398,7 @@ def _diagnose(directory: Path | None = None) -> int:
             file=sys.stderr,
         )
         failed = True
-    for command in ("ssh", "false", "xpra"):
+    for command in ("ssh", "false"):
         resolved = shutil.which(command)
         if resolved is None:
             print(
@@ -433,51 +409,46 @@ def _diagnose(directory: Path | None = None) -> int:
             failed = True
         else:
             print(f"{command}: {resolved}")
-            if command == "xpra":
-                try:
-                    launcher = prepared_launcher(Path(resolved), directory)
-                except XpraRuntimeError as error:
-                    print(
-                        f"elsewindow: xpra_environment_unprepared: {error}",
-                        file=sys.stderr,
-                    )
-                    failed = True
-                else:
-                    print("xpra-environment: verified")
+    failed = not _diagnose_xpra() or failed
     if not failed:
-        assert launcher is not None
-        _diagnose_optional(launcher)
+        _diagnose_optional()
     return int(failed)
 
 
-def _diagnose_quic(launcher: Path) -> None:
+def _diagnose_xpra() -> bool:
+    """Start the standalone Xpra once and report its public version."""
+    try:
+        executable = xpra_executable()
+    except FileNotFoundError as error:
+        print(
+            f"elsewindow: missing_dependency: {error}; run the Elsewindow Xpra installer",
+            file=sys.stderr,
+        )
+        return False
+    print(f"xpra: {executable}")
     version = ""
     try:
         result = subprocess.run(
-            [str(launcher.with_name("python")), "-I", "-c", LOCAL_PROBE],
+            build_xpra_command_argv("client", "version", executable),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             env=xpra_environment(DEFAULT_LOG_LEVEL),
-            timeout=15,
+            # The first start of a release unpacks it once.
+            timeout=XPRA_START_TIMEOUT,
             check=False,
         )
         if result.returncode == 0:
             version = result.stdout.decode("utf-8", errors="replace").strip()
     except (OSError, subprocess.TimeoutExpired):
         pass
-    if aioquic_supported(version):
-        print(f"optional-local-quic: available (aioquic {version})")
-        return
-    print("optional-local-quic: unavailable")
-    print(
-        "elsewindow: warning: --transport=quic needs aioquic 1.2 or newer in the "
-        "local Xpra environment. On Debian/Ubuntu, install python3-aioquic. "
-        "The default SSH transport remains available.",
-        file=sys.stderr,
-    )
+    if not version:
+        print("elsewindow: xpra_failed: Xpra does not start", file=sys.stderr)
+        return False
+    print(f"xpra-version: {version.splitlines()[-1]}")
+    return True
 
 
-def _diagnose_optional(launcher: Path) -> None:
+def _diagnose_optional() -> None:
     try:
         result = subprocess.run(
             probe_argv("client"),
@@ -508,7 +479,6 @@ def _diagnose_optional(launcher: Path) -> None:
             "VA-API driver. Ordinary RGB sessions remain available.",
             file=sys.stderr,
         )
-    _diagnose_quic(launcher)
     journal = Journal(DEFAULT_LOG_LEVEL, "client")
     try:
         journal.open()
@@ -564,31 +534,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Validate configuration, run one session, and return a stable exit code."""
     parser = build_parser()
     args, explicit = parse_arguments(parser, argv)
-    if args.diagnose or args.prepare_xpra:
+    if args.diagnose:
         # Aliased session inputs may be exported globally; only flags conflict.
         if explicit & SESSION_INPUTS or args.application:
             parser.error(
-                "setup and diagnosis cannot be combined with session or application inputs"
+                "diagnosis cannot be combined with session or application inputs"
             )
-        if args.diagnose:
-            return _diagnose(args.xpra_venv)
-        try:
-            xpra = shutil.which("xpra")
-            if xpra is None:
-                raise XpraRuntimeError(
-                    "install the supported system Xpra packages first"
-                )
-            prepare(Path(xpra), args.xpra_venv)
-        except (OSError, ValueError, XpraRuntimeError) as error:
-            detail = (
-                str(error)
-                if isinstance(error, XpraRuntimeError)
-                else "cannot prepare the local Xpra environment"
-            )
-            print(f"elsewindow: xpra_environment_unprepared: {detail}", file=sys.stderr)
-            return 1
-        print("Local Xpra Python environment is ready.")
-        return 0
+        return _diagnose()
     if args.ssh_alias is None and args.host is None:
         parser.error("provide either --ssh-alias or --host")
     try:

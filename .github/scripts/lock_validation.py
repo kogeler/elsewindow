@@ -5,9 +5,8 @@
 
 Standard-library only. ``uv lock --check`` proves that ``uv.lock`` is current;
 this helper proves the ownership contract around it: one exact runtime pin in
-``pyproject.toml``, lower-bounded maintainer groups, the exactly pinned and
-matched PyOpenGL pair with its build tools, only hashed PyPI artifacts in the
-lock including the accelerator source archive, and one hash-pinned uv.
+``pyproject.toml``, lower-bounded maintainer groups, only hashed PyPI artifacts
+in the lock, and one hash-pinned uv.
 """
 
 from __future__ import annotations
@@ -20,9 +19,7 @@ from typing import Any
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[2]
 PYPI_INDEX = "https://pypi.org/simple"
-GROUPS = ("quality", "test", "package", "standalone", "docs", "xpra", "xpra-build")
-XPRA_PAIR = frozenset({"pyopengl", "pyopengl-accelerate"})
-XPRA_BUILD = frozenset({"cython", "numpy", "setuptools"})
+GROUPS = ("quality", "test", "package", "docs")
 RUNTIME_PIN = re.compile(r"ssh-wrapper==([0-9][A-Za-z0-9.!+_-]*)")
 GROUP_REQUIREMENT = re.compile(
     r"([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[A-Za-z0-9._,-]+\])?(>=|==)([0-9][^\s,;]*)"
@@ -78,28 +75,18 @@ def project_contract(root: Path) -> tuple[str, dict[str, dict[str, str]]]:
         if not isinstance(requirements, list) or not requirements:
             raise LockError(f"dependency group {group} is empty")
         declared[group] = {}
-        # The Xpra pair is pinned exactly; every other group is lower-bounded.
-        operator = "==" if group == "xpra" else ">="
         for requirement in requirements:
             found = (
                 GROUP_REQUIREMENT.fullmatch(requirement)
                 if isinstance(requirement, str)
                 else None
             )
-            if found is None or found.group(2) != operator:
-                raise LockError(
-                    f"{group} requirement {requirement!r} must use one {operator}"
-                )
+            if found is None or found.group(2) != ">=":
+                raise LockError(f"{group} requirement {requirement!r} must use one >=")
             name = normalize_package(found.group(1))
             if name == "ssh-wrapper" or name in declared[group]:
                 raise LockError(f"{group} declares {name} more than once")
             declared[group][name] = found.group(3)
-    pair = declared["xpra"]
-    if set(pair) != XPRA_PAIR or len(set(pair.values())) != 1:
-        raise LockError("the xpra group must pin the matched PyOpenGL pair exactly")
-    if set(declared["xpra-build"]) != XPRA_BUILD:
-        raise LockError("the xpra-build group must hold Cython, NumPy, and setuptools")
-
     tool = document.get("tool")
     uv = tool.get("uv") if isinstance(tool, dict) else None
     if not isinstance(uv, dict) or uv.get("default-groups") != []:
@@ -127,7 +114,6 @@ def uv_lock(root: Path, runtime: str) -> dict[str, str]:
     if not isinstance(packages, list) or not packages:
         raise LockError("uv.lock contains no packages")
     versions: dict[str, str] = {}
-    sdists: set[str] = set()
     project: dict[str, Any] | None = None
     for package in packages:
         if not isinstance(package, dict) or not isinstance(package.get("name"), str):
@@ -152,7 +138,6 @@ def uv_lock(root: Path, runtime: str) -> dict[str, str]:
             _artifact_hash(artifact, package=name)
         if "sdist" in package:
             _artifact_hash(package["sdist"], package=name)
-            sdists.add(name)
         versions[name] = package["version"]
     if project is None:
         raise LockError("uv.lock does not contain this project")
@@ -165,10 +150,6 @@ def uv_lock(root: Path, runtime: str) -> dict[str, str]:
         raise LockError("uv.lock dependency groups differ from pyproject.toml")
     if versions.get("ssh-wrapper") != runtime:
         raise LockError("uv.lock must contain exactly the pinned ssh-wrapper")
-    # Hosts without an accelerator wheel, notably Linux arm64, build it from
-    # its verified source archive.
-    if "pyopengl-accelerate" not in sdists:
-        raise LockError("uv.lock must hash the PyOpenGL accelerator source archive")
     return versions
 
 
@@ -222,9 +203,6 @@ def validate(root: Path) -> dict[str, int]:
         for name in requirements:
             if name not in versions:
                 raise LockError(f"uv.lock does not contain {name} from {group}")
-    for name, version in declared["xpra"].items():
-        if versions[name] != version:
-            raise LockError(f"uv.lock differs from the exact {name} pin")
     uv_requirement(root)
     return {"uv.lock": len(versions), UV_REQUIREMENTS: 1}
 

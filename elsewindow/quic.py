@@ -4,9 +4,8 @@
 """Opt-in Xpra QUIC data plane: one policy for both hosts.
 
 The client imports this module, and the owned SSH channels ship the same source
-to the remote host as inert data. It uses only the standard library; only
-``create_material`` imports ``cryptography``, a dependency of the remote
-``python3-aioquic`` package, and it runs only on the remote host.
+to the remote host as inert data. It uses only the standard library, and
+``create_material`` runs the remote host's ``openssl``.
 """
 
 from __future__ import annotations
@@ -21,6 +20,7 @@ import os
 import re
 import socket
 import stat
+import subprocess
 import sys
 import time
 from collections.abc import Iterable, Iterator
@@ -51,7 +51,8 @@ SOCKET_CREATION_ERROR = 22
 PORTS_EXHAUSTED = 75
 # Outcomes a persistent service records when it ends before its listener is up.
 OUTCOMES = frozenset({"quic_ports_exhausted", "quic_listener_failed"})
-MINIMUM_AIOQUIC = (1, 2)
+OPENSSL = "/usr/bin/openssl"
+OPENSSL_TIMEOUT = 15.0
 SECRET_BYTES = 32
 # Seconds a pending one-time secret may exist: one QUIC handshake and
 # authentication. The owning remote process removes an older one.
@@ -60,6 +61,21 @@ ATTACH_WINDOW = 120.0
 # hosts reject the pinned certificate.
 CERTIFICATE_NOT_BEFORE = datetime.datetime(2000, 1, 1, tzinfo=datetime.UTC)
 CERTIFICATE_DAYS = 3650
+CERTIFICATE_TIME = "%Y%m%d%H%M%SZ"
+# The pinned certificate is its own and only trust anchor.
+CERTIFICATE_REQUEST = f"""\
+[req]
+prompt = no
+distinguished_name = name
+x509_extensions = extensions
+[name]
+CN = {SERVER_NAME}
+[extensions]
+subjectAltName = DNS:{SERVER_NAME}
+basicConstraints = critical, CA:TRUE, pathlen:0
+extendedKeyUsage = serverAuth
+subjectKeyIdentifier = hash
+"""
 MATERIAL_ROOT = "elsewindow-quic"
 CERTIFICATE_NAME = "cert.pem"
 KEY_NAME = "key.pem"
@@ -87,8 +103,6 @@ CLIENT_OPTION_NAMES = (
 # The environment of every Xpra process drops these: the reviewed transport is
 # one reliable stream with Xpra's defaults.
 XPRA_QUIC_VARIABLES = ("XPRA_QUIC_", "XPRA_MAX_DATAGRAM_FRAME_SIZE")
-# Run by the local Xpra environment's Python; prints the aioquic version.
-LOCAL_PROBE = "import aioquic, cryptography; print(aioquic.__version__)"
 # Xpra client exit statuses that end an attach before it is confirmed.
 CLIENT_FAILURES = {
     3: "quic_authentication_failed",
@@ -361,19 +375,7 @@ def unusable_binds(binds: Iterable[str]) -> list[str]:
 
 def host_facts(proc: Path = Path("/proc"), binds: Iterable[str] = ()) -> dict[str, Any]:
     """Report QUIC prerequisites, address facts, and unusable explicit binds."""
-    facts: dict[str, Any] = {"aioquic": None, "cryptography": False}
-    try:
-        import aioquic  # type: ignore[import-not-found, unused-ignore]
-
-        facts["aioquic"] = str(aioquic.__version__)
-    except (ImportError, AttributeError):
-        pass
-    try:
-        import cryptography  # type: ignore[import-not-found, unused-ignore]  # noqa: F401
-    except ImportError:
-        pass
-    else:
-        facts["cryptography"] = True
+    facts: dict[str, Any] = {"openssl": os.access(OPENSSL, os.X_OK)}
     try:
         interfaces = (proc / "net/if_inet6").read_text().strip()
     except OSError:
@@ -393,13 +395,6 @@ def host_facts(proc: Path = Path("/proc"), binds: Iterable[str] = ()) -> dict[st
         unusable=unusable_binds(binds),
     )
     return facts
-
-
-def aioquic_supported(version: str | None) -> bool:
-    if not version:
-        return False
-    parts = re.findall(r"\d+", version)[:2]
-    return len(parts) == 2 and tuple(int(part) for part in parts) >= MINIMUM_AIOQUIC
 
 
 def _write_private(path: Path, data: bytes) -> None:
@@ -465,19 +460,6 @@ def remove_material(directory: Path) -> None:
 
 def create_material(directory: Path) -> str:
     """Create one session's private key and pinned self-signed certificate."""
-    from cryptography import x509  # type: ignore[import-not-found, unused-ignore]
-    from cryptography.hazmat.primitives import (  # type: ignore[import-not-found, unused-ignore]
-        hashes,
-        serialization,
-    )
-    from cryptography.hazmat.primitives.asymmetric import (  # type: ignore[import-not-found, unused-ignore]
-        ec,
-    )
-    from cryptography.x509.oid import (  # type: ignore[import-not-found, unused-ignore]
-        ExtendedKeyUsageOID,
-        NameOID,
-    )
-
     root = directory.parent
     root.mkdir(mode=0o700, exist_ok=True)
     _owned_directory(root)
@@ -487,36 +469,48 @@ def create_material(directory: Path) -> str:
         remove_material(directory)
     directory.mkdir(mode=0o700)
     _owned_directory(directory)
-    key = ec.generate_private_key(ec.SECP256R1())
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, SERVER_NAME)])
     now = datetime.datetime.now(datetime.UTC)
-    certificate = (
-        x509.CertificateBuilder()
-        .subject_name(name)
-        .issuer_name(name)
-        .public_key(key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(CERTIFICATE_NOT_BEFORE)
-        .not_valid_after(now + datetime.timedelta(days=CERTIFICATE_DAYS))
-        .add_extension(x509.SubjectAlternativeName([x509.DNSName(SERVER_NAME)]), False)
-        # The pinned certificate is its own and only trust anchor.
-        .add_extension(x509.BasicConstraints(ca=True, path_length=0), True)
-        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), False)
-        .sign(key, hashes.SHA256())
-    )
-    _write_private(
-        directory / KEY_NAME,
-        key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.NoEncryption(),
-        ),
-    )
-    pem = certificate.public_bytes(serialization.Encoding.PEM)
-    _write_private(directory / CERTIFICATE_NAME, pem)
+    # openssl creates its files itself, so both exist with private modes first.
+    _write_private(directory / KEY_NAME, b"")
+    _write_private(directory / CERTIFICATE_NAME, b"")
+    try:
+        subprocess.run(
+            (
+                OPENSSL,
+                "req",
+                "-x509",
+                "-config",
+                "/dev/stdin",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:P-256",
+                "-noenc",
+                "-sha256",
+                "-not_before",
+                CERTIFICATE_NOT_BEFORE.strftime(CERTIFICATE_TIME),
+                "-not_after",
+                (now + datetime.timedelta(days=CERTIFICATE_DAYS)).strftime(
+                    CERTIFICATE_TIME
+                ),
+                "-keyout",
+                str(directory / KEY_NAME),
+                "-out",
+                str(directory / CERTIFICATE_NAME),
+            ),
+            input=CERTIFICATE_REQUEST.encode("ascii"),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=OPENSSL_TIMEOUT,
+            check=True,
+        )
+    except subprocess.SubprocessError:
+        remove_material(directory)
+        raise ValueError("openssl cannot create the QUIC certificate") from None
+    pem = read_certificate(directory)
     owner = os.getpid()
     _write_private(directory / OWNER_NAME, f"{owner} {process_start(owner)}\n".encode())
-    return certificate_sha256(pem.decode("ascii"))
+    return certificate_sha256(pem)
 
 
 def read_certificate(directory: Path) -> str:

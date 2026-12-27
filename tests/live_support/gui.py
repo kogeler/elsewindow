@@ -12,7 +12,12 @@ import json
 import shlex
 from pathlib import Path
 
-from elsewindow.session import XpraSession, build_xpra_command_argv
+from elsewindow.journal import XPRA_LOCATION
+from elsewindow.session import (
+    XpraSession,
+    build_xpra_command_argv,
+    owned_xpra_program,
+)
 
 from .xpra_target import OWNED_TITLE
 
@@ -106,10 +111,24 @@ async def focus_dialog(session: XpraSession, marker: str) -> bool:
     return state.get("dialog") is True and state.get("dialog_active") is True
 
 
+async def transport_backlog(session: XpraSession) -> str:
+    """Summarize the transport's public send state for a failure message."""
+    argv = build_xpra_command_argv(
+        "server", "info", XPRA_LOCATION, display=session._remote_display
+    )
+    _status, output, _stderr = await session._run_mux(owned_xpra_program(argv))
+    names = ("pending", "rtt", "congestion-window", "in-flight", "bitrate", "loss")
+    return "; ".join(
+        line
+        for line in output.decode(errors="replace").splitlines()
+        if ".connection." in line and any(name in line for name in names)
+    )[:1500]
+
+
 async def verify_gui_defaults(
-    session: XpraSession, marker: str, notifications: Path, *, windows: bool = True
+    session: XpraSession, marker: str, notifications: Path
 ) -> dict:
-    """Exercise ordinary GUI behaviour; ``windows`` adds the new-dialog steps."""
+    """Exercise ordinary GUI behaviour, including new dialog windows."""
 
     async def command(*argv: str) -> bytes:
         status, output, _stderr = await session._run_local(list(argv), 5)
@@ -127,9 +146,9 @@ async def verify_gui_defaults(
         diagnostics = ""
         if "notification" in description:
             argv = build_xpra_command_argv(
-                "server", "info", "xpra", display=session._remote_display
+                "server", "info", XPRA_LOCATION, display=session._remote_display
             )
-            _status, output, _stderr = await session._run_mux(shlex.join(argv))
+            _status, output, _stderr = await session._run_mux(owned_xpra_program(argv))
             selected = [
                 line
                 for line in output.decode(errors="replace").splitlines()
@@ -229,8 +248,6 @@ async def verify_gui_defaults(
         )
 
     await wait("a portal notification on the local desktop bus", portal_notified)
-    if not windows:
-        return state["bus"]
     await point("portal_dialog", click=True)
 
     async def portal_dialog_open() -> bool:
@@ -286,6 +303,36 @@ async def verify_gui_defaults(
         ]
 
     await wait("the selected remote file from the portal", portal_selected)
+
+    async def portal_dialog_gone() -> bool:
+        # The remote state is ahead of the picture: until the local window is
+        # unmapped, it still covers the button and would take the next click.
+        status, output, _stderr = await session._run_local(
+            [
+                "xdotool",
+                "search",
+                "--onlyvisible",
+                "--name",
+                "^" + OWNED_TITLE + " File Picker$",
+            ],
+            5,
+        )
+        return status == 1 and not output.split()
+
+    started = asyncio.get_running_loop().time()
+    try:
+        await wait("closing the portal file dialog locally", portal_dialog_gone)
+    except RuntimeError as error:
+        # Tell a late window from a lost one, and name the unsent data.
+        pending = await transport_backlog(session)
+        while asyncio.get_running_loop().time() - started < 60:
+            if await portal_dialog_gone():
+                elapsed = asyncio.get_running_loop().time() - started
+                raise RuntimeError(
+                    f"the local dialog closed only after {elapsed:.0f} s; {pending}"
+                ) from error
+            await asyncio.sleep(0.5)
+        raise RuntimeError(f"the local dialog never closed; {pending}") from error
     await command("xdotool", "windowfocus", "--sync", window)
     await point("dialog", click=True)
 

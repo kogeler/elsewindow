@@ -20,17 +20,23 @@ application's source tree.
   `quic.py` owns the opt-in QUIC data plane shared by both hosts: listener
   policy, TLS material, the one-time secret and the remote listener checks.
   `desktop.py` owns optional desktop prerequisites and foreground portal helpers.
-- `bin/elsewindow` is the repository launcher; `python -m elsewindow` and the
-  installed console command are the other supported entry routes.
-- `elsewindow/machine.py` selects the shared machine/user namespace for all
-  Make and repository-launcher venvs beneath `.venvs/`, and for default installed
-  Xpra environments. Keep its bootstrap standard-library-only, fail closed on
+- `bin/elsewindow` is the repository launcher. It starts only the standalone
+  executable that `make standalone` built from the current sources and refuses a
+  missing or stale one. `python -m elsewindow` and the installed console command
+  are the other supported entry routes.
+- `tools/build_standalone.py` builds that executable with `scie-jump` and a
+  python-build-standalone interpreter, the scheme of the Xpra fork.
+  `tools/standalone/inputs.toml` is the only owner of both pinned inputs, and
+  `tools/standalone/sitecustomize.py` runs in every process of the bundled
+  interpreter. Equal inputs must give equal bytes.
+- `tools/machine.py` selects the shared machine/user namespace for all
+  Make venvs beneath `.venvs/`. They serve development only. Keep its bootstrap standard-library-only, fail closed on
   invalid OS identity, and never reuse or remove another machine's environments.
-- `tools/install_xpra_release.py` is the standalone verified Xpra package
-  installer for Debian 13 and Ubuntu 26.04.
+- `tools/install_xpra_release.py` installs the fork's verified standalone Xpra
+  for the calling account on amd64 Debian 13 and Ubuntu 26.04.
 - `tools/prepare_xpra_images.py` prepares release-backed client and target
   images by immutable ID.
-- `XPRA_TEST_RELEASE` is the single pin of the `kogeler/xpra` package release
+- `XPRA_TEST_RELEASE` is the single pin of the `kogeler/xpra` standalone release
   used by `make xpra-images`, the live tests, and `make xpra-installer-test`;
   `tools/xpra_test_release.py` reads it. It never changes the installer's
   newest-release default for users. Move it only by the procedure in
@@ -59,8 +65,7 @@ application's source tree.
   release-worthy entries under `CHANGELOG.md` `## Unreleased`. Only deliberate
   release preparation advances the version and creates its dated section.
 - `uv.lock` is the only universal lock: it binds the runtime pin and the
-  `quality`, `test`, `package`, `standalone`, `docs`, `xpra`, and `xpra-build`
-  groups with hashes. Every Make environment syncs the runtime pin plus one
+  `quality`, `test`, `package`, and `docs` groups with hashes. Every Make environment syncs the runtime pin plus one
   maintainer group with `uv sync --locked --no-build --no-install-project`.
   Never hand-edit a lock.
 - `tools/uv/requirements.txt` is the only owner of the hash-pinned uv that Make
@@ -70,16 +75,6 @@ application's source tree.
   version authority: exactly one exact `ssh-wrapper` pin.
   `tools/runtime_dependency.py` reads its current pin for environment and
   artifact/live checks; do not copy that version into code, tests, or documentation.
-- The `xpra` group pins the separate local Xpra environment's matched
-  PyOpenGL pair exactly, and the `xpra-build` group owns only temporary
-  accelerator build tools. The installed product feeds both to pip on hosts
-  without uv, so `make xpra-requirements` exports them from `uv.lock` into
-  `elsewindow/requirements-xpra.txt` and `requirements-xpra-build.txt` on every
-  route that ships or prepares them. Never commit or hand-edit these exports.
-  Ship them in every artifact; never install these dependencies into the
-  Elsewindow runtime. A missing binary wheel may use the hash-verified
-  accelerator source archive without unpinned build isolation; remove the
-  builder packages before activating the runtime environment.
 - `tools/tree_policy.py`, `.github/scripts/workflow_policy.py`, and
   `.github/scripts/lock_validation.py` own the repository-boundary, workflow,
   and lock rules that `make check` enforces on the real tree.
@@ -99,11 +94,10 @@ explicit flag, then its alias, then the built-in default, which is a code
 constant documented in `doc/cli.md`. An alias is validated exactly like its
 flag and fails closed. A boolean flag has a negative form so the command line
 can override its alias, and a repeatable flag documents one list separator
-for its alias. Commands (`--help`, `--version`, `--diagnose`,
-`--prepare-xpra`) and the application argv are not parameters and have no
+for its alias. Commands (`--help`, `--version`, `--diagnose`)
+and the application argv are not parameters and have no
 alias. A variable that Elsewindow sets for its own processes never uses an
-alias name; only the repository launcher supplies its checkout's Xpra
-environment as `ELSEWINDOW_XPRA_VENV`, and only when that alias is unset.
+alias name.
 `elsewindow/cli.py` `parse_arguments` is the only reader of aliases. Add a
 flag, its alias, its default, and its `doc/cli.md` entry in one change. The
 standalone Xpra installer takes command-line flags only and has no environment
@@ -164,15 +158,17 @@ aliases.
 - Do not duplicate YAML option or numeric values in Python or tests. Route all
   applicable Xpra version, information, and detach commands through the shared
   YAML command assembler.
-- Keep package installation separate from startup. Launchers never modify
-  system packages and replace inherited `PYTHONPATH` so owned source and the
-  prepared PyPI dependency cannot be shadowed.
-- `make runtime-venv` prepares both the isolated Elsewindow environment and a
-  separate system-Python Xpra venv. Installed and standalone commands expose
-  explicit `--prepare-xpra` setup. Startup only revalidates the current lock,
-  interpreter and installed bytes; all local Xpra commands use its owned
-  launcher. Never leak PyInstaller's private libraries into system tools.
-- Import `ssh_wrapper` only from the prepared environment. Do not vendor it,
+- Keep installation separate from startup. Launchers never modify system
+  packages, download, or build anything.
+- Run Xpra only as the fork's standalone executable at exactly
+  `~/.local/bin/xpra` of the local and of the remote account. Never search `PATH`
+  for it, fall back to a system Xpra, or build a Python environment for it. The
+  remote helper resolves the location in its own account. Import nothing from
+  the executable's Python and never pass `PYTHONHOME`, `PYTHONPATH`, or the
+  launcher's `SCIE*` variables of Elsewindow's own executable to a child.
+- No runtime route uses a venv. The desktop, notification, and supervisor
+  helpers alone run on the system Python of their host.
+- Import `ssh_wrapper` only from the locked PyPI wheel. Do not vendor it,
   add another import path, or build a replacement wheel here.
 - Treat the maintained Xpra fork release and its live matrices as the authority
   for codec, rendering, application, and downstream-patch correctness. This
@@ -182,20 +178,21 @@ aliases.
 ## Installer and container contracts
 
 - The Xpra installer rejects unsupported operating systems, releases, and
-  architectures before network access. Existing Xpra inventory requires an
-  exact interactive `y` or `yes`, read from `/dev/tty` when available.
-- Non-root installation invokes `/usr/bin/sudo`, copies validated inputs into
-  a root-owned mode-`0700` stage, revalidates immutable copies and inventory,
-  and purges only the confirmed set immediately before the APT transaction.
-- Package selection is the symmetric consumed dependency closure. Validate the
-  native libva encoder and decoder, libyuv, GTK OpenGL, common/server modules,
-  X11 bindings, and Ubuntu Wayland modules exactly once across that selected
-  DEB set, never in one named package, so a release may move a file between
-  selected packages. Install exact local DEBs with `libva-drm2`,
-  `python3-opengl`, `python3-venv`, `dbus-daemon`, `python3-dbus`, `python3-gi`,
-  `xdg-desktop-portal`, `xdg-desktop-portal-gtk`, and `python3-aioquic` through
-  APT. Never use
-  `dpkg -i`, `autoremove`, or an added Xpra APT source.
+  architectures before network access. An existing Xpra package inventory or
+  executable requires an exact interactive `y` or `yes`, read from `/dev/tty` when available.
+- The installer runs as the account that uses Xpra, refuses to run under `sudo`,
+  and calls `/usr/bin/sudo` itself only for APT. It verifies the executable
+  against the GitHub digest, `SHA256SUMS`, and the build manifest, rechecks the
+  confirmed inventory immediately before the first change, purges only the
+  confirmed Xpra packages, and replaces the executable atomically.
+- `REQUIRED_APT_PACKAGES` is one symmetric list for both roles and
+  distributions: what the fork's `standalone.md` requires, its optional packages
+  for features Elsewindow uses, and the desktop helpers' packages. Compare it
+  with that document at every pin move. Refuse an APT plan that removes any other
+  package. Never use `dpkg -i`, `autoremove`, or an added APT source.
+- arm64 code is commented out, not deleted, until the Xpra fork publishes arm64
+  standalone builds. Restore every such comment in one change and test that
+  architecture on its own.
 - Every project-owned Podman transfer uses the bounded payload pipe. Do not add
   bind mounts, named data volumes, or `podman cp`.
 - Every rootless runtime container that consumes subordinate IDs declares a
@@ -206,6 +203,8 @@ aliases.
   sufficient; do not restore the legacy GID 65534 or widen the namespace.
 - The live harness has one automatic route using both immutable release-backed
   images, the production profile assembler, and a newly generated Ed25519 key.
+  Both products are only standalone executables there: the harness streams the
+  built Elsewindow in and runs the driver on its unpacked interpreter.
   Its same systemd-backed target covers ordinary cleanup and persistent
   linger consent, disconnect/resume identity, and application-exit cleanup.
   An operator-shaped persistent case resumes a lightweight probe of Zed's
@@ -309,7 +308,7 @@ commit, derive normalization from commit metadata, or persist a successful
 gate result as authority for a later run. Dependency environments may cache
 installed tools only when their complete current lock is revalidated before
 use. Dependabot uses the native `uv` ecosystem for the whole universal graph,
-including transitive packages and both Xpra groups, and a `pip` ecosystem for
+including transitive packages, and a `pip` ecosystem for
 the hash-pinned uv, with at most one open version update per ecosystem, a
 seven-day cooldown, and one grouped security update. The coordinated
 `ssh-wrapper` pin stays manual.
@@ -330,7 +329,7 @@ make live-test
 `make check` includes `make lock-check`, which proves `uv.lock` current
 without rewriting it. `make ci` adds the vulnerability audit and CPython 3.13
 compatibility from the same lock. Run
-`make runtime-venv` before the repository launcher. Run destructive installer
+`make standalone` before the repository launcher. Run destructive installer
 acceptance only through `make xpra-installer-test`; it uses disposable
 containers and never changes host package inventory.
 

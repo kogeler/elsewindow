@@ -14,12 +14,13 @@ from typing import Any
 
 from elsewindow.quic import TRANSPORTS
 from elsewindow.session import build_xpra_command_argv
-from tools.install_xpra_release import REQUIRED_XPRA_PACKAGES
 
 from .connection import target_log
 from .journal import start_client_journal, verify_journals
 from .process import (
-    CLIENT_XPRA_VENV,
+    CLIENT_ELSEWINDOW_TREE,
+    CLIENT_HOME,
+    CLIENT_XPRA,
     LIVE_DRIVER,
     LIVE_EVIDENCE_PREFIX,
     QUIC_BUSY_PORTS,
@@ -34,11 +35,13 @@ from .xpra_target import (
     ABRUPT_MARKER,
     AGENT_CASE,
     AGENT_MARKER,
+    FIXTURE_HOME,
     OWNED_MARKER,
     PERSISTENT_CONNECTIONS,
     PERSISTENT_MARKER,
     QUIC_CASE,
     QUIC_MARKER,
+    TARGET_XPRA,
     install_xpra_fixture,
     owned_state_absent,
     start_unrelated_resources,
@@ -87,11 +90,10 @@ def _verify_xpra_install(
     podman_exec(
         resources,
         container,
-        "test",
-        "!",
-        "-e",
-        "/etc/apt/sources.list.d/xpra.sources",
-        purpose=f"checking the {role} Xpra repository isolation",
+        "sh",
+        "-ceu",
+        "! dpkg-query --show 'xpra*' 2>/dev/null; ! command -v xpra",
+        purpose=f"checking that the {role} has no other Xpra",
     )
     try:
         descriptor = json.loads(
@@ -105,13 +107,11 @@ def _verify_xpra_install(
         )
         release = descriptor["release"]
         version = release["version"]
-        packages = descriptor["installed_packages"]
     except (KeyError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise LiveFailure(f"the {role} Xpra release descriptor is invalid") from error
     if (
-        descriptor.get("schema") != 1
+        descriptor.get("schema") != 2
         or descriptor.get("distro") != distro
-        or packages != list(REQUIRED_XPRA_PACKAGES)
         or not isinstance(release, dict)
         or not isinstance(release.get("release_id"), int)
         or not isinstance(release.get("commit"), str)
@@ -120,29 +120,28 @@ def _verify_xpra_install(
         or not version
     ):
         raise LiveFailure(f"the {role} Xpra release descriptor differs")
-    versions = {
-        podman_exec(
-            resources,
-            container,
-            "dpkg-query",
-            "-W",
-            "-f=${Version}",
-            package,
-            purpose=f"reading the {role} {package} package version",
-        ).decode()
-        for package in REQUIRED_XPRA_PACKAGES
-    }
-    if versions != {version}:
-        raise LiveFailure(f"the {role} Xpra package set is not version-consistent")
+    executable = CLIENT_XPRA if role == "client" else TARGET_XPRA
+    digest = podman_exec(
+        resources,
+        container,
+        "sha256sum",
+        executable,
+        purpose=f"reading the {role} Xpra executable digest",
+    ).split()[0]
+    if digest.decode() != descriptor["asset"]["sha256"]:
+        raise LiveFailure(f"the {role} Xpra executable differs from its release")
     canonical_role = "server" if role == "target" else "client"
+    command = build_xpra_command_argv(canonical_role, "version", executable)
     podman_exec(
         resources,
         container,
-        *build_xpra_command_argv(
-            canonical_role,
-            "version",
-            f"{CLIENT_XPRA_VENV}/bin/xpra" if role == "client" else "xpra",
+        # The account's own unpacked release answers, never root's.
+        *(
+            ()
+            if role == "client"
+            else ("runuser", "-u", "xpra-test", "--", "env", f"HOME={FIXTURE_HOME}")
         ),
+        *command,
         purpose=f"running the canonical {role} Xpra version command",
     )
     return release
@@ -209,11 +208,11 @@ def client_driver_command(client: str, name: str) -> tuple[list[str], dict[str, 
             "--env",
             f"XDG_RUNTIME_DIR={CLIENT_RUNTIME}",
             "--env",
-            "ELSEWINDOW_LIVE_INSTALLED_ROOT=/home/box/.local",
+            f"ELSEWINDOW_LIVE_INSTALLED_ROOT={CLIENT_HOME}/.cache/elsewindow",
             client,
             "/usr/bin/dbus-run-session",
             "--",
-            "/usr/local/bin/python",
+            f"{CLIENT_ELSEWINDOW_TREE}/python/bin/python3.14",
             "/work/src/tests/live_xpra_e2e.py",
             "--case",
             case,
@@ -223,8 +222,6 @@ def client_driver_command(client: str, name: str) -> tuple[list[str], dict[str, 
             "/usr/bin/ssh",
             "--false-path",
             "/usr/bin/false",
-            "--xpra-path",
-            "/usr/bin/xpra",
             "--target-ssh-port",
             "22",
             "--verify-local-window",
@@ -505,9 +502,9 @@ def run_xpra_matrix(
         client,
         "env",
         f"DISPLAY={CLIENT_DISPLAY}",
-        f"{CLIENT_XPRA_VENV}/bin/xpra",
+        CLIENT_XPRA,
         "opengl",
-        purpose="checking the prepared Xpra client's public OpenGL properties",
+        purpose="checking the standalone Xpra client's public OpenGL properties",
     ).decode()
     properties = dict(
         line.split("=", 1) for line in graphics.splitlines() if "=" in line
@@ -518,10 +515,10 @@ def run_xpra_matrix(
         or properties.get("accelerate") != properties.get("pyopengl")
     ):
         raise LiveFailure(
-            "the prepared Xpra client did not load its matched OpenGL accelerator"
+            "the standalone Xpra client did not load its matched OpenGL accelerator"
         )
     print(
-        "live: prepared Xpra client reports matched PyOpenGL and zerocopy=True",
+        "live: standalone Xpra client reports matched PyOpenGL and zerocopy=True",
         file=sys.stderr,
     )
     cases = resumed_cases(from_case)

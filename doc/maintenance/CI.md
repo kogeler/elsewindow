@@ -20,8 +20,8 @@ follow a redirect with credentials, and refuse any repository other than
 |---|---|---|
 | CI quality | `make doctor`, `make check` | `Makefile`, `tools/tree_policy.py`, `workflow_policy.py` |
 | CI compatibility | `make test` | `Makefile` |
-| CI distributions | `make github-runner-packages`, `make package reproducibility smoke-wheel smoke-sdist` | `tools/` |
-| CI standalone (amd64, arm64) | `make github-runner-packages`, `make standalone smoke-standalone` | `tools/*standalone*.py` |
+| CI distributions | `make package reproducibility smoke-wheel smoke-sdist` | `tools/` |
+| CI standalone (amd64) | `make standalone smoke-standalone` | `tools/*standalone*.py` |
 | CI audit, scheduled audit | `make audit` | `dependency_audit.py` |
 | CI version | `make github-version-check` | `github_workflows.py version-gate` |
 | CI installer | `make xpra-installer-test` | `tests/xpra_installer_acceptance.py` |
@@ -32,11 +32,6 @@ follow a redirect with credentials, and refuse any repository other than
 | PR changelog body | `make github-pr-body` | `pr_body.py sync` |
 | Pages build | `make docs-audit` | `tools/audit_docs_site.py` |
 
-`make github-runner-packages` is the only target that installs system
-packages: the graphics and accelerator source-build prerequisites of the
-distribution and standalone smoke on a fresh hosted runner. It refuses to run
-anywhere but a GitHub-hosted runner.
-
 [`ci.yml`](../../.github/workflows/ci.yml) owns these independent gates:
 
 - quality, strict typing, policy, lock, documentation-link, deterministic
@@ -44,8 +39,8 @@ anywhere but a GitHub-hosted runner.
 - the full unit/policy suite on CPython 3.13 and 3.14;
 - normalized wheel/sdist build, two-tree reproducibility, clean installation,
   resources, console, and installed typing;
-- native one-file builds and smoke on the official `ubuntu-26.04` amd64 and
-  `ubuntu-26.04-arm` arm64 runners;
+- native one-file build and smoke on the official `ubuntu-26.04` amd64 runner;
+  the arm64 job is commented out until the Xpra fork publishes arm64 builds;
 - exact-lock audit and pull-request dependency review; a pull request fails
   the audit only on findings its base does not already have, so a newly
   published advisory cannot block every pull request, including the updates
@@ -57,7 +52,7 @@ anywhere but a GitHub-hosted runner.
   ordinary maintenance changes that retain an already published current
   version while `Unreleased` notes accumulate;
 - Debian 13 and Ubuntu 26.04 installer acceptance using only the
-  maintained-fork package release pinned in `XPRA_TEST_RELEASE` and the job-scoped
+  maintained-fork standalone release pinned in `XPRA_TEST_RELEASE` and the job-scoped
   read token for rate-isolated API access inside its disposable guests;
 - one release-backed SSH/Xpra lifecycle gate using a clean-installed wheel.
 

@@ -14,49 +14,42 @@ secret are delivered through that same SSH connection.
 
 ## Install And Run
 
-The Python distribution requires Linux, CPython 3.13 or 3.14, OpenSSH,
-`false`, a local graphical session, and compatible Xpra packages on both
-systems. [Optional desktop features](doc/cli.md#optional-desktop-features)
+Elsewindow runs on Linux with OpenSSH, `false`, and a local graphical session.
+Both hosts need the [maintained Xpra build](#installing-the-maintained-xpra-build)
+in `~/.local/bin/xpra`; the remote host also needs a system Python 3.
+[Optional desktop features](doc/cli.md#optional-desktop-features)
 have separate system prerequisites: missing support produces a warning and
 disables only that feature for the session. Startup never installs packages.
-Install the latest published release with pip or pipx:
+
+Take the [standalone executable](#standalone-linux-executable), or install the
+latest published Python release (CPython 3.13 or 3.14) with pip or pipx:
 
 ```bash
 python3.14 -m pip install elsewindow
 # or: pipx install elsewindow
-elsewindow --prepare-xpra
+elsewindow --diagnose
 elsewindow --ssh-alias agents-a -- xterm
 ```
 
 The version prepared by this source tree is recorded only in [`.version`](.version).
 
-Check packaged versions, profile digests, Linux support, and local commands
-without opening a connection:
-
-```bash
-elsewindow --diagnose
-```
+`--diagnose` checks packaged versions, profile digests, local commands, and that
+the installed Xpra starts, without opening a connection.
 
 The published distribution resolves the exact reviewed
 [`ssh-wrapper`](https://pypi.org/project/ssh-wrapper/) release pinned only in
 [`pyproject.toml`](pyproject.toml) and locked with hashes in
 [`uv.lock`](uv.lock).
-For a source checkout, prepare the hash-locked runtime and use the repository
+For a source checkout, build the standalone executable and use the repository
 launcher from any working directory:
 
 ```bash
-make runtime-venv
+make standalone
 ./bin/elsewindow --help
 ```
 
-This one make target prepares the isolated Elsewindow runtime and a separate
-system-Python venv for local Xpra. The latter keeps GTK and native Xpra modules
-in their system packages while installing a hash-locked matching PyOpenGL and
-accelerator pair. Session startup never invokes pip or changes system packages.
-Both environments are selected automatically beneath `.venvs/<machine-user-key>/`,
-so each machine prepares its own Python and native additions in a shared checkout.
-See [checkout setup](doc/getting-started.md#prepare-a-source-checkout) for migration
-and system-command behavior.
+The launcher starts only that build and refuses one that no longer matches the
+checkout's sources. No Python environment is needed at run time.
 
 Use a direct authority when an OpenSSH alias is not appropriate:
 
@@ -79,13 +72,18 @@ trust boundaries.
 
 ## Installing The Maintained Xpra Build
 
-[`tools/install_xpra_release.py`](tools/install_xpra_release.py) is a standalone
-standard-library installer for Debian 13 and Ubuntu 26.04. It resolves the
-newest canonical package release from `kogeler/xpra:develop`, verifies archive
-and DEB contents before mutation, prints the exact installed Xpra inventory,
-and requires interactive confirmation before purging that inventory. It uses
-APT for the validated local packages and dependencies. Pass
-`--release NAME` (a release name or exact tag) to install a specific canonical
+[`tools/install_xpra_release.py`](tools/install_xpra_release.py) is a
+standard-library installer for amd64 Debian 13 and Ubuntu 26.04. Run it on both
+hosts as the account that uses Xpra. It resolves the newest canonical standalone
+release from `kogeler/xpra:develop`, verifies the executable against every
+record of that release, installs the native libraries with APT, and puts the
+executable at `~/.local/bin/xpra`. That one file holds Python, Xpra, and all of
+its Python packages; nothing from the system Python is used. Elsewindow always
+looks there, so `PATH` does not matter.
+
+If Xpra system packages or an earlier executable exist, the installer lists them
+and requires interactive confirmation before it replaces them. Pass
+`--release NAME` (a version or exact tag) to install a specific canonical
 release instead of the newest one; with a streamed script use
 `/usr/bin/python3 - --release NAME`.
 
@@ -106,24 +104,26 @@ treated as available before then:
 ( set -o pipefail; curl --proto '=https' --tlsv1.2 -fsSL 'https://raw.githubusercontent.com/kogeler/elsewindow/main/tools/install_xpra_release.py' | /usr/bin/python3 - )
 ```
 
-Do not prefix the pipeline or Python process with `sudo`. When privilege is
-needed, the reviewed script reads purge confirmation from the controlling
-terminal and invokes `/usr/bin/sudo` itself only for its root-owned staging and
-APT transaction.
+Do not prefix the pipeline or Python process with `sudo`: the executable belongs
+to the calling account. The script reads its confirmation from the controlling
+terminal and invokes `/usr/bin/sudo` itself only for APT.
 
-## Standalone Linux Executables
+## Standalone Linux Executable
 
-After the first release, GitHub Releases provide `elsewindow-linux-amd64` and
-`elsewindow-linux-arm64`. These native one-file ELF executables bundle
-Elsewindow, CPython, `ssh-wrapper`, version metadata, and the reviewed YAML
-profiles, and the local Xpra setup code and dependency lock. They do not bundle
-OpenSSH, Xpra, Podman, GPU drivers, VA-API, or
-distribution packages. Verify the release's `SHA256SUMS.txt`, make the selected
-file executable, run `./elsewindow-linux-amd64 --prepare-xpra`, then
-`./elsewindow-linux-amd64 --diagnose` (or the arm64 equivalents) before starting
-a session. Preparation uses the system Xpra Python, not the bundled interpreter,
-and needs neither a checkout nor GNU Make. See the
-[setup reference](doc/cli.md#prepare-xpra) for prerequisites and storage.
+GitHub Releases provide `elsewindow-linux-amd64`, one file with Elsewindow,
+CPython, `ssh-wrapper`, version metadata, and the reviewed YAML profiles. It
+does not hold OpenSSH, Xpra, GPU drivers, VA-API, or distribution packages.
+Verify the release's `SHA256SUMS.txt`, make the file executable, and start it
+from any place:
+
+```bash
+chmod 0755 ./elsewindow-linux-amd64
+./elsewindow-linux-amd64 --diagnose
+```
+
+The first start unpacks it once into `~/.cache/elsewindow/`; later starts run
+from there, and a new version removes the old one when no session uses it.
+There is no arm64 executable until the Xpra fork publishes arm64 builds.
 
 ## Documentation
 

@@ -23,13 +23,12 @@ The release inventory is exact:
 | Destination | Artifacts |
 |---|---|
 | PyPI | wheel and sdist only |
-| GitHub Release | the same wheel and sdist bytes, both Linux executables, `SHA256SUMS.txt` |
+| GitHub Release | the same wheel and sdist bytes, the Linux amd64 executable, `SHA256SUMS.txt` |
 
 Reusable CI builds every byte once. Publication jobs only download those
 verified artifacts; they never rebuild. Equivalent clean source trees must
-produce byte-identical normalized wheel and sdist bytes. Each native
-PyInstaller build instead carries checked provenance because the tool does not
-promise a portable byte-reproducible one-file executable.
+produce byte-identical normalized wheel, sdist and executable bytes. The
+executable also carries checked provenance of its pinned inputs.
 
 On every direct `main` push, the state job (`make github-release-state`) first
 inspects PyPI and GitHub independently. Release need is determined by that external state, never merely

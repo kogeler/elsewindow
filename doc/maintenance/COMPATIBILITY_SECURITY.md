@@ -2,13 +2,14 @@
 
 Linux on CPython 3.13 and 3.14 is the complete Python compatibility claim.
 The wheel is `py3-none-any`, but its metadata deliberately rejects earlier and
-later interpreters and declares no Windows or macOS support. Standalone
-artifacts are native 64-bit Linux ELF files named only
-`elsewindow-linux-amd64` and `elsewindow-linux-arm64`.
+later interpreters and declares no Windows or macOS support. The
+standalone artifact is a native 64-bit Linux ELF file named only
+`elsewindow-linux-amd64`; arm64 is disabled until the Xpra fork supports it.
 
 CI runs the complete suite on both Python minors. The compatibility container
-also resolves and installs the Python 3.13 graph from hashes. Native standalone
-jobs resolve the reviewed PyInstaller graph on each supported architecture.
+also resolves and installs the Python 3.13 graph from hashes. The
+standalone job uses the interpreter and launcher pinned in
+[`inputs.toml`](../../tools/standalone/inputs.toml).
 
 Governance and live containers run rootless with bounded automatic user
 namespaces, private namespaces, reduced capabilities, read-only filesystems

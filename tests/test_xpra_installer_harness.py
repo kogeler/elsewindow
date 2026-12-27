@@ -1,52 +1,37 @@
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from tests import xpra_installer_acceptance as acceptance
+from tests.test_xpra_release import parsed_release
 from tools import install_xpra_release as installer
 
 
-def test_acceptance_uses_only_the_pinned_release_without_history_input() -> None:
-    source = (acceptance.ROOT / "tests/xpra_installer_acceptance.py").read_text(
-        encoding="utf-8"
-    )
-
-    assert acceptance.BUILD_INPUTS == (
-        acceptance.CONTAINERFILE,
-        acceptance.INSTALLER,
-    )
-    assert source.count("installer.resolve_latest_release(") == 1
-    assert source.count("release_name=pinned_release_name()") == 1
+def test_acceptance_streams_the_installer_with_the_exact_release() -> None:
     command = acceptance.interactive_installer_command("guest", "7.0-r1-1")
     assert command[-1].endswith("/usr/bin/python3 - --release 7.0-r1-1")
-    for forbidden in ("older", "predecessor", "verify_release_is_current"):
-        assert forbidden not in source.casefold()
+    with pytest.raises(installer.ReleaseError):
+        acceptance.interactive_installer_command("guest", "../x")
 
 
-def test_pre_purge_inventory_accepts_native_dpkg_spellings() -> None:
-    inventory = [
-        f"{package}:amd64" if index % 2 else package
-        for index, package in enumerate(installer.REQUIRED_XPRA_PACKAGES)
-    ]
-
-    acceptance.require_pre_purge(inventory, "fixture")
-
-
-@pytest.mark.parametrize(
-    "inventory",
-    (
-        [*installer.REQUIRED_XPRA_PACKAGES, "xpra-extra"],
-        [*installer.REQUIRED_XPRA_PACKAGES[:-1]],
-        [
-            *installer.REQUIRED_XPRA_PACKAGES[:-1],
-            f"{installer.REQUIRED_XPRA_PACKAGES[-1]}:arm64",
-        ],
-        [
-            *installer.REQUIRED_XPRA_PACKAGES[:-1],
-            installer.REQUIRED_XPRA_PACKAGES[0],
-        ],
-    ),
-)
-def test_pre_purge_inventory_rejects_non_exact_set(inventory: list[str]) -> None:
-    with pytest.raises(acceptance.AcceptanceError):
-        acceptance.require_pre_purge(inventory, "fixture")
+def test_acceptance_binds_the_result_to_the_release_and_account() -> None:
+    release = parsed_release()
+    asset = release.executable("debian-13")
+    result: dict[str, Any] = {
+        "asset_id": asset.asset_id,
+        "asset_name": asset.name,
+        "asset_sha256": asset.sha256,
+        "commit": release.commit,
+        "distro": "debian-13",
+        "executable": acceptance.EXECUTABLE,
+        "purged_packages": [],
+        "release_id": release.release_id,
+        "tag": release.tag,
+        "version": release.version,
+    }
+    acceptance.expected_result(result, release, "debian-13")
+    for name in result:
+        with pytest.raises(acceptance.AcceptanceError, match="differs"):
+            acceptance.expected_result(result | {name: "other"}, release, "debian-13")

@@ -21,11 +21,9 @@ container acceptance target from [Development](development.md). Changes to
 Xpra arguments require a fresh comparison with both canonical fork YAML files
 and tests of the complete assembled argv.
 
-The exact runtime pin, the lower-bounded maintainer dependency groups, and
-the `xpra` and `xpra-build` groups belong in
-[`pyproject.toml`](../pyproject.toml). Run `make lock` and review the `uv.lock`
-diff after changing a dependency. Do not hand-edit the lock or the Xpra hash
-locks that `make xpra-requirements` exports from it.
+The exact runtime pin and the lower-bounded maintainer dependency groups
+belong in [`pyproject.toml`](../pyproject.toml). Run `make lock` and review the `uv.lock`
+diff after changing a dependency. Do not hand-edit the lock.
 
 Tests exercise code: public functions, command lines, and Make targets, with
 fixtures. A test never asserts the literal text, values, counts, or inventory

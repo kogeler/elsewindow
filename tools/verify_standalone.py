@@ -14,12 +14,16 @@ import sys
 from pathlib import Path
 
 if __package__:
-    from .build_standalone import _source_digest
+    from .build_standalone import source_digest
 else:
-    from build_standalone import _source_digest
+    from build_standalone import source_digest
 
 ROOT = Path(__file__).resolve().parents[1]
-ELF_MACHINES = {"amd64": 62, "arm64": 183}
+ELF_MACHINES = {
+    "amd64": 62,
+    # arm64: disabled until the Xpra fork publishes arm64 standalone builds.
+    # "arm64": 183,
+}
 
 
 class StandaloneError(ValueError):
@@ -61,7 +65,7 @@ def verify(
         "artifact",
         "architecture",
         "python",
-        "pyinstaller",
+        "scie_jump",
         "source_date_epoch",
         "source_sha256",
         "lock_sha256",
@@ -73,20 +77,20 @@ def verify(
         "sha256": hashlib.sha256(data).hexdigest(),
         "size": len(data),
     }
-    if document["schema"] != 2 or document["artifact"] != expected_artifact:
+    if document["schema"] != 3 or document["artifact"] != expected_artifact:
         raise StandaloneError("standalone provenance artifact differs")
     if (
         document["architecture"] != architecture
         or document["source_date_epoch"] != epoch
     ):
         raise StandaloneError("standalone provenance target differs")
-    if document["source_sha256"] != _source_digest(root):
+    if document["source_sha256"] != source_digest(root):
         raise StandaloneError("standalone provenance source digest differs")
     lock_digest = hashlib.sha256((root / "uv.lock").read_bytes()).hexdigest()
     if document["lock_sha256"] != lock_digest:
         raise StandaloneError("standalone provenance lock digest differs")
     if not isinstance(document["python"], str) or not isinstance(
-        document["pyinstaller"], str
+        document["scie_jump"], str
     ):
         raise StandaloneError("standalone tool provenance differs")
 
@@ -95,7 +99,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifact", type=Path)
     parser.add_argument("--provenance", type=Path, required=True)
-    parser.add_argument("--architecture", choices=("amd64", "arm64"), required=True)
+    parser.add_argument("--architecture", choices=tuple(ELF_MACHINES), required=True)
     parser.add_argument("--epoch", type=int, required=True)
     parser.add_argument("--root", type=Path, default=ROOT)
     arguments = parser.parse_args()

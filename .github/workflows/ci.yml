@@ -31,7 +31,7 @@ concurrency:
 # A trigger, not a build system: every step is a pinned action or one make
 # target, and the logic behind those targets is tested project code
 # (Makefile, make/github.mk, .github/scripts/). Python packages come only from
-# uv.lock and the two packaged Xpra hash locks; Make installs the hash-pinned
+# uv.lock; Make installs the hash-pinned
 # uv itself.
 jobs:
   quality:
@@ -87,8 +87,6 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
-      - name: Prepare system Python graphics prerequisites
-        run: make github-runner-packages
       - name: Build once and smoke both Python distributions
         run: make package reproducibility smoke-wheel smoke-sdist SYSTEM_PYTHON=python
       - name: Preserve exact Python release candidates
@@ -115,8 +113,9 @@ jobs:
         include:
           - architecture: amd64
             runner: ubuntu-26.04
-          - architecture: arm64
-            runner: ubuntu-26.04-arm
+          # arm64: disabled until the Xpra fork publishes arm64 standalone builds.
+          # - architecture: arm64
+          #   runner: ubuntu-26.04-arm
     steps:
       - name: Check out exact source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -126,8 +125,6 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
-      - name: Prepare system Python graphics prerequisites
-        run: make github-runner-packages
       - name: Build and smoke the native executable
         run: make standalone smoke-standalone SYSTEM_PYTHON=python
       - name: Preserve exact standalone release candidate

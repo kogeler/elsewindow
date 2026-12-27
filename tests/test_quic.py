@@ -146,15 +146,6 @@ def test_connect_host_from_ssh_configuration(output: str, expected: str | None) 
     assert quic.connect_host(output) == expected
 
 
-def test_aioquic_version_policy() -> None:
-    assert quic.aioquic_supported("1.2.0")
-    assert quic.aioquic_supported("1.9.3")
-    assert quic.aioquic_supported("2.0")
-    assert not quic.aioquic_supported("1.1.0")
-    assert not quic.aioquic_supported("")
-    assert not quic.aioquic_supported(None)
-
-
 @pytest.fixture
 def runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     directory = tmp_path / "runtime"
@@ -324,8 +315,7 @@ def test_kernel_socket_tables_report_owned_listeners_and_busy_ports(
     assert facts["bindv6only"] is True
     assert facts["runtime"] == str(runtime)
     assert facts["busy"] == sorted({0x3908, 0x3909, 0x390A, 0x35})
-    assert facts["cryptography"] is True
-    assert quic.aioquic_supported(facts["aioquic"])
+    assert facts["openssl"] is True
     (proc / "net/if_inet6").write_text("")
     assert quic.host_facts(proc)["ipv6"] is False
 
