@@ -25,3 +25,15 @@ jobs:
           python-version: "3.14"
       - name: Enforce reviewed advisory exceptions
         run: make audit SYSTEM_PYTHON=python
+
+  standalone-inputs:
+    name: Scheduled standalone inputs check
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out exact source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the pinned inputs with their newest releases
+        run: make standalone-outdated

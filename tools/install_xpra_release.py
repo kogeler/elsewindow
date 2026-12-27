@@ -114,6 +114,9 @@ REQUIRED_APT_PACKAGES: Final = (
     # Notification presentation on the client.
     "gir1.2-ayatanaappindicator3-0.1",
     "gir1.2-notify-0.7",
+    # The user manager and its bus, which run persistent sessions.
+    "dbus-user-session",
+    "libpam-systemd",
     # Elsewindow's own notification bus and portal helpers on the system Python.
     "dbus-daemon",
     "python3-dbus",

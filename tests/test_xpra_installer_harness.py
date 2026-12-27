@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -37,3 +38,15 @@ def test_acceptance_binds_the_result_to_the_release_and_account() -> None:
             acceptance.expected_result(result | {name: "other"}, release, "debian-13")
     migrated = result | {"purged_packages": ["xpra"]}
     acceptance.expected_result(migrated, release, "debian-13", ("xpra",))
+
+
+def test_acceptance_uses_only_one_digest_pinned_base(tmp_path: Path) -> None:
+    containerfile = tmp_path / "Containerfile"
+    pinned = f"docker.io/library/debian:13@sha256:{'a' * 64}"
+    containerfile.write_text(f"FROM {pinned} AS client\n", encoding="utf-8")
+    assert acceptance.base_image(containerfile, "debian-13") == pinned
+    with pytest.raises(acceptance.AcceptanceError, match="no single pinned"):
+        acceptance.base_image(containerfile, "ubuntu-26.04")
+    containerfile.write_text("FROM docker.io/library/debian:13\n", encoding="utf-8")
+    with pytest.raises(acceptance.AcceptanceError, match="no single pinned"):
+        acceptance.base_image(containerfile, "debian-13")

@@ -91,7 +91,7 @@ include $(MAKEFILE_DIR)make/github.mk
 	smoke-standalone smoke reproducibility reproducibility-standalone checksums lock lock-check \
 	refresh-dependencies format format-check lint type-check bandit \
 	test test-focused syntax shellcheck lock-validate tree-policy workflow-policy cli-reference \
-	audit audit-raw licenses outdated \
+	audit audit-raw licenses outdated standalone-outdated \
 	release-notes coverage-report \
 	governance-image compatibility-image validator-image-actionlint \
 	validate-actions compatibility-python test-network-block confinement-test \
@@ -116,6 +116,7 @@ help:
 		'make ci                 Run host checks, audit, and Python 3.13 compatibility' \
 		'make audit              Enforce reviewed vulnerability exceptions' \
 		'                        (AUDIT_BASELINE=DIR: only findings absent there fail)' \
+		'make standalone-outdated Name older inputs of the standalone executable' \
 		'make release-notes      Render the current changelog section' \
 		'make github-...         GitHub workflow adapters (make/github.mk)' \
 		'make live-test          Run the automatic Xpra lifecycle matrix' \
@@ -326,6 +327,10 @@ audit-raw: quality-venv
 licenses: quality-venv package-venv
 	@$(QUALITY_PYTHON) -m piplicenses --python '$(PACKAGE_PYTHON)' \
 		--format=markdown
+
+# Uses the network; the scheduled audit runs it every day.
+standalone-outdated:
+	@$(SYSTEM_PYTHON) tools/standalone_outdated.py
 
 outdated: uv-venv
 	@$(UV) tree --outdated --depth=1 --all-groups

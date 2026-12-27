@@ -117,6 +117,7 @@ the confirmed Xpra packages, and the installation, with `--no-remove`, of one
 fixed package list for both roles and distributions. That
 list, `REQUIRED_APT_PACKAGES`, holds what the fork's `standalone.md` requires for
 a server and a client, its optional packages for the features Elsewindow uses,
+the user manager of persistent sessions,
 and Elsewindow's own notification and portal prerequisites. Compare it with
 that document when moving the pin.
 

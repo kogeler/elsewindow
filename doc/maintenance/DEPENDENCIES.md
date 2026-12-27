@@ -17,9 +17,10 @@ the uv release itself.
 owner of the exact uv release every host environment and image uses.
 [`tools/standalone/inputs.toml`](../../tools/standalone/inputs.toml) is the only
 owner of the interpreter and the launcher inside the standalone executable, each
-with its URL, version, and SHA-256. Nothing updates them automatically: move them
-by hand to current releases before a release, then run `make smoke-standalone`
-and the live matrix.
+with its URL, version, and SHA-256. Nothing updates them automatically.
+`make standalone-outdated` names an input that is behind the newest release of
+its series, and the scheduled dependency audit fails on it. Move the pin by hand,
+then run `make smoke-standalone` and the live matrix.
 
 `ssh-wrapper` is the sole runtime dependency and `pyproject.toml`
 `project.dependencies` is its only maintained version authority. The

@@ -474,8 +474,8 @@ account, using remote `sudo` when required, and verifies the result. A refusal
 or missing terminal leaves the account unchanged. If persistence prerequisites
 are unavailable or consent is not granted, a new application runs as an ordinary
 session with an explicit warning: disconnecting the client or SSH will stop it.
-On Debian/Ubuntu the relevant remote packages are `systemd libpam-systemd
-dbus-user-session`, which the Xpra installer does not install;
+On Debian/Ubuntu the relevant remote packages are `libpam-systemd
+dbus-user-session`, which the Xpra installer installs;
 a working user manager and approved linger are also required.
 Recorded persistent state prevents this fallback, including when its service
 cannot be inspected: restore the prerequisites to resume it. Elsewindow never

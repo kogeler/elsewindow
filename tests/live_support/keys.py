@@ -8,6 +8,14 @@ import sys
 import tempfile
 from pathlib import Path
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+)
+
 from .process import (
     LIVE_DRIVER,
     Arguments,
@@ -17,7 +25,6 @@ from .process import (
     checked,
     key_fingerprint,
     podman_output,
-    require_program,
     validate_image_reference,
 )
 
@@ -27,24 +34,22 @@ def prepare_key() -> KeyMaterial:
         prefix="elsewindow-live-key.", dir=os.environ.get("TMPDIR")
     )
     identity_file = Path(temporary.name) / "id_ed25519"
-    checked(
-        [
-            require_program("ssh-keygen"),
-            "-q",
-            "-t",
-            "ed25519",
-            "-N",
-            "",
-            "-C",
-            "elsewindow-ephemeral-live-test",
-            "-f",
-            str(identity_file),
-        ],
-        "generating the ephemeral SSH key",
-    )
+    # Made here, so that the host needs no OpenSSH of its own.
+    private = Ed25519PrivateKey.generate()
     public_key = Path(f"{identity_file}.pub")
-    identity_file.chmod(0o600)
-    public_key.chmod(0o600)
+    for path, content in (
+        (
+            identity_file,
+            private.private_bytes(Encoding.PEM, PrivateFormat.OpenSSH, NoEncryption()),
+        ),
+        (
+            public_key,
+            private.public_key().public_bytes(Encoding.OpenSSH, PublicFormat.OpenSSH)
+            + b" elsewindow-ephemeral-live-test\n",
+        ),
+    ):
+        path.touch(mode=0o600)
+        path.write_bytes(content)
 
     if not public_key.is_file() or not os.access(public_key, os.R_OK):
         raise LiveFailure("generated public key is not readable")
@@ -69,7 +74,6 @@ def preflight(arguments: Arguments, key: KeyMaterial, resources: LiveResources) 
     validate_image_reference(arguments.client_image, "client image")
     if not LIVE_DRIVER.is_file():
         raise LiveFailure("the Xpra live driver is missing")
-    require_program("ssh-keygen")
     podman_output(resources, "info", purpose="querying Podman")
     rootless = podman_output(
         resources,

@@ -193,7 +193,8 @@ aliases.
   confirmed Xpra packages, and replaces the executable atomically.
 - `REQUIRED_APT_PACKAGES` is one symmetric list for both roles and
   distributions: what the fork's `standalone.md` requires, its optional packages
-  for features Elsewindow uses, and the desktop helpers' packages. Compare it
+  for features Elsewindow uses, the user manager of persistent sessions, and the
+  desktop helpers' packages. Compare it
   with that document at every pin move. Refuse an APT plan that removes any other
   package. Never use `dpkg -i`, `autoremove`, or an added APT source.
 - arm64 code is commented out, not deleted, until the Xpra fork publishes arm64

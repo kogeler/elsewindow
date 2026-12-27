@@ -1056,7 +1056,9 @@ async def test_missing_persistence_only_falls_back_without_recorded_state(
             assert await controller.prepare(("application",)) is False
         assert calls == ["probe", "ordinary-fallback"]
         output = capsys.readouterr().err
-        assert ("no duplicate" if recorded else "systemd libpam-systemd") in output
+        assert (
+            "no duplicate" if recorded else "libpam-systemd dbus-user-session"
+        ) in output
         if not recorded:
             assert "disconnecting the client or SSH will stop" in output
     finally:

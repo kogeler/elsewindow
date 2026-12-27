@@ -38,8 +38,8 @@ OWNER_VALUE: Final = "xpra-installer-acceptance"
 CONTAINERFILE: Final = ROOT / "containers/xpra-installer/Containerfile"
 INSTALLER: Final = ROOT / "tools/install_xpra_release.py"
 SYSTEMS: Final = (
-    ("debian-13", "docker.io/library/debian:13"),
-    ("ubuntu-26.04", "docker.io/library/ubuntu:26.04"),
+    ("debian-13", ROOT / "containers/toolbox/Containerfile"),
+    ("ubuntu-26.04", ROOT / "containers/live-target/Containerfile"),
 )
 BUILD_INPUTS: Final = (CONTAINERFILE, INSTALLER)
 COMMAND_TIMEOUT: Final = 1800
@@ -340,6 +340,19 @@ def image_labels(image: str) -> dict[str, str]:
     return value
 
 
+def base_image(containerfile: Path, distro: str) -> str:
+    """Return the digest-pinned base that the live image of a system owns."""
+    name, _separator, version = distro.partition("-")
+    pinned = re.findall(
+        rf"^FROM (docker\.io/library/{name}:{re.escape(version)}@sha256:[0-9a-f]{{64}})\b",
+        containerfile.read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+    if len(pinned) != 1:
+        raise AcceptanceError(f"no single pinned base image for {distro}")
+    return pinned[0]
+
+
 def prepare_image(distro: str, base: str) -> tuple[str, str, str]:
     print(f"xpra installer: refreshing {base}", file=sys.stderr)
     run((PODMAN, "pull", "--quiet", base))
@@ -567,7 +580,10 @@ def main() -> int:
             systems = list(
                 executor.map(
                     lambda system: run_system(
-                        distro=system[0], base=system[1], pinned=pinned, run_id=run_id
+                        distro=system[0],
+                        base=base_image(system[1], system[0]),
+                        pinned=pinned,
+                        run_id=run_id,
                     ),
                     SYSTEMS,
                 )

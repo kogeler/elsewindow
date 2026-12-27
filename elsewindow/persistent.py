@@ -264,7 +264,7 @@ class PersistentSession:
                 PRIORITIES["warning"],
                 "Persistence disabled for this session: remote systemd or linger is "
                 "unavailable or consent was not granted. On Debian/Ubuntu, install "
-                "systemd libpam-systemd on the remote host, enable its user manager, "
+                "libpam-systemd dbus-user-session on the remote host, enable its user manager, "
                 "and approve linger when prompted. Continuing as an ordinary session: "
                 "disconnecting the client or SSH will stop the application.",
             )

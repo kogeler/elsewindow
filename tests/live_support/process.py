@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -337,14 +338,12 @@ def file_metadata(path: Path) -> tuple[int, ...]:
     )
 
 
-def key_fingerprint(identity: Path) -> str:
-    completed = checked(
-        [require_program("ssh-keygen"), "-lf", str(identity)],
-        "reading an SSH key fingerprint",
-        text=True,
-    )
-    assert isinstance(completed.stdout, str)
-    fields = completed.stdout.split()
-    if len(fields) < 2:
-        raise LiveFailure("ssh-keygen returned a malformed fingerprint")
-    return fields[1]
+def key_fingerprint(path: Path) -> str:
+    """Return OpenSSH's SHA-256 name of the first key of a public or host file."""
+    fields = path.read_text(encoding="ascii").split()
+    try:
+        blob = base64.b64decode(fields[fields.index("ssh-ed25519") + 1], validate=True)
+    except (ValueError, IndexError) as error:
+        raise LiveFailure(f"no Ed25519 public key in {path.name}") from error
+    digest = base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii")
+    return f"SHA256:{digest.rstrip('=')}"

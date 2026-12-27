@@ -43,11 +43,3 @@ The QUIC transport carries every Xpra packet on one reliable stream, and the
 reviewed profiles use hardware encoders. When profiles with software encoders
 are added, consider sending their video over QUIC datagrams, which the
 maintained fork already supports for x264 and openh264.
-
-## Notice outdated inputs of the standalone executable
-
-`tools/standalone/inputs.toml` pins CPython and `scie-jump` by hand. Dependabot
-cannot read it and the audit covers only `uv.lock`, so a CPython security release
-goes unnoticed until someone follows `doc/maintenance/DEPENDENCIES.md`. Add a
-Make target that compares both pins with their newest releases and run it in the
-scheduled audit.
