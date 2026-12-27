@@ -161,7 +161,13 @@ def test_checksum_inventory_is_exact_and_self_verifying(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("machine", "expected"),
-    (("x86_64", "amd64"), ("AMD64", "amd64")),
+    (
+        ("x86_64", "amd64"),
+        ("AMD64", "amd64"),
+        # arm64: disabled until the Xpra fork publishes arm64 standalone builds.
+        # ("aarch64", "arm64"),
+        # ("ARM64", "arm64"),
+    ),
 )
 def test_standalone_architecture_and_linux_names(machine: str, expected: str) -> None:
     assert standalone_architecture(machine) == expected
@@ -222,12 +228,13 @@ def test_a_cached_standalone_input_is_reused_only_while_exact(tmp_path: Path) ->
 
 def test_the_standalone_payload_depends_only_on_its_content(tmp_path: Path) -> None:
     packed = []
-    for name, order in (("first", "ab"), ("second", "ba")):
+    for name, order, mode in (("first", "ab", 0o644), ("second", "ba", 0o600)):
         tree = tmp_path / name
         tree.mkdir()
         for item in order:
             (tree / item).write_text(item, encoding="utf-8")
-            (tree / item).chmod(0o644)
+            (tree / item).chmod(mode)
+        (tree / "empty").mkdir(mode=0o755 if mode == 0o644 else 0o700)
         payload = tmp_path / f"{name}.tar.gz"
         pack(tree, payload, 1_600_000_000)
         packed.append(payload.read_bytes())
@@ -241,8 +248,15 @@ def _checkout(root: Path) -> Path:
         ".version",
         "pyproject.toml",
         "uv.lock",
+        "README.md",
+        "LICENSE",
+        "MANIFEST.in",
+        "tools/build_distributions.py",
+        "tools/normalize_wheel.py",
+        "tools/runtime_dependency.py",
         "tools/build_standalone.py",
         "tools/standalone/sitecustomize.py",
+        "tools/standalone/licenses/part.txt",
         "elsewindow/cli.py",
     ):
         path = root / name
@@ -258,7 +272,9 @@ def _checkout(root: Path) -> Path:
         json.dumps(
             {
                 "source_sha256": source_digest(root),
-                "artifact": {"size": artifact.stat().st_size},
+                "artifact": {
+                    "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest()
+                },
             }
         ),
         encoding="utf-8",
@@ -266,11 +282,24 @@ def _checkout(root: Path) -> Path:
     return artifact
 
 
-def test_only_a_build_of_the_current_sources_is_selected(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "changed",
+    (
+        "elsewindow/cli.py",
+        "README.md",
+        "tools/standalone/licenses/part.txt",
+        # Another executable of the same size.
+        "dist/elsewindow-linux-amd64",
+    ),
+)
+def test_only_a_build_of_the_current_sources_is_selected(
+    tmp_path: Path, changed: str
+) -> None:
     with pytest.raises(StandaloneBuildError, match="not built; run: make standalone"):
         current(tmp_path)
     artifact = _checkout(tmp_path)
     assert current(tmp_path) == artifact
-    (tmp_path / "elsewindow/cli.py").write_text("changed\n", encoding="utf-8")
+    path = tmp_path / changed
+    path.write_text(path.read_text(encoding="utf-8").swapcase(), encoding="utf-8")
     with pytest.raises(StandaloneBuildError, match="stale; run: make standalone"):
         current(tmp_path)

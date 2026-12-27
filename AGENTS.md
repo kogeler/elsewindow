@@ -75,9 +75,10 @@ application's source tree.
   version authority: exactly one exact `ssh-wrapper` pin.
   `tools/runtime_dependency.py` reads its current pin for environment and
   artifact/live checks; do not copy that version into code, tests, or documentation.
-- `tools/tree_policy.py`, `.github/scripts/workflow_policy.py`, and
-  `.github/scripts/lock_validation.py` own the repository-boundary, workflow,
-  and lock rules that `make check` enforces on the real tree.
+- `tools/tree_policy.py`, `tools/cli_reference.py`,
+  `.github/scripts/workflow_policy.py`, and `.github/scripts/lock_validation.py`
+  own the repository-boundary, CLI reference, workflow, and lock rules that
+  `make check` enforces on the real tree.
 
 ## Operator parameters
 
@@ -97,7 +98,8 @@ can override its alias, and a repeatable flag documents one list separator
 for its alias. Commands (`--help`, `--version`, `--diagnose`)
 and the application argv are not parameters and have no
 alias. A variable that Elsewindow sets for its own processes never uses an
-alias name.
+alias name. One exception keeps two hosts apart: an explicit `--ssh-alias` or
+`--host` drops the aliases of every option that describes the remote host.
 `elsewindow/cli.py` `parse_arguments` is the only reader of aliases. Add a
 flag, its alias, its default, and its `doc/cli.md` entry in one change. The
 standalone Xpra installer takes command-line flags only and has no environment
@@ -164,8 +166,10 @@ aliases.
   `~/.local/bin/xpra` of the local and of the remote account. Never search `PATH`
   for it, fall back to a system Xpra, or build a Python environment for it. The
   remote helper resolves the location in its own account. Import nothing from
-  the executable's Python and never pass `PYTHONHOME`, `PYTHONPATH`, or the
-  launcher's `SCIE*` variables of Elsewindow's own executable to a child.
+  the executable's Python. Never pass `PYTHONHOME` or `PYTHONPATH` to an Xpra
+  process that Elsewindow starts, or the launcher's own `SCIE`, `SCIE_ARGV0` and
+  `SCIE_BOOT` of Elsewindow's executable to any child. OpenSSH keeps the
+  operator's environment, which a `ProxyCommand` may need.
 - No runtime route uses a venv. The desktop, notification, and supervisor
   helpers alone run on the system Python of their host.
 - Import `ssh_wrapper` only from the locked PyPI wheel. Do not vendor it,
@@ -179,10 +183,12 @@ aliases.
 
 - The Xpra installer rejects unsupported operating systems, releases, and
   architectures before network access. An existing Xpra package inventory or
-  executable requires an exact interactive `y` or `yes`, read from `/dev/tty` when available.
+  executable requires an exact interactive `y` or `yes`, read from `/dev/tty` when
+  available and otherwise only from standard input that is a terminal.
 - The installer runs as the account that uses Xpra, refuses to run under `sudo`,
   and calls `/usr/bin/sudo` itself only for APT. It verifies the executable
-  against the GitHub digest, `SHA256SUMS`, and the build manifest, rechecks the
+  against the GitHub digest, `SHA256SUMS`, and the identity in the build manifest,
+  stages it beside its destination, rechecks the
   confirmed inventory immediately before the first change, purges only the
   confirmed Xpra packages, and replaces the executable atomically.
 - `REQUIRED_APT_PACKAGES` is one symmetric list for both roles and
@@ -322,6 +328,7 @@ make docs-audit
 make package
 make standalone
 make smoke
+make reproducibility-standalone
 make live-preflight
 make live-test
 ```

@@ -262,6 +262,57 @@ def test_remote_payload_preserves_display_exit_and_separate_journal_records(
     assert b"status 23" in text
 
 
+def test_the_remote_side_finds_xpra_only_in_its_own_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    xpra = home / ".local/bin/xpra"
+    xpra.parent.mkdir(parents=True)
+    foreign = tmp_path / "bin"
+    foreign.mkdir()
+    for path, name in ((xpra, "own"), (foreign / "xpra", "foreign")):
+        path.write_text(
+            f'#!/bin/sh\necho "{name} $1 [$PYTHONPATH$PYTHONHOME]"\n', encoding="utf-8"
+        )
+        path.chmod(0o755)
+    command = [
+        sys.executable,
+        "-I",
+        "-c",
+        journal.REMOTE_LOADER,
+        journal.remote_source(
+            "from elsewindow import journal as j\n"
+            "raise SystemExit(j.remote_main(sys.argv[2:]))"
+        ),
+        "warning",
+        "a" * 32,
+        base64.b64encode(json.dumps([journal.XPRA_LOCATION, "info"]).encode()).decode(),
+    ]
+    environment = {
+        "HOME": str(home),
+        "PATH": f"{foreign}:/usr/bin:/bin",
+        "PYTHONPATH": "/foreign/modules",
+        "PYTHONHOME": "/foreign/python",
+    }
+
+    def run() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            command,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+    completed = run()
+    assert (completed.returncode, completed.stdout) == (0, "own info []\n")
+    xpra.unlink()
+    completed = run()
+    assert completed.returncode == journal.XPRA_MISSING
+    assert "Xpra is not installed at ~/.local/bin/xpra" in completed.stderr
+
+
 def _quic_relay(
     receiver: socket.socket, tmp_path: Path, program: str, prefix: str = ""
 ) -> tuple[subprocess.Popen[bytes], Path]:

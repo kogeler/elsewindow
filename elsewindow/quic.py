@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import datetime
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -77,12 +78,14 @@ extendedKeyUsage = serverAuth
 subjectKeyIdentifier = hash
 """
 MATERIAL_ROOT = "elsewindow-quic"
+SYSTEM_RUNTIME = Path("/run/user")
 CERTIFICATE_NAME = "cert.pem"
 KEY_NAME = "key.pem"
 # A file name; the secret itself never enters source, argv or logs.
 SECRET_NAME = "secret"  # nosec B105
 # The creating process, so a later session can prune material of a dead owner.
 OWNER_NAME = "owner"
+OWNER_PARTIAL = ".owner"
 MAX_CERTIFICATE_BYTES = 16 * 1024
 IDENTITY = re.compile(r"[a-f0-9]{32,64}")
 SERVER_OPTION_NAMES = (
@@ -318,6 +321,34 @@ def runtime_root() -> Path:
     return _owned_directory(runtime)
 
 
+def material_roots() -> set[Path]:
+    """Return where this account's listeners may keep their material.
+
+    An ordinary session uses the runtime directory of its SSH command, and a
+    persistent service always the one that systemd gave the account.
+    """
+    return {
+        runtime_root() / MATERIAL_ROOT,
+        SYSTEM_RUNTIME / str(os.getuid()) / MATERIAL_ROOT,
+    }
+
+
+def openssl_supported() -> bool:
+    """Whether the host's openssl can set a certificate's validity period."""
+    try:
+        completed = subprocess.run(
+            (OPENSSL, "req", "-help"),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=OPENSSL_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return b"-not_before" in completed.stdout
+
+
 def _udp_entries(proc: Path) -> Iterator[tuple[str, int, int]]:
     """Yield each UDP socket's local address, port and owner from the kernel."""
     for family in ("udp", "udp6"):
@@ -375,7 +406,7 @@ def unusable_binds(binds: Iterable[str]) -> list[str]:
 
 def host_facts(proc: Path = Path("/proc"), binds: Iterable[str] = ()) -> dict[str, Any]:
     """Report QUIC prerequisites, address facts, and unusable explicit binds."""
-    facts: dict[str, Any] = {"openssl": os.access(OPENSSL, os.X_OK)}
+    facts: dict[str, Any] = {"openssl": openssl_supported()}
     try:
         interfaces = (proc / "net/if_inet6").read_text().strip()
     except OSError:
@@ -386,7 +417,8 @@ def host_facts(proc: Path = Path("/proc"), binds: Iterable[str] = ()) -> dict[st
     except OSError:
         bindv6only = False
     runtime = runtime_root()
-    prune_material(runtime, proc)
+    for root in material_roots():
+        prune_material(root, proc)
     facts.update(
         ipv6=ipv6,
         bindv6only=bindv6only,
@@ -415,9 +447,8 @@ def process_start(pid: int, proc: Path = Path("/proc")) -> str:
     return "" if fields[0] == "Z" else fields[19]
 
 
-def prune_material(runtime: Path, proc: Path = Path("/proc")) -> None:
+def prune_material(root: Path, proc: Path = Path("/proc")) -> None:
     """Remove material whose recorded owner died without cleaning up."""
-    root = runtime / MATERIAL_ROOT
     try:
         entries = list(root.iterdir()) if _owned_directory(root) else []
     except FileNotFoundError:
@@ -448,7 +479,7 @@ def prune_material(runtime: Path, proc: Path = Path("/proc")) -> None:
 
 def remove_material(directory: Path) -> None:
     """Remove only the known files of one owned material directory."""
-    for name in (SECRET_NAME, KEY_NAME, CERTIFICATE_NAME, OWNER_NAME):
+    for name in (SECRET_NAME, KEY_NAME, CERTIFICATE_NAME, OWNER_NAME, OWNER_PARTIAL):
         with contextlib.suppress(FileNotFoundError):
             (directory / name).unlink()
     for leftover in directory.glob(f".{SECRET_NAME}-*") if directory.is_dir() else ():
@@ -459,7 +490,10 @@ def remove_material(directory: Path) -> None:
 
 
 def create_material(directory: Path) -> str:
-    """Create one session's private key and pinned self-signed certificate."""
+    """Create one session's private key and pinned self-signed certificate.
+
+    A failure leaves nothing behind and never touches a refused directory.
+    """
     root = directory.parent
     root.mkdir(mode=0o700, exist_ok=True)
     _owned_directory(root)
@@ -468,7 +502,21 @@ def create_material(directory: Path) -> str:
         _owned_directory(directory)
         remove_material(directory)
     directory.mkdir(mode=0o700)
-    _owned_directory(directory)
+    try:
+        _owned_directory(directory)
+        return _fill_material(directory)
+    except BaseException:
+        remove_material(directory)
+        raise
+
+
+def _fill_material(directory: Path) -> str:
+    # The complete owner record comes first, so another session never takes the
+    # new material for abandoned.
+    owner = os.getpid()
+    record = f"{owner} {process_start(owner)}\n".encode()
+    _write_private(directory / OWNER_PARTIAL, record)
+    os.replace(directory / OWNER_PARTIAL, directory / OWNER_NAME)
     now = datetime.datetime.now(datetime.UTC)
     # openssl creates its files itself, so both exist with private modes first.
     _write_private(directory / KEY_NAME, b"")
@@ -505,12 +553,8 @@ def create_material(directory: Path) -> str:
             check=True,
         )
     except subprocess.SubprocessError:
-        remove_material(directory)
         raise ValueError("openssl cannot create the QUIC certificate") from None
-    pem = read_certificate(directory)
-    owner = os.getpid()
-    _write_private(directory / OWNER_NAME, f"{owner} {process_start(owner)}\n".encode())
-    return certificate_sha256(pem)
+    return certificate_sha256(read_certificate(directory))
 
 
 def read_certificate(directory: Path) -> str:
@@ -533,6 +577,19 @@ def _valid_secret(secret: bytes) -> bytes:
     return secret
 
 
+@contextlib.contextmanager
+def _locked(directory: Path) -> Iterator[None]:
+    """Serialize the changes of one listener's secret between processes."""
+    descriptor = os.open(
+        directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    )
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
 def write_secret(directory: Path, secret: bytes) -> None:
     """Publish this attach's one-time secret, replacing any pending one.
 
@@ -547,7 +604,8 @@ def write_secret(directory: Path, secret: bytes) -> None:
         temporary.unlink()
     try:
         _write_private(temporary, secret)
-        os.replace(temporary, directory / SECRET_NAME)
+        with _locked(directory):
+            os.replace(temporary, directory / SECRET_NAME)
     finally:
         with contextlib.suppress(FileNotFoundError):
             temporary.unlink()
@@ -556,7 +614,7 @@ def write_secret(directory: Path, secret: bytes) -> None:
 def remove_secret(directory: Path, secret: bytes | None = None) -> None:
     """Remove the pending secret, only if it is this attach's own when given."""
     path = directory / SECRET_NAME
-    with contextlib.suppress(FileNotFoundError):
+    with contextlib.suppress(FileNotFoundError), _locked(directory):
         if secret is not None:
             descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
             with os.fdopen(descriptor, "rb") as stream:
@@ -567,14 +625,22 @@ def remove_secret(directory: Path, secret: bytes | None = None) -> None:
 
 def expire_secret(directory: Path, lifetime: float = ATTACH_WINDOW) -> None:
     """Let the owning remote process drop a secret whose attach never finished."""
+    path = directory / SECRET_NAME
+
+    def expired() -> bool:
+        return time.time() - path.lstat().st_mtime > lifetime
+
     with contextlib.suppress(FileNotFoundError):
-        if time.time() - (directory / SECRET_NAME).lstat().st_mtime > lifetime:
-            remove_secret(directory)
+        if expired():
+            with _locked(directory):
+                # A newer attach may have published its secret meanwhile.
+                if expired():
+                    path.unlink()
 
 
 def _material(value: str) -> Path:
     material = Path(value)
-    if material.parent != runtime_root() / MATERIAL_ROOT or not material_name(material):
+    if material.parent not in material_roots() or not material_name(material):
         raise ValueError("invalid QUIC material location")
     return _owned_directory(material)
 

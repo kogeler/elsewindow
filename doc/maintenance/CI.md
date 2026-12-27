@@ -39,7 +39,7 @@ follow a redirect with credentials, and refuse any repository other than
 - the full unit/policy suite on CPython 3.13 and 3.14;
 - normalized wheel/sdist build, two-tree reproducibility, clean installation,
   resources, console, and installed typing;
-- native one-file build and smoke on the official `ubuntu-26.04` amd64 runner;
+- native one-file build, smoke and a repeated byte-identical build on the official `ubuntu-26.04` amd64 runner;
   the arm64 job is commented out until the Xpra fork publishes arm64 builds;
 - exact-lock audit and pull-request dependency review; a pull request fails
   the audit only on findings its base does not already have, so a newly
@@ -54,10 +54,11 @@ follow a redirect with credentials, and refuse any repository other than
 - Debian 13 and Ubuntu 26.04 installer acceptance using only the
   maintained-fork standalone release pinned in `XPRA_TEST_RELEASE` and the job-scoped
   read token for rate-isolated API access inside its disposable guests;
-- one release-backed SSH/Xpra lifecycle gate using a clean-installed wheel.
+- one release-backed SSH/Xpra lifecycle gate using the standalone
+  executable, over both transports.
 
-The two architecture jobs build their executable natively; no cross-labeled
-or foreign-platform artifact is accepted. Their labels come from the public
+The architecture job builds its executable natively; no cross-labeled
+or foreign-platform artifact is accepted. Its label comes from the public
 [GitHub runner-images inventory](https://github.com/actions/runner-images#available-images).
 
 [`release.yml`](../../.github/workflows/release.yml) grants OIDC only to the

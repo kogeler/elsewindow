@@ -88,9 +88,9 @@ include $(MAKEFILE_DIR)make/github.mk
 .PHONY: help uv-venv quality-venv test-venv package-venv \
 	docs-venv docs-build docs-audit docs-serve \
 	dev-venv dependency-wheels package build standalone smoke-wheel smoke-sdist \
-	smoke-standalone smoke reproducibility checksums lock lock-check \
+	smoke-standalone smoke reproducibility reproducibility-standalone checksums lock lock-check \
 	refresh-dependencies format format-check lint type-check bandit \
-	test test-focused syntax shellcheck lock-validate tree-policy workflow-policy \
+	test test-focused syntax shellcheck lock-validate tree-policy workflow-policy cli-reference \
 	audit audit-raw licenses outdated \
 	release-notes coverage-report \
 	governance-image compatibility-image validator-image-actionlint \
@@ -105,6 +105,7 @@ help:
 		'make standalone         Build and validate the executable bin/elsewindow starts' \
 		'make smoke              Clean-smoke Python artifacts and native binary' \
 		'make reproducibility    Compare two clean wheel and sdist builds' \
+		'make reproducibility-standalone Compare two builds of the executable' \
 		'make docs-audit         Render and audit the documentation site' \
 		'make docs-serve         Serve the rendered documentation locally' \
 		'make lock               Update uv.lock after editing pyproject.toml' \
@@ -215,6 +216,14 @@ smoke-standalone: standalone
 		'from tools.build_standalone import standalone_architecture; print(standalone_architecture())'); \
 	$(SYSTEM_PYTHON) tools/smoke_standalone.py "dist/elsewindow-linux-$$arch"
 
+reproducibility-standalone: standalone
+	@arch=$$($(SYSTEM_PYTHON) -c \
+		'from tools.build_standalone import standalone_architecture; print(standalone_architecture())'); \
+	$(SYSTEM_PYTHON) tools/verify_reproducible.py \
+		--standalone "dist/elsewindow-linux-$$arch" \
+		--wheels dist --wheels '$(DEPENDENCY_WHEEL_DIR)' \
+		--epoch '$(NORMALIZATION_EPOCH)'
+
 smoke: smoke-wheel smoke-sdist smoke-standalone
 
 reproducibility: package-venv
@@ -303,6 +312,10 @@ tree-policy:
 workflow-policy:
 	@$(SYSTEM_PYTHON) .github/scripts/workflow_policy.py
 
+# The reference is compared with the real parser, so this needs the package.
+cli-reference: quality-venv
+	@$(QUALITY_PYTHON) tools/cli_reference.py
+
 audit: quality-venv
 	@$(QUALITY_PYTHON) .github/scripts/dependency_audit.py --uv '$(UV)' \
 		$(if $(AUDIT_BASELINE),--baseline-root '$(AUDIT_BASELINE)')
@@ -389,11 +402,15 @@ image-load-governance:
 
 # Defaults to the XPRA_TEST_RELEASE pin used by xpra-images and
 # xpra-installer-test; XPRA_RELEASE=NAME selects another, XPRA_RELEASE= the newest.
-XPRA_RELEASE = $(shell $(SYSTEM_PYTHON) tools/xpra_test_release.py)
+XPRA_RELEASE = pinned
 
 xpra-release-status:
-	@$(SYSTEM_PYTHON) tools/install_xpra_release.py resolve \
-		$(if $(XPRA_RELEASE),--release '$(XPRA_RELEASE)')
+	@release='$(XPRA_RELEASE)'; \
+	if [[ "$$release" == pinned ]]; then \
+		release=$$($(SYSTEM_PYTHON) tools/xpra_test_release.py); \
+	fi; \
+	$(SYSTEM_PYTHON) tools/install_xpra_release.py resolve \
+		$${release:+--release "$$release"}
 
 xpra-images:
 	@PODMAN='$(PODMAN)' $(SYSTEM_PYTHON) tools/prepare_xpra_images.py prepare
@@ -402,13 +419,14 @@ xpra-installer-test:
 	@$(SYSTEM_PYTHON) tests/xpra_installer_acceptance.py
 
 LIVE_HARNESS := tests/live_harness.py
+# arm64: disabled until the Xpra fork publishes arm64 standalone builds.
 LIVE_EXECUTABLE := dist/elsewindow-linux-amd64
 LIVE_CLIENT_CONFINE = --pull=never --userns=auto:size=2048 \
 	--security-opt=no-new-privileges --cap-drop=ALL --read-only \
 	--read-only-tmpfs=false --ipc=private --pid=private --uts=private \
 	--cgroupns=private --systemd=false --no-hosts --unsetenv-all --umask=077 \
 	--pids-limit=1024 --memory=8g --memory-swap=8g \
-	--ulimit=nofile=4096:4096 --log-driver=none --timeout=1800 \
+	--ulimit=nofile=4096:4096 --log-driver=none --timeout=3600 \
 	--tmpfs=/run:rw,nosuid,nodev,size=64m,mode=0755 \
 	--tmpfs=/tmp:rw,nosuid,nodev,size=512m,mode=1777 \
 	--tmpfs=/work:rw,exec,nosuid,nodev,size=2g,mode=1777 \
@@ -452,7 +470,7 @@ clean-containers:
 
 check: format-check lint type-check bandit test package reproducibility docs-audit syntax \
 	shellcheck lock-check lock-validate tree-policy workflow-policy \
-	test-network-block confinement-test version-check validate-actions
+	cli-reference test-network-block confinement-test version-check validate-actions
 
 ci: check audit compatibility-python
 

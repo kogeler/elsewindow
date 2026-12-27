@@ -35,7 +35,8 @@ JOURNAL_SOCKET = "/run/systemd/journal/socket"
 # The one place of the standalone Xpra executable on both hosts. An SSH command
 # does not get this directory on PATH, so it is never looked up there.
 XPRA_LOCATION = "~/.local/bin/xpra"
-XPRA_MISSING = 127
+# Not a status of Xpra or of a shell, whose 127 names a missing interpreter.
+XPRA_MISSING = 76
 MAX_LINE = MAX_MESSAGE
 LOG_FORMAT = "ELSEWINDOW_LOG|%(levelname)s|%(name)s|%(message)s"
 LOG_HEADER = re.compile(
@@ -515,14 +516,16 @@ def remote_main(arguments: list[str], *, with_session_bus: bool = False) -> int:
             )
         candidates: Any = ((0, argv),)
         if request is not None:
-            material = Path(request["directory"])
+            directory = Path(request["directory"])
             try:
-                quic.create_material(material)
-            except (OSError, ImportError, ValueError):
+                quic.create_material(directory)
+            except (OSError, ValueError):
                 message = "cannot create the remote QUIC certificate"
                 journal.emit(PRIORITIES["error"], message)
                 forwarding.feed(2, f"elsewindow: {message}\n".encode())
                 return 1
+            # Only material that this process created is its own to remove.
+            material = directory
             candidates = quic.attempts(argv, request)
         status = quic.PORTS_EXHAUSTED
         for port, attempt in candidates:
@@ -565,7 +568,6 @@ def remote_main(arguments: list[str], *, with_session_bus: bool = False) -> int:
         return status if status >= 0 else 128 - status
     except (
         OSError,
-        ImportError,
         ValueError,
         JournalError,
         SessionBusError,

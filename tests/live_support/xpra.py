@@ -18,7 +18,7 @@ from elsewindow.session import build_xpra_command_argv
 from .connection import target_log
 from .journal import start_client_journal, verify_journals
 from .process import (
-    CLIENT_ELSEWINDOW_TREE,
+    CLIENT_ELSEWINDOW_PYTHON,
     CLIENT_HOME,
     CLIENT_XPRA,
     LIVE_DRIVER,
@@ -92,7 +92,11 @@ def _verify_xpra_install(
         container,
         "sh",
         "-ceu",
-        "! dpkg-query --show 'xpra*' 2>/dev/null; ! command -v xpra",
+        # A negated command never ends a shell run with -e, so test the outputs.
+        "installed=$(dpkg-query --show "
+        "--showformat='${db:Status-Abbrev}|${binary:Package}|${source:Package}\\n' "
+        "| grep -E '^.[^n].\\|(xpra[^|]*\\|.*|[^|]*\\|xpra)$' || true); "
+        'found=$(command -v xpra || true); test -z "$installed$found"',
         purpose=f"checking that the {role} has no other Xpra",
     )
     try:
@@ -212,7 +216,7 @@ def client_driver_command(client: str, name: str) -> tuple[list[str], dict[str, 
             client,
             "/usr/bin/dbus-run-session",
             "--",
-            f"{CLIENT_ELSEWINDOW_TREE}/python/bin/python3.14",
+            CLIENT_ELSEWINDOW_PYTHON,
             "/work/src/tests/live_xpra_e2e.py",
             "--case",
             case,
@@ -323,6 +327,39 @@ def run_authenticated_driver(
             "one Xpra invocation did not perform exactly one authentication"
         )
     return evidence
+
+
+def verify_client_cleanup(resources: LiveResources, client: str) -> None:
+    """Prove that no Xpra client, SSH master or QUIC secret outlives its case."""
+    leftover = (
+        "for entry in /proc/[0-9]*; do "
+        'name=$(tr "\\0" " " < "$entry/cmdline" 2>/dev/null) || continue; '
+        # The first pattern is this check itself, whose text names the others.
+        'case "$name" in *client-cleanup*) ;; *"/bin/xpra "*|*/ssh" "*|"ssh "*) echo "$name";; esac; done; '
+        'find "$1" /tmp -maxdepth 1 -name "elsewindow-quic-*" 2>/dev/null || true'
+    )
+    observed = b""
+
+    def clean() -> bool:
+        nonlocal observed
+        observed = podman_exec(
+            resources,
+            client,
+            "sh",
+            "-ceu",
+            leftover,
+            "client-cleanup",
+            CLIENT_RUNTIME,
+            purpose="looking for client leftovers of the case",
+        )
+        return not observed.strip()
+
+    try:
+        wait_until("the client's own cleanup", clean)
+    except LiveFailure as error:
+        raise LiveFailure(
+            f"{error}: {observed.decode(errors='replace')[-2048:]}"
+        ) from error
 
 
 def verify_case_cleanup(
@@ -550,6 +587,7 @@ def run_xpra_matrix(
             evidence,
             transport_marker(PERSISTENT_MARKER, split_case(case)[1]),
         )
+        verify_client_cleanup(resources, client)
         podman_exec(
             resources,
             target,
@@ -616,6 +654,7 @@ def run_xpra_matrix(
         if case == QUIC_CASE:
             stop_port_squatter(resources, target)
         verify_case_cleanup(resources, target, evidence, marker)
+        verify_client_cleanup(resources, client)
         verify_unrelated(resources, target)
         if case == QUIC_CASE:
             print(

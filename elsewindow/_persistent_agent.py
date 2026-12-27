@@ -762,10 +762,10 @@ def serve(request: dict[str, Any]) -> None:
             )
             listener = record.get("quic")
             if listener is not None:
-                material = Path(listener["directory"])
+                directory = Path(listener["directory"])
                 try:
-                    listener["cert_sha256"] = quic.create_material(material)
-                except (ImportError, OSError, ValueError) as error:
+                    listener["cert_sha256"] = quic.create_material(directory)
+                except (OSError, ValueError) as error:
                     journal.emit(
                         PRIORITIES["error"], "cannot create the remote QUIC certificate"
                     )
@@ -773,6 +773,8 @@ def serve(request: dict[str, Any]) -> None:
                         "persistent_start_failed",
                         "cannot create the remote QUIC certificate",
                     ) from error
+                # Only material that this process created is its own to remove.
+                material = directory
             write_record(root, record)
         environment = bus.start_optional(
             xpra_environment(journal.level),

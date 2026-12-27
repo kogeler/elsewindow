@@ -81,8 +81,9 @@ from .session import (
 ALIAS_PREFIX = "ELSEWINDOW_"
 # Commands and the application argv are not operator parameters.
 COMMANDS = frozenset({"help", "version", "diagnose"})
-# The remote host: any of these on the command line replaces every alias of the
-# group, so an exported alias for one host never mixes with another host.
+# The options that describe one remote host. Naming another host on the command
+# line drops the aliases of the whole group, so they never mix with it.
+AUTHORITY = frozenset({"ssh_alias", "host"})
 TARGET = frozenset({"ssh_alias", "host", "user", "port", "quic_host", "quic_bind"})
 SESSION_INPUTS = TARGET | {"env"}
 # The one documented alias separator of each repeatable flag.
@@ -347,7 +348,7 @@ def parse_arguments(
         if (
             raw is None
             or action.dest in TARGET
-            and explicit & TARGET
+            and explicit & AUTHORITY
             or command
             and action.dest in SESSION_INPUTS
         ):

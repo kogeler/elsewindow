@@ -3,7 +3,7 @@
 # Copyright (c) 2026 kogeler
 # SPDX-License-Identifier: MIT
 
-"""Build and verify both Xpra images from the newest owned fork release."""
+"""Build and verify both Xpra images from the pinned fork release."""
 
 from __future__ import annotations
 
@@ -198,7 +198,7 @@ def resolve_release(
 
 def image_input_digest(
     spec: ImageSpec,
-    release_json: bytes,
+    release: installer.ForkRelease,
     asset: installer.ReleaseAsset,
 ) -> str:
     digest = hashlib.sha256()
@@ -207,7 +207,9 @@ def image_input_digest(
     digest.update(b"\0")
     digest.update(spec.distro.encode("ascii"))
     digest.update(b"\0")
-    digest.update(hashlib.sha256(release_json).digest())
+    # Not GitHub's own document: it counts the downloads of every asset.
+    identity = installer.canonical_json(release.descriptor()).encode("utf-8")
+    digest.update(hashlib.sha256(identity).digest())
     digest.update(bytes.fromhex(asset.sha256))
     for path in sorted(spec.inputs, key=lambda item: item.as_posix()):
         content = path.read_bytes()
@@ -441,8 +443,7 @@ def prepare_one(
     directory = stage / spec.distro
     directory.mkdir(mode=0o700)
     installer.download_build(release, spec.distro, directory)
-    release_bytes = release_path.read_bytes()
-    image_input = image_input_digest(spec, release_bytes, asset)
+    image_input = image_input_digest(spec, release, asset)
     tag, image_id = build_image(
         spec,
         release,

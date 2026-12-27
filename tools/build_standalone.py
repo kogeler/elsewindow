@@ -35,6 +35,8 @@ from tools.runtime_dependency import runtime_version
 
 INPUTS = Path("tools/standalone/inputs.toml")
 STARTUP = Path("tools/standalone/sitecustomize.py")
+# The licence texts of the parts that ship none of their own.
+LICENSES = Path("tools/standalone/licenses")
 DOWNLOADS = Path(".artifacts/standalone-inputs")
 CACHE_BASE = "~/.cache/elsewindow"
 PAYLOAD = "elsewindow.tar.gz"
@@ -99,12 +101,20 @@ def source_digest(root: Path) -> str:
         root / ".version",
         root / "pyproject.toml",
         root / "uv.lock",
+        # The wheel's metadata and licence, and the tools that write the wheel.
+        root / "README.md",
+        root / "LICENSE",
+        root / "MANIFEST.in",
+        root / "tools/build_distributions.py",
+        root / "tools/normalize_wheel.py",
+        root / "tools/runtime_dependency.py",
         root / "tools/build_standalone.py",
         root / INPUTS,
         root / STARTUP,
         *sorted(
             path
-            for path in (root / "elsewindow").rglob("*")
+            for directory in (LICENSES, Path("elsewindow"))
+            for path in (root / directory).rglob("*")
             if path.is_file() and "__pycache__" not in path.parts
         ),
     ]
@@ -258,10 +268,7 @@ def assemble(
     for cache in [path for path in tree.rglob("__pycache__") if path.is_dir()]:
         shutil.rmtree(cache)
     shutil.copyfile(root / STARTUP, site / STARTUP.name)
-    for path in [tree, *tree.rglob("*")]:
-        if not path.is_symlink():
-            executable = path.is_dir() or path.stat().st_mode & 0o100
-            path.chmod(0o755 if executable else 0o644)
+    shutil.copytree(root / LICENSES, tree / "licenses")
     # Unpacking changes file times, so the bytecode is never checked by time.
     _run(
         [
@@ -280,7 +287,7 @@ def assemble(
         cwd=tree.parent,
         environment=environment,
     )
-    marker = os.fsencode(tree.resolve())
+    marker = os.fsencode(root.resolve())
     named = [path.name for path in _files(tree) if marker in path.read_bytes()]
     if named:
         raise StandaloneBuildError(f"files name the build directory: {named[:5]}")
@@ -293,6 +300,10 @@ def pack(tree: Path, payload: Path, epoch: int) -> None:
         member.uid = member.gid = 0
         member.uname = member.gname = ""
         member.mtime = epoch
+        if not member.issym():
+            # The builder's umask decided the modes of new files.
+            executable = member.isdir() or member.mode & 0o100
+            member.mode = 0o755 if executable else 0o644
         return member
 
     with (
@@ -373,7 +384,25 @@ def build(
         epoch=epoch,
     )
     interpreter = next((tree / "python/bin").iterdir()).name
-    pack(tree, work / PAYLOAD, epoch)
+    # The pinned interpreter packs its own tree, so that the compressor does not
+    # depend on the builder's Python.
+    _run(
+        [
+            str(tree / "python/bin" / interpreter),
+            "-I",
+            "-B",
+            str(Path(__file__).resolve()),
+            "--pack",
+            str(tree),
+            str(work / PAYLOAD),
+            "--epoch",
+            str(epoch),
+        ],
+        cwd=work,
+        environment={"HOME": str(work), "LC_ALL": "C.UTF-8", "PATH": "/usr/bin:/bin"},
+    )
+    # scie-jump records the mode of the payload file too.
+    (work / PAYLOAD).chmod(0o644)
     jump = work / "scie-jump"
     shutil.copyfile(fetch(inputs["scie_jump"], root / DOWNLOADS), jump)
     jump.chmod(0o755)
@@ -421,8 +450,11 @@ def current(root: Path, output: Path = Path("dist")) -> Path:
     )
     try:
         document = json.loads(provenance.read_text(encoding="utf-8"))
-        recorded = document["source_sha256"], document["artifact"]["size"]
-        observed = source_digest(root), artifact.stat().st_size
+        recorded = document["source_sha256"], document["artifact"]["sha256"]
+        observed = (
+            source_digest(root),
+            hashlib.sha256(artifact.read_bytes()).hexdigest(),
+        )
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise StandaloneBuildError(
             "Elsewindow is not built; run: make standalone"
@@ -438,7 +470,16 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=Path("dist"))
     parser.add_argument("--epoch", type=int)
     parser.add_argument("--wheels", type=Path, action="append", default=[])
-    parser.add_argument("--expected-architecture", choices=("amd64",))
+    parser.add_argument(
+        "--expected-architecture", choices=sorted(set(ARCHITECTURES.values()))
+    )
+    parser.add_argument(
+        "--pack",
+        type=Path,
+        nargs=2,
+        metavar=("TREE", "PAYLOAD"),
+        help="only pack one assembled tree, which a build does itself",
+    )
     parser.add_argument(
         "--current",
         action="store_true",
@@ -448,6 +489,9 @@ def main() -> int:
     try:
         if arguments.current:
             print(current(arguments.root, arguments.output))
+            return 0
+        if arguments.pack is not None and arguments.epoch is not None:
+            pack(*arguments.pack, arguments.epoch)
             return 0
         if arguments.epoch is None or not arguments.wheels:
             parser.error("a build needs --epoch and --wheels")

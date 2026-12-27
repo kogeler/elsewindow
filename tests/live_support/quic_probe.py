@@ -5,7 +5,7 @@
 
 Run with the interpreter of the client's unpacked Xpra, which has aioquic:
 ``quic_probe.py HOST PORT CAFILE SERVER_NAME``. It trusts only the pinned
-certificate, requests every Xpra HTTP info script over HTTP/3, and prints one
+certificate, requests every Xpra HTTP page and info script over HTTP/3, and prints one
 JSON object with each answer's status and the start of its body.
 
 It sends no WebTransport request: the maintained fork's WebTransport handling
@@ -26,8 +26,11 @@ from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.events import ConnectionTerminated, QuicEvent, StreamReset
 
-# Every script Xpra can serve: info, sessions, displays, status and menus.
+# The HTML client, and every script Xpra can serve: info, sessions, displays,
+# status and menus.
 PATHS = (
+    "/",
+    "/index.html",
     "/Info",
     "/Sessions",
     "/Displays",

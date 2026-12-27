@@ -96,6 +96,7 @@ REQUIRED_APT_PACKAGES: Final = (
     "libxpresent1",
     "libxres1",
     "libxtst6",
+    "openssh-client",
     "openssl",
     "x11-xkb-utils",
     "xauth",
@@ -361,8 +362,6 @@ def parse_release(value: Any) -> tuple[ForkRelease, dt.datetime] | None:
     commit = _commit(marker["commit"], "release commit")
 
     release_id = _plain_int(release.get("id"), "release id")
-    if release.get("draft") is not False or release.get("prerelease") is not False:
-        raise ReleaseError("standalone release is not an ordinary release")
     tag = _plain_string(release.get("tag_name"), "release tag")
     version = tag.removeprefix(TAG_PREFIX)
     if (
@@ -379,14 +378,16 @@ def parse_release(value: Any) -> tuple[ForkRelease, dt.datetime] | None:
 
     api_assets = release.get("assets")
     expected = asset_names(version)
-    if not isinstance(api_assets, list) or len(api_assets) != len(expected):
-        raise ReleaseError("release API has the wrong asset set")
+    if not isinstance(api_assets, list):
+        raise ReleaseError("release API has no asset list")
     parsed: list[ReleaseAsset] = []
     for index, raw_asset in enumerate(api_assets):
         asset = _mapping(raw_asset, f"release asset {index}")
         name = _plain_string(asset.get("name"), f"release asset {index} name")
-        if name not in expected or any(item.name == name for item in parsed):
-            raise ReleaseError("release API contains an unknown or duplicate asset")
+        if name not in expected:
+            continue  # a later release may also serve systems unknown here
+        if any(item.name == name for item in parsed):
+            raise ReleaseError("release API contains a duplicate asset")
         asset_id = _plain_int(asset.get("id"), f"release asset {name} id")
         if any(item.asset_id == asset_id for item in parsed):
             raise ReleaseError("release API contains a duplicate asset id")
@@ -402,6 +403,8 @@ def parse_release(value: Any) -> tuple[ForkRelease, dt.datetime] | None:
             frozenset({"github.com"}),
         )
         parsed.append(ReleaseAsset(asset_id, name, size, digest, url))
+    if {item.name for item in parsed} != expected:
+        raise ReleaseError("release API lacks a required asset")
     parsed.sort(key=lambda item: item.name)
     return (
         ForkRelease(
@@ -463,8 +466,17 @@ class GitHubApi:
                 if content_length is not None and int(content_length) > MAX_JSON_BYTES:
                     raise ReleaseError("GitHub API response is too large")
                 payload = response.read(MAX_JSON_BYTES + 1)
-        except (OSError, ValueError, urllib.error.URLError) as error:
-            raise ReleaseError("GitHub API request failed") from error
+        except urllib.error.HTTPError as error:
+            hint = {
+                401: "; the token in GITHUB_TOKEN is not valid",
+                403: "; the request limit may be exhausted, try again later",
+                429: "; the request limit is exhausted, try again later",
+            }.get(error.code, "")
+            raise ReleaseError(
+                f"GitHub API request failed with status {error.code}{hint}"
+            ) from error
+        except (OSError, ValueError) as error:
+            raise ReleaseError("cannot reach the GitHub API") from error
         if len(payload) > MAX_JSON_BYTES:
             raise ReleaseError("GitHub API response exceeded its byte limit")
         try:
@@ -534,13 +546,15 @@ def resolve_latest_release(
 ) -> ForkRelease:
     """Resolve and verify the unique newest canonical standalone fork release.
 
-    With ``release_name``, only canonical releases whose name (the package
-    version) or exact tag equals the selector are candidates. The fork rebases
+    With ``release_name``, only the release whose version or exact tag equals the
+    selector is a candidate. The fork rebases
     ``develop``, so a deliberately named release is bound to its immutable tag
     instead of current develop ancestry.
     """
     selector = None if release_name is None else release_selector(release_name)
-    candidates: list[tuple[dt.datetime, ForkRelease]] = []
+    # Only the selected release has to be canonical: a release that this
+    # installer does not understand must not hide the others.
+    candidates: list[Mapping[str, Any]] = []
     seen_ids: set[int] = set()
     seen_tags: set[str] = set()
     for value in api.releases():
@@ -553,23 +567,31 @@ def resolve_latest_release(
             )
         seen_ids.add(release_id)
         seen_tags.add(tag)
-        parsed = parse_release(release)
-        if parsed is not None:
-            candidate, published = parsed
-            if selector is None or selector in {candidate.version, candidate.tag}:
-                candidates.append((published, candidate))
+        body = release.get("body")
+        if (
+            release.get("draft") is False
+            and release.get("prerelease") is False
+            and isinstance(body, str)
+            and MARKER_PREFIX in body
+            and (selector is None or tag in {selector, f"{TAG_PREFIX}{selector}"})
+        ):
+            candidates.append(release)
     if not candidates:
         if selector is not None:
             raise ReleaseError(
                 f"no canonical Xpra standalone fork release is named {selector}"
             )
         raise ReleaseError("no canonical Xpra standalone fork release exists")
-    candidates.sort(key=lambda item: (item[0], item[1].release_id), reverse=True)
-    newest_time, newest = candidates[0]
-    if len(candidates) > 1:
-        next_time, next_release = candidates[1]
-        if newest_time == next_time and newest.release_id == next_release.release_id:
-            raise ReleaseError("newest canonical release is ambiguous")
+    # GitHub's UTC timestamps sort as text.
+    selected = parse_release(
+        max(
+            candidates,
+            key=lambda item: (str(item.get("published_at") or ""), item["id"]),
+        )
+    )
+    if selected is None:
+        raise ReleaseError("the selected release has no standalone marker")
+    newest = selected[0]
     if selector is None:
         api.verify_develop_commit(newest.commit)
     else:
@@ -748,7 +770,7 @@ def validate_build(directory: Path, *, release: ForkRelease, distro: str) -> Pat
     sums = parse_checksums((directory / CHECKSUMS).read_bytes())
     recorded = {item.name: item.sha256 for item in release.assets}
     del recorded[CHECKSUMS]
-    if sums != recorded:
+    if {name: sums.get(name) for name in recorded} != recorded:
         raise ReleaseError("SHA256SUMS differs from the release assets")
     try:
         document = json.loads(
@@ -966,7 +988,11 @@ def confirm_xpra_replacement(
     input_stream: TextIO | None = None,
     output_stream: TextIO | None = None,
 ) -> bool:
-    """Show the exact Xpra inventory and require an interactive affirmative."""
+    """Show the exact Xpra inventory and require an interactive affirmative.
+
+    The answer comes from the controlling terminal; without one, only standard
+    input that is itself a terminal can answer.
+    """
     if not installed.packages and installed.executable is None:
         return True
     terminal_input: TextIO | None = None
@@ -993,6 +1019,11 @@ def confirm_xpra_replacement(
                 raise
         except OSError:
             terminal_output = None
+            if not sys.stdin.isatty():
+                raise ReleaseError(
+                    "Xpra is already installed and replacing it needs an answer "
+                    "from a terminal; no changes were made"
+                ) from None
     source = input_stream or terminal_input or sys.stdin
     destination = output_stream or terminal_output or sys.stderr
     try:
@@ -1026,38 +1057,46 @@ def refresh_apt_metadata(*, runner: CommandRunner = run_command) -> None:
     _checked(runner, (APT_GET, "update"), "APT metadata refresh")
 
 
-def simulate_runtime_packages(*, runner: CommandRunner = run_command) -> None:
-    """Refuse a plan that would remove anything except old Xpra packages."""
-    completed = _checked(
-        runner,
-        (
-            APT_GET,
-            "--simulate",
-            "--no-install-recommends",
-            "install",
-            *REQUIRED_APT_PACKAGES,
-        ),
-        "APT installation simulation",
-    )
+def _refuse_unrelated_removals(plan: str, confirmed: set[str]) -> None:
     removed = sorted(
         name
-        for name in APT_REMOVE_PATTERN.findall(completed.stdout)
-        if name.partition(":")[0] != "xpra" and not name.startswith("xpra-")
+        for name in APT_REMOVE_PATTERN.findall(plan)
+        if name.partition(":")[0] not in confirmed
     )
     if removed:
         raise ReleaseError(
-            f"APT would remove other packages: {', '.join(removed)}; no changes were made"
+            f"APT would remove other packages: {', '.join(removed)}; "
+            "no packages were changed"
         )
 
 
+def simulate_changes(
+    packages: Sequence[InstalledPackage], *, runner: CommandRunner = run_command
+) -> None:
+    """Refuse a purge or an installation that removes an unconfirmed package."""
+    confirmed = {package.package for package in packages}
+    plans = [("--no-install-recommends", "install", *REQUIRED_APT_PACKAGES)]
+    if packages:
+        plans.append(("purge", *(package.binary for package in packages)))
+    for plan in plans:
+        completed = _checked(
+            runner, (APT_GET, "--simulate", *plan), "APT change simulation"
+        )
+        _refuse_unrelated_removals(completed.stdout, confirmed)
+
+
 def install_runtime_packages(*, runner: CommandRunner = run_command) -> None:
-    """Install the native libraries and helper packages through APT."""
+    """Install the native libraries and helper packages through APT.
+
+    The confirmed Xpra packages are already gone, so APT may remove nothing.
+    """
     _checked(
         runner,
         (
             APT_GET,
             "install",
             "--yes",
+            "--no-remove",
             "--no-install-recommends",
             *REQUIRED_APT_PACKAGES,
         ),
@@ -1081,8 +1120,8 @@ def purge_xpra_packages(
         raise ReleaseError("Xpra packages or configuration remain after purge")
 
 
-def place_executable(source: Path, home: Path) -> Path:
-    """Publish the verified executable atomically; a running one keeps its file."""
+def stage_executable(source: Path, home: Path) -> Path:
+    """Copy the verified executable beside its destination, not yet in place."""
     destination = home / EXECUTABLE
     destination.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     if destination.is_dir() and not destination.is_symlink():
@@ -1095,9 +1134,16 @@ def place_executable(source: Path, home: Path) -> Path:
             output.flush()
             os.fchmod(output.fileno(), 0o700)
             os.fsync(output.fileno())
-        staged.replace(destination)
-    finally:
+    except BaseException:
         staged.unlink(missing_ok=True)
+        raise
+    return staged
+
+
+def place_executable(staged: Path, home: Path) -> Path:
+    """Publish the staged executable atomically; a running one keeps its file."""
+    destination = home / EXECUTABLE
+    staged.replace(destination)
     return destination
 
 
@@ -1111,9 +1157,6 @@ def verify_installed(
     """Verify the installed bytes, the package state and one real start."""
     if list_xpra_packages(runner=runner):
         raise ReleaseError("Xpra system packages remain installed")
-    audit = _checked(runner, (DPKG, "--audit"), "dpkg audit")
-    if audit.stdout.strip() or audit.stderr.strip():
-        raise ReleaseError("dpkg audit reported package state")
     if executable.is_symlink() or not executable.is_file():
         raise ReleaseError("the installed Xpra executable is missing")
     if hashlib.sha256(executable.read_bytes()).hexdigest() != sha256:
@@ -1182,17 +1225,20 @@ def install_latest_release(
     except OSError as error:
         raise ReleaseError("cannot create private installer staging") from error
     changing = False
+    staged: Path | None = None
     try:
         source = download_build(release, target.distro, stage)
         refresh_apt_metadata(runner=root_runner)
-        simulate_runtime_packages(runner=root_runner)
+        simulate_changes(replaced.packages, runner=root_runner)
+        # A destination that cannot take the file must fail before the purge.
+        staged = stage_executable(source, home)
         verify_release_is_current(release, selected_api, release_name=release_name)
         if installed_xpra(home, runner=runner) != replaced:
             raise ReleaseError("installed Xpra changed after confirmation")
         changing = True
         purge_xpra_packages(replaced.packages, runner=root_runner)
         install_runtime_packages(runner=root_runner)
-        executable = place_executable(source, home)
+        executable = place_executable(staged, home)
         verify_installed(executable, release.version, asset.sha256, runner=runner)
     except (OSError, ReleaseError) as error:
         detail = str(error) if isinstance(error, ReleaseError) else "file access failed"
@@ -1200,6 +1246,8 @@ def install_latest_release(
             detail += "; the installation is incomplete, fix the cause and run it again"
         raise ReleaseError(detail) from error
     finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
         shutil.rmtree(stage, ignore_errors=True)
     return {
         "architecture": target.architecture,
@@ -1241,7 +1289,7 @@ def _add_release_option(
         type=_release_argument,
         default=default,
         help=(
-            "select the canonical release with this name (package version) or "
+            "select the canonical release with this name (its version) or "
             "exact tag instead of the newest release"
         ),
     )

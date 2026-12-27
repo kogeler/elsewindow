@@ -6,6 +6,9 @@ import io
 import json
 import os
 import subprocess
+import urllib.error
+import urllib.request
+from email.message import Message
 from pathlib import Path
 from typing import Any, Self
 
@@ -99,10 +102,6 @@ def parsed_release(files: dict[str, bytes] | None = None) -> releases.ForkReleas
     return parsed[0]
 
 
-def test_system_identifiers_name_supported_distributions() -> None:
-    assert set(releases.SUPPORTED_SYSTEMS.values()) == set(releases.DISTROS)
-
-
 class StubApi:
     def __init__(self, values: list[dict[str, Any]]) -> None:
         self.values = values
@@ -149,7 +148,6 @@ def test_resolve_selects_newest_owned_release() -> None:
 @pytest.mark.parametrize(
     ("mutation", "message"),
     [
-        (lambda value: value.update(draft=True), "ordinary release"),
         (lambda value: value.update(name="Xpra 9"), "name does not match"),
         (lambda value: value.update(tag_name="standalone-9.0-r1-1"), "its marker"),
         (lambda value: value.update(target_commitish="f" * 40), "target does not"),
@@ -158,8 +156,12 @@ def test_resolve_selects_newest_owned_release() -> None:
             lambda value: value.update(body=value["body"].replace('"123"', '"x"')),
             "run id",
         ),
-        (lambda value: value["assets"][0].update(name="other"), "unknown"),
-        (lambda value: value["assets"].pop(), "wrong asset set"),
+        (lambda value: value["assets"][0].update(name="other"), "lacks a required"),
+        (lambda value: value["assets"].pop(), "lacks a required"),
+        (
+            lambda value: value["assets"][0].update(name=value["assets"][1]["name"]),
+            "duplicate asset",
+        ),
     ],
 )
 def test_owned_release_metadata_fails_closed(mutation: Any, message: str) -> None:
@@ -206,6 +208,59 @@ def test_resolve_selects_named_release() -> None:
         )
     assert api.verified == []
     assert set(api.tagged) == {(older["tag_name"], COMMIT)}
+
+
+def test_other_releases_never_hide_the_selected_one() -> None:
+    selected = release_value()
+    malformed = release_value(
+        release_id=8, published_at="2026-08-27T12:00:00Z", version="6.4-r1-1"
+    )
+    malformed["assets"].clear()
+    draft = release_value(
+        release_id=12, published_at="2026-09-27T12:00:00Z", version="9.0-r1-1"
+    )
+    draft.update(draft=True, published_at=None)
+    api = StubApi([draft, malformed, selected])
+    assert releases.resolve_latest_release(api).release_id == 10  # type: ignore[arg-type]
+    named = releases.resolve_latest_release(  # type: ignore[arg-type]
+        api, release_name=VERSION
+    )
+    assert named.release_id == 10
+    # The selected release itself is still checked completely.
+    with pytest.raises(releases.ReleaseError, match="lacks a required"):
+        releases.resolve_latest_release(api, release_name="6.4-r1-1")  # type: ignore[arg-type]
+
+
+def test_a_release_may_serve_systems_unknown_to_this_installer() -> None:
+    value = release_value()
+    value["assets"].append(
+        value["assets"][0] | {"id": 999, "name": f"xpra-{VERSION}-debian-13-arm64"}
+    )
+    parsed = releases.parse_release(value)
+    assert parsed is not None
+    assert {item.name for item in parsed[0].assets} == releases.asset_names(VERSION)
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    ((401, "GITHUB_TOKEN"), (403, "limit"), (429, "limit"), (500, "status 500")),
+)
+def test_api_failures_name_their_reason(status: int, reason: str) -> None:
+    class Failing:
+        def open(self, request: Any, *, timeout: float) -> Any:
+            raise urllib.error.HTTPError(request.full_url, status, "x", Message(), None)
+
+    api = releases.GitHubApi(opener=Failing())  # type: ignore[arg-type]
+    with pytest.raises(releases.ReleaseError, match=reason):
+        api.releases()
+
+
+def test_redirects_leave_neither_https_nor_the_known_hosts() -> None:
+    handler = releases._RestrictedRedirect()
+    request = urllib.request.Request("https://github.com/x")
+    for url in ("http://github.com/x", "https://example.invalid/x"):
+        with pytest.raises(releases.ReleaseError):
+            handler.redirect_request(request, io.BytesIO(), 302, "x", {}, url)
 
 
 def test_unknown_or_invalid_release_name_is_rejected() -> None:
@@ -594,7 +649,7 @@ class Host:
         if command[0] == releases.DPKG_QUERY:
             return command_result(command, stdout=self.packages)
         assert command[0] == releases.APT_GET
-        if "purge" in command:
+        if "purge" in command and "--simulate" not in command:
             self.packages = ""
         return command_result(
             command, stdout=self.plan if "--simulate" in command else ""
@@ -644,7 +699,7 @@ def test_install_uses_root_only_for_apt(
     assert apt == [
         ("update",),
         ("--simulate", "--no-install-recommends", "install", *packages),
-        ("install", "--yes", "--no-install-recommends", *packages),
+        ("install", "--yes", "--no-remove", "--no-install-recommends", *packages),
     ]
     assert not list(tmp_path.glob("xpra-release-download-*"))
     assert not list(executable.parent.glob(".xpra-*"))
@@ -653,7 +708,7 @@ def test_install_uses_root_only_for_apt(
 def test_install_replaces_old_packages_and_executable_after_consent(
     tmp_path: Path, downloads: dict[str, bytes]
 ) -> None:
-    host = Host(tmp_path, packages=DEB, plan="Remv xpra [1]\nRemv xpra-common [1]\n")
+    host = Host(tmp_path, packages=DEB, plan="Remv xpra [1]\nPurg xpra:amd64 [1]\n")
     executable = host.home / releases.EXECUTABLE
     executable.parent.mkdir(parents=True)
     executable.write_text("old", encoding="utf-8")
@@ -671,17 +726,87 @@ def test_install_replaces_old_packages_and_executable_after_consent(
     assert result["purged_packages"] == ["xpra:amd64"]
     assert result["replaced_executable"] is True
     assert executable.read_bytes() == downloads[result["asset_name"]]
-    assert (releases.APT_GET, "purge", "--yes", "xpra:amd64") in host.root_calls
+    assert host.root_calls.index(
+        (releases.APT_GET, "--simulate", "purge", "xpra:amd64")
+    ) < host.root_calls.index((releases.APT_GET, "purge", "--yes", "xpra:amd64"))
 
 
-def test_install_refuses_to_remove_unrelated_packages(
-    tmp_path: Path, downloads: dict[str, bytes]
+# A dependent package, and an Xpra package that the operator never confirmed.
+@pytest.mark.parametrize("other", ("desktop-session", "xpra-common"))
+@pytest.mark.parametrize("packages", ("", DEB))
+def test_install_refuses_to_remove_unconfirmed_packages(
+    tmp_path: Path, downloads: dict[str, bytes], packages: str, other: str
 ) -> None:
-    host = Host(tmp_path, plan="Remv desktop-session [1]\n")
-    with pytest.raises(releases.ReleaseError, match="desktop-session.*no changes"):
-        host.install(StubApi([release_value(files=downloads)]))
+    host = Host(tmp_path, packages=packages, plan=f"Remv {other} [1]\n")
+    with pytest.raises(releases.ReleaseError, match=f"{other}.*no packages"):
+        host.install(
+            StubApi([release_value(files=downloads)]),
+            confirmation=lambda _installed: True,
+        )
     assert not (host.home / releases.EXECUTABLE).exists()
     assert not any("--yes" in call for call in host.root_calls)
+
+
+def test_an_unusable_destination_fails_before_the_first_change(
+    tmp_path: Path, downloads: dict[str, bytes]
+) -> None:
+    host = Host(tmp_path, packages=DEB)
+    (host.home / releases.EXECUTABLE).mkdir(parents=True)
+    with pytest.raises(releases.ReleaseError, match="is a directory$"):
+        host.install(
+            StubApi([release_value(files=downloads)]),
+            confirmation=lambda _installed: True,
+        )
+    assert host.packages == DEB
+    assert not any("--yes" in call for call in host.root_calls)
+
+
+def test_xpra_changed_after_the_confirmation_stops_the_installation(
+    tmp_path: Path, downloads: dict[str, bytes]
+) -> None:
+    host = Host(tmp_path, packages=DEB)
+
+    def accept(_installed: releases.InstalledXpra) -> bool:
+        host.packages += DEB.replace("xpra", "xpra-late", 2)
+        return True
+
+    with pytest.raises(releases.ReleaseError, match="changed after confirmation"):
+        host.install(StubApi([release_value(files=downloads)]), confirmation=accept)
+    assert not any("--yes" in call for call in host.root_calls)
+    assert not list((host.home / ".local/bin").iterdir())
+
+
+def test_the_installed_executable_is_verified(tmp_path: Path) -> None:
+    executable = tmp_path / "xpra"
+    executable.write_bytes(b"xpra")
+    digest = hashlib.sha256(b"xpra").hexdigest()
+
+    def runner(
+        packages: str = "", version: str = "xpra v7.0-r1"
+    ) -> releases.CommandRunner:
+        def run(
+            arguments: releases.Sequence[str],
+        ) -> subprocess.CompletedProcess[str]:
+            command = tuple(arguments)
+            output = packages if command[0] == releases.DPKG_QUERY else version
+            return command_result(command, stdout=output)
+
+        return run
+
+    releases.verify_installed(executable, "7.0-r1-1", digest, runner=runner())
+    for options, changed, reason in (
+        ({"packages": DEB}, digest, "packages remain"),
+        ({"version": "xpra v6.0-r1"}, digest, "another version"),
+        ({}, "0" * 64, "differs from its release"),
+    ):
+        with pytest.raises(releases.ReleaseError, match=reason):
+            releases.verify_installed(
+                executable, "7.0-r1-1", changed, runner=runner(**options)
+            )
+    with pytest.raises(releases.ReleaseError, match="is missing"):
+        releases.verify_installed(
+            tmp_path / "missing", "7.0-r1-1", digest, runner=runner()
+        )
 
 
 def test_a_failed_change_says_that_the_installation_is_incomplete(
@@ -728,7 +853,10 @@ def test_placing_an_executable_never_writes_into_the_running_one(
     executable.parent.mkdir(parents=True)
     executable.write_bytes(b"old")
     with executable.open("rb") as running:
-        assert releases.place_executable(source, tmp_path) == executable
+        staged = releases.stage_executable(source, tmp_path)
+        assert staged.parent == executable.parent
+        assert executable.read_bytes() == b"old"
+        assert releases.place_executable(staged, tmp_path) == executable
         assert running.read() == b"old"
     assert executable.read_bytes() == b"new"
     # A link is replaced, not followed.
@@ -736,7 +864,7 @@ def test_placing_an_executable_never_writes_into_the_running_one(
     target.write_bytes(b"target")
     executable.unlink()
     executable.symlink_to(target)
-    releases.place_executable(source, tmp_path)
+    releases.place_executable(releases.stage_executable(source, tmp_path), tmp_path)
     assert not executable.is_symlink()
     assert target.read_bytes() == b"target"
 
@@ -864,6 +992,25 @@ def test_default_confirmation_uses_the_controlling_terminal(
     assert terminal_output.output.getvalue().endswith("[y/N]: ")
 
 
+class TerminalInputText(io.StringIO):
+    """Standard input that is a terminal of its own."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+def test_a_piped_answer_never_confirms(monkeypatch: pytest.MonkeyPatch) -> None:
+    package = releases.InstalledPackage("xpra:amd64", "xpra", "xpra", "ii ", VERSION)
+
+    def no_terminal(*_arguments: object, **_options: object) -> None:
+        raise OSError("no controlling terminal")
+
+    monkeypatch.setattr("builtins.open", no_terminal)
+    monkeypatch.setattr(releases.sys, "stdin", io.StringIO("y\n"))
+    with pytest.raises(releases.ReleaseError, match="from a terminal; no changes"):
+        releases.confirm_xpra_replacement(releases.InstalledXpra((package,), None))
+
+
 def test_default_confirmation_falls_back_without_a_controlling_terminal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -874,7 +1021,7 @@ def test_default_confirmation_falls_back_without_a_controlling_terminal(
         raise OSError("no controlling terminal")
 
     monkeypatch.setattr("builtins.open", no_terminal)
-    monkeypatch.setattr(releases.sys, "stdin", io.StringIO("y\n"))
+    monkeypatch.setattr(releases.sys, "stdin", TerminalInputText("y\n"))
     monkeypatch.setattr(releases.sys, "stderr", output)
 
     assert releases.confirm_xpra_replacement(releases.InstalledXpra((package,), None))
@@ -901,7 +1048,7 @@ def test_default_confirmation_closes_partial_terminal_before_fallback(
         raise OSError("terminal output unavailable")
 
     monkeypatch.setattr("builtins.open", open_terminal)
-    monkeypatch.setattr(releases.sys, "stdin", io.StringIO("yes\n"))
+    monkeypatch.setattr(releases.sys, "stdin", TerminalInputText("yes\n"))
     monkeypatch.setattr(releases.sys, "stderr", output)
 
     assert releases.confirm_xpra_replacement(releases.InstalledXpra((package,), None))

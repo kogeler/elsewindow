@@ -126,7 +126,7 @@ jobs:
         with:
           python-version: "3.14"
       - name: Build and smoke the native executable
-        run: make standalone smoke-standalone SYSTEM_PYTHON=python
+        run: make standalone smoke-standalone reproducibility-standalone SYSTEM_PYTHON=python
       - name: Preserve exact standalone release candidate
         if: inputs.upload_release_artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

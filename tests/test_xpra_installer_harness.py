@@ -35,3 +35,5 @@ def test_acceptance_binds_the_result_to_the_release_and_account() -> None:
     for name in result:
         with pytest.raises(acceptance.AcceptanceError, match="differs"):
             acceptance.expected_result(result | {name: "other"}, release, "debian-13")
+    migrated = result | {"purged_packages": ["xpra"]}
+    acceptance.expected_result(migrated, release, "debian-13", ("xpra",))

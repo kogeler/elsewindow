@@ -857,6 +857,58 @@ def test_quic_service_records_why_its_listener_never_came_up(
     assert not (registry / f"{key}.outcome").exists()
 
 
+def test_quic_service_without_a_certificate_ends_and_keeps_refused_files(
+    registry: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    from elsewindow import quic
+
+    runtime = tmp_path_factory.mktemp("runtime")
+    runtime.chmod(0o700)
+    key, token = "a" * 64, "b" * 32
+    # Someone made the material directory readable for others.
+    directory = runtime / quic.MATERIAL_ROOT / key
+    directory.mkdir(parents=True)
+    directory.parent.chmod(0o700)
+    directory.chmod(0o755)
+    (directory / quic.KEY_NAME).write_text("foreign", encoding="utf-8")
+    agent.write_record(
+        registry,
+        {
+            "schema": agent.QUIC_SCHEMA,
+            "key": key,
+            "log_session": "d" * 64,
+            "token": token,
+            "cwd": str(registry),
+            "environment": {},
+            "server": [sys.executable, "-c", "raise SystemExit(0)"],
+            "transport": "quic",
+            "quic": {
+                "ports": [14600],
+                "binds": ["::"],
+                "directory": str(directory),
+                "port": None,
+                "cert_sha256": None,
+            },
+        },
+    )
+    monkeypatch.setenv("INVOCATION_ID", "c" * 32)
+    monkeypatch.chdir(registry)
+    signals = {
+        selected: signal.getsignal(selected)
+        for selected in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)
+    }
+    try:
+        with pytest.raises(agent.AgentError, match="cannot create the remote QUIC"):
+            agent.serve({"key": key, "token": token})
+    finally:
+        for selected, handler in signals.items():
+            signal.signal(selected, handler)
+    assert agent.read_record(registry, key) is None
+    assert (directory / quic.KEY_NAME).read_text(encoding="utf-8") == "foreign"
+
+
 def test_linger_queries_and_activation_are_uid_scoped(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

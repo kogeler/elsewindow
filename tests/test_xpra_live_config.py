@@ -11,52 +11,6 @@ import pytest
 
 from elsewindow import live_config
 
-NETWORK_TABLE_START = "<!-- BEGIN GENERATED XPRA NETWORK PROFILES -->"
-NETWORK_TABLE_END = "<!-- END GENERATED XPRA NETWORK PROFILES -->"
-ENCODING_TABLE_START = "<!-- BEGIN GENERATED XPRA ENCODING PROFILES -->"
-ENCODING_TABLE_END = "<!-- END GENERATED XPRA ENCODING PROFILES -->"
-
-
-def _network_table() -> str:
-    default, profiles = live_config.load_network_profiles()
-    lines = [
-        NETWORK_TABLE_START,
-        "| Profile | Minimum quality | Minimum speed | Auto refresh | Refresh rate | Bandwidth limit |",
-        "|---|---:|---:|---:|---:|---:|",
-    ]
-    for name, profile in profiles.items():
-        label = f"`{name}`" + (" (default)" if name == default else "")
-        bandwidth = profile.bandwidth_limit
-        if bandwidth == "0":
-            bandwidth_label = "unlimited (`0`)"
-        else:
-            bandwidth_label = (
-                bandwidth.replace("Mbps", " Mbps")
-                .replace("Gbps", " Gbps")
-                .replace("Kbps", " Kbps")
-            )
-        lines.append(
-            f"| {label} | {profile.min_quality} | {profile.min_speed} | "
-            f"{profile.auto_refresh_delay_seconds:.2f} s | "
-            f"{profile.refresh_rate_hz} Hz | {bandwidth_label} |"
-        )
-    lines.append(NETWORK_TABLE_END)
-    return "\n".join(lines)
-
-
-def _encoding_table() -> str:
-    lines = [
-        ENCODING_TABLE_START,
-        "| CLI value | Canonical transport and policy |",
-        "|---|---|",
-    ]
-    lines.extend(
-        f"| `{public}` | `{transport}.{policy}` |"
-        for public, (transport, policy) in live_config.ENCODING_PROFILE_POLICIES.items()
-    )
-    lines.append(ENCODING_TABLE_END)
-    return "\n".join(lines)
-
 
 def test_mirrors_drive_every_production_block_without_option_copies() -> None:
     default, profiles = live_config.load_network_profiles()
@@ -107,22 +61,6 @@ def test_mirrored_configuration_parser_fails_closed_generically(tmp_path: Path) 
         candidate.write_text("\n".join(lines) + "\n", encoding="utf-8")
         with pytest.raises(live_config.LiveConfigError, match="unsafe whitespace"):
             live_config.load_strict_yaml(candidate)
-
-
-def test_documented_network_table_is_rendered_from_the_mirror() -> None:
-    documentation = (Path(__file__).resolve().parents[1] / "doc/cli.md").read_text(
-        encoding="utf-8"
-    )
-    start = documentation.index(NETWORK_TABLE_START)
-    end = documentation.index(NETWORK_TABLE_END, start) + len(NETWORK_TABLE_END)
-
-    assert documentation[start:end] == _network_table()
-
-    encoding_start = documentation.index(ENCODING_TABLE_START)
-    encoding_end = documentation.index(ENCODING_TABLE_END, encoding_start) + len(
-        ENCODING_TABLE_END
-    )
-    assert documentation[encoding_start:encoding_end] == _encoding_table()
 
 
 def test_unknown_profile_and_policy_are_rejected() -> None:

@@ -16,7 +16,7 @@ secret are delivered through that same SSH connection.
 
 Elsewindow runs on Linux with OpenSSH, `false`, and a local graphical session.
 Both hosts need the [maintained Xpra build](#installing-the-maintained-xpra-build)
-in `~/.local/bin/xpra`; the remote host also needs a system Python 3.
+in `~/.local/bin/xpra` and a system Python 3.
 [Optional desktop features](doc/cli.md#optional-desktop-features)
 have separate system prerequisites: missing support produces a warning and
 disables only that feature for the session. Startup never installs packages.
@@ -28,7 +28,7 @@ latest published Python release (CPython 3.13 or 3.14) with pip or pipx:
 python3.14 -m pip install elsewindow
 # or: pipx install elsewindow
 elsewindow --diagnose
-elsewindow --ssh-alias agents-a -- xterm
+elsewindow --ssh-alias workstation -- xterm
 ```
 
 The version prepared by this source tree is recorded only in [`.version`](.version).
@@ -75,8 +75,9 @@ trust boundaries.
 [`tools/install_xpra_release.py`](tools/install_xpra_release.py) is a
 standard-library installer for amd64 Debian 13 and Ubuntu 26.04. Run it on both
 hosts as the account that uses Xpra. It resolves the newest canonical standalone
-release from `kogeler/xpra:develop`, verifies the executable against every
-record of that release, installs the native libraries with APT, and puts the
+release from `kogeler/xpra:develop`, verifies the executable against the digest
+that GitHub reports, the release's `SHA256SUMS`, and the identity in its build
+manifest, installs the native libraries with APT, and puts the
 executable at `~/.local/bin/xpra`. That one file holds Python, Xpra, and all of
 its Python packages; nothing from the system Python is used. Elsewindow always
 looks there, so `PATH` does not matter.
@@ -122,7 +123,7 @@ chmod 0755 ./elsewindow-linux-amd64
 ```
 
 The first start unpacks it once into `~/.cache/elsewindow/`; later starts run
-from there, and a new version removes the old one when no session uses it.
+from there, and a start removes other versions that were not used for a week.
 There is no arm64 executable until the Xpra fork publishes arm64 builds.
 
 ## Documentation
@@ -146,14 +147,16 @@ file, and advertised `llms.txt` route without network access.
 
 ## Automatic Live Validation
 
-`make live-test` resolves the newest fork release, builds checksum-bound Ubuntu
-target and Debian client images, and runs ordinary and persistent lifecycle cases
-on a private rootless Podman network. The payload excludes `elsewindow/` source
-and clean-installs the already verified wheel. The harness generates a fresh
+`make live-test` resolves the fork release pinned in
+[`XPRA_TEST_RELEASE`](XPRA_TEST_RELEASE), builds checksum-bound Ubuntu target and
+Debian client images, and runs every ordinary and persistent lifecycle case over
+both transports, SSH and QUIC, on a private rootless Podman network. A last case
+covers the refusals of the QUIC listener. The payload excludes `elsewindow/`
+source and carries the built standalone executable. The harness generates a fresh
 Ed25519 key, performs exactly one authentication per invocation, verifies a visible
 window and picture updates through the production profile assembler, preserves
 an unrelated session, and removes only its labelled containers and network.
-All wheel, test, and key material enters through validated tar streams; the
+All product, test, and key material enters through validated tar streams; the
 test uses no host bind, data volume, or copy channel.
 
 Persistent cases exercise real systemd user services, linger consent, resumption

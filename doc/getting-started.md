@@ -4,7 +4,8 @@
 
 - Linux with OpenSSH and `false` locally;
 - the maintained fork's Xpra at `~/.local/bin/xpra` on both hosts;
-- a system Python 3 on the remote host, which runs Elsewindow's supervisor;
+- a system Python 3 on both hosts: it runs Elsewindow's supervisor on the remote
+  host and its notification, portal and graphics checks on both;
 - a local graphical session and a remote Linux account capable of running the
   Wayland Xpra server.
 
@@ -45,10 +46,14 @@ tag) after `/usr/bin/python3 -`. Run the helper again to update.
 The first start of each release unpacks about 270 MB into `~/.cache/xpra/`. A
 running session keeps its version; an unused one is removed at a later start.
 If the home directory is mounted `noexec`, set `SCIE_BASE` to another directory
-for the account.
+in the account's environment, on the remote host also for its SSH commands. The
+standalone Elsewindow honours the same variable. In such a shared directory the
+current Xpra release removes Elsewindow's unpacked copy while Elsewindow is not
+running; the next start only unpacks it again.
 
 Earlier Elsewindow releases used Xpra system packages and a local Python
-environment. The helper offers to purge the packages. The old environment in
+environment. The helper offers to purge the packages; exit applications of
+persistent sessions first, because they still run on them. The old environment in
 `~/.local/share/elsewindow/` is no longer used and can be deleted.
 
 ## Install The Python Command
@@ -91,7 +96,7 @@ publishes arm64 builds.
 ```bash
 chmod 0755 ./elsewindow-linux-amd64
 ./elsewindow-linux-amd64 --diagnose
-./elsewindow-linux-amd64 --ssh-alias agents-a -- xterm
+./elsewindow-linux-amd64 --ssh-alias workstation -- xterm
 ```
 
 ## Start An Application
@@ -99,7 +104,7 @@ chmod 0755 ./elsewindow-linux-amd64
 With a trusted OpenSSH alias:
 
 ```bash
-elsewindow --ssh-alias agents-a -- xterm
+elsewindow --ssh-alias workstation -- xterm
 ```
 
 With a direct host:
@@ -114,7 +119,7 @@ local-to-remote clipboard synchronization:
 
 ```bash
 elsewindow \
-  --ssh-alias agents-a \
+  --ssh-alias workstation \
   --encoding-profile h264 \
   --network-profile gigabit_lan \
   --clipboard=to-server \

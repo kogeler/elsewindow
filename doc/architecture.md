@@ -222,7 +222,8 @@ same scheme that the Xpra fork uses. The inputs are pinned in
 unpacks the tree into `~/.cache/elsewindow/<digest>/`, and later starts run from
 there. A start-up hook in every process of that interpreter removes the
 launcher's variables before any child can inherit them, holds a shared lock on
-its own release, and lets a new release remove the ones that no process holds.
+its own release, and removes other Elsewindow releases that no process holds and
+none started for a week.
 The interpreter runs isolated, so the caller's Python environment has no effect.
 The executable contains neither Xpra nor system drivers. Builds for arm64 stay
 disabled until the Xpra fork publishes arm64 executables.

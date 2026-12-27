@@ -12,6 +12,7 @@ from tools.runtime_dependency import runtime_version
 
 from .process import (
     CLIENT_ELSEWINDOW,
+    CLIENT_ELSEWINDOW_PYTHON,
     CLIENT_ELSEWINDOW_TREE,
     CLIENT_HOME,
     CLIENT_XPRA,
@@ -294,7 +295,10 @@ def provision_client(
             "-ceu",
             'install -D -m 0755 "$1" "$2"; "$2" --version; '
             'set -- "$3" "$4" "$HOME/.cache/$3"/[0-9a-f]*/"$3.tar.gz"; '
-            'test "$#" -eq 3; ln -s "$3" "$2"',
+            'test "$#" -eq 3; ln -s "$3" "$2"; '
+            # One stable name for the interpreter, whatever its minor version.
+            'set -- "$2" "$3"/python/bin/python3.*; test "$#" -eq 2; '
+            'ln -s "$2" "$1-python"',
             "install-standalone",
             source,
             executable,
@@ -313,7 +317,7 @@ def provision_client(
     podman_exec(
         resources,
         client,
-        f"{CLIENT_ELSEWINDOW_TREE}/python/bin/python3.14",
+        CLIENT_ELSEWINDOW_PYTHON,
         "-I",
         "-c",
         probe,

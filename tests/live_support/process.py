@@ -30,6 +30,8 @@ CLIENT_XPRA = f"{CLIENT_HOME}/.local/bin/xpra"
 # Stable names for the unpacked releases, whose interpreters run the fixtures.
 CLIENT_ELSEWINDOW_TREE = "/work/elsewindow-tree"
 CLIENT_XPRA_TREE = "/work/xpra-tree"
+CLIENT_ELSEWINDOW_PYTHON = f"{CLIENT_ELSEWINDOW_TREE}-python"
+CLIENT_XPRA_PYTHON = f"{CLIENT_XPRA_TREE}-python"
 OWNER_LABEL = "io.elsewindow.live.owner"
 RUN_LABEL = "io.elsewindow.live.run"
 CLEANUP_ATTEMPTS = 5

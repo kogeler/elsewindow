@@ -136,8 +136,10 @@ def test_quic_aliases_follow_the_same_rules() -> None:
     assert (args.ssh_alias, args.quic_host, args.quic_bind) == ("home", None, None)
     assert args.transport == "quic"
     args, _explicit = _parse(["--quic-host", "other.example", "--", "x"], environment)
+    # Any other option of the group overrides only its own alias.
     assert args.quic_host == "other.example"
-    assert args.ssh_alias is None and args.quic_bind is None
+    assert args.ssh_alias == "workstation"
+    assert args.quic_bind == ["192.0.2.4", "2001:db8::4"]
 
 
 def test_alias_errors_name_the_variable_and_the_reason(

@@ -49,6 +49,37 @@ INSTALLER_HOME: Final = f"/home/{INSTALLER_USER}"
 EXECUTABLE: Final = f"{INSTALLER_HOME}/{installer.EXECUTABLE}"
 MAX_TERMINAL_OUTPUT: Final = 2 * 1024 * 1024
 
+OLD_XPRA_PACKAGES = ("xpra", "xpra-client", "xpra-common")
+DEPENDENT_PACKAGE = "elsewindow-fixture-dependent"
+# Local stand-ins for the system packages that earlier releases installed.
+OLD_PACKAGES = r"""
+work=$(mktemp -d)
+package() {
+    mkdir -p "$work/$1/DEBIAN" "$work/$1/usr/share/xpra-fixture" "$work/$1/etc/xpra"
+    printf '%s\n' "Package: $1" 'Version: 1.0' 'Architecture: all' \
+        'Maintainer: fixture <fixture@example.invalid>' "Depends: $2" \
+        'Description: installer acceptance fixture' > "$work/$1/DEBIAN/control"
+    test -n "$2" || sed -i '/^Depends:/d' "$work/$1/DEBIAN/control"
+    echo fixture > "$work/$1/usr/share/xpra-fixture/$1"
+    echo fixture > "$work/$1/etc/xpra/$1.conf"
+    echo "/etc/xpra/$1.conf" > "$work/$1/DEBIAN/conffiles"
+    dpkg-deb --root-owner-group --build "$work/$1" "$work/$1.deb" >/dev/null
+}
+package xpra-common ''
+package xpra xpra-common
+package xpra-client xpra-common
+package elsewindow-fixture-dependent xpra
+dpkg --install "$work"/*.deb >/dev/null
+dpkg --remove xpra-client >/dev/null
+rm -rf "$work"
+"""
+
+
+LEFTOVERS = (
+    "dpkg-query --show --showformat='${Package}\\n' | grep '^xpra' || true; "
+    "find /etc/xpra /usr/share/xpra-fixture 2>/dev/null || true"
+)
+
 
 class AcceptanceError(RuntimeError):
     """Raised when installer acceptance cannot prove its contract."""
@@ -367,7 +398,10 @@ def prepare_image(distro: str, base: str) -> tuple[str, str, str]:
 
 
 def expected_result(
-    result: Mapping[str, Any], release: installer.ForkRelease, distro: str
+    result: Mapping[str, Any],
+    release: installer.ForkRelease,
+    distro: str,
+    purged: Sequence[str] = (),
 ) -> None:
     asset = release.executable(distro)
     expected = {
@@ -377,7 +411,7 @@ def expected_result(
         "commit": release.commit,
         "distro": distro,
         "executable": EXECUTABLE,
-        "purged_packages": [],
+        "purged_packages": list(purged),
         "release_id": release.release_id,
         "tag": release.tag,
         "version": release.version,
@@ -464,8 +498,41 @@ def run_system(
         if text(inventory_command) != inventory_before_decline:
             raise AcceptanceError("declined installer confirmation changed the system")
 
+        # The earlier installation: real packages that own files, one of them
+        # removed with its configuration kept, and a package that needs Xpra.
+        run((PODMAN, "exec", name, "/bin/sh", "-ceu", OLD_PACKAGES))
+        inventory_before_refusal = text(inventory_command)
+        refused = run_terminal_installer(install_command, answer=b"yes\n")
+        refused_output = terminal_text(refused)
+        if (
+            refused.returncode != 2
+            or f"would remove other packages: {DEPENDENT_PACKAGE};"
+            not in refused_output
+        ):
+            raise AcceptanceError(
+                "installer did not refuse to remove a dependent package: "
+                + refused_output[-2048:].strip()
+            )
+        if text(inventory_command) != inventory_before_refusal:
+            raise AcceptanceError("the refused installation changed the system")
+        run(
+            (PODMAN, "exec", name, "/usr/bin/dpkg", "--purge", DEPENDENT_PACKAGE),
+        )
+
         replacement = terminal_json_output(install_command, answer=b"yes\n")
-        expected_result(replacement, pinned, distro)
+        expected_result(replacement, pinned, distro, OLD_XPRA_PACKAGES)
+        leftover = run(
+            (
+                PODMAN,
+                "exec",
+                name,
+                "/bin/sh",
+                "-ceu",
+                LEFTOVERS,
+            )
+        ).stdout
+        if leftover.strip():
+            raise AcceptanceError("the purge left Xpra packages or files behind")
         if replacement.get("replaced_executable") is not True:
             raise AcceptanceError("the replacement did not report the old executable")
         return {

@@ -5,7 +5,7 @@
 
 The launcher unpacks each release once into its own cache directory, named by
 the release's digest. Every running process holds a shared kernel lock on its
-release, so a start can remove the releases that nothing uses any more.
+release, so a start can remove the releases that nothing has used for a while.
 """
 
 from __future__ import annotations
@@ -21,8 +21,12 @@ from pathlib import Path
 RELEASE = re.compile(r"[0-9a-f]{64}")
 DISCARDED = re.compile(r"\.discarded-[0-9a-f]{64}-[0-9]+")
 LOCK = "in-use.lock"
-# Another release may have been unpacked just now, before its process locks it.
-UNPACK_SECONDS = 60
+# Only Elsewindow's releases have this entry: SCIE_BASE may name one cache for
+# several products.
+PAYLOAD = "elsewindow.tar.gz"
+# Between the launcher's look at a release and the lock of its process nothing
+# protects it, so only a release without any recent start is removed.
+UNUSED_SECONDS = 7 * 24 * 3600
 LAUNCHER_VARIABLES = ("SCIE", "SCIE_ARGV0", "SCIE_BOOT")
 
 
@@ -40,12 +44,22 @@ def _lock(directory: Path, mode: int) -> int:
 
 def hold(directory: Path) -> None:
     """Keep this release for the life of the process; its children do not hold it."""
-    _lock(directory, fcntl.LOCK_SH)
+    os.utime(_lock(directory, fcntl.LOCK_SH))
+
+
+def recently_used(directory: Path) -> bool:
+    """Whether the release was unpacked or started lately."""
+    times = [directory.lstat().st_mtime]
+    try:
+        times.append((directory / LOCK).lstat().st_mtime)
+    except FileNotFoundError:
+        pass
+    return time.time() - max(times) < UNUSED_SECONDS
 
 
 def discard(directory: Path) -> None:
-    """Remove one unpacked release unless it is new or a process holds it."""
-    if time.time() - directory.lstat().st_mtime < UNPACK_SECONDS:
+    """Remove one unpacked release unless it is recent or a process holds it."""
+    if recently_used(directory):
         return
     descriptor = _lock(directory, fcntl.LOCK_EX)
     try:
@@ -61,7 +75,11 @@ def discard_unused(current: Path) -> None:
     for entry in current.parent.iterdir():
         if DISCARDED.fullmatch(entry.name):
             shutil.rmtree(entry, ignore_errors=True)
-        elif RELEASE.fullmatch(entry.name) and entry != current:
+        elif (
+            RELEASE.fullmatch(entry.name)
+            and entry != current
+            and (entry / PAYLOAD).is_dir()
+        ):
             try:
                 discard(entry)
             except OSError:

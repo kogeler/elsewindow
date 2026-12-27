@@ -42,6 +42,7 @@ PACKAGE_FILES = {
     "session.py",
     "session_bus.py",
 }
+STANDALONE_PREFIX = "elsewindow-linux-"
 PROJECT_URLS = {
     "Homepage, https://kogeler.github.io/elsewindow/",
     "Documentation, https://kogeler.github.io/elsewindow/",
@@ -443,7 +444,12 @@ def verify(directory: Path, *, root: Path, epoch: int) -> tuple[Path, Path]:
     version = (root / ".version").read_text(encoding="utf-8").strip()
     wheel = directory / f"elsewindow-{version}-py3-none-any.whl"
     sdist = directory / f"elsewindow-{version}.tar.gz"
-    actual = {path.name for path in directory.iterdir() if path.is_file()}
+    # The executable has its own verifier and may already be there.
+    actual = {
+        path.name
+        for path in directory.iterdir()
+        if path.is_file() and not path.name.startswith(STANDALONE_PREFIX)
+    }
     if actual != {wheel.name, sdist.name}:
         raise DistributionError(f"distribution inventory differs: {sorted(actual)}")
     for path in (wheel, sdist):

@@ -1,8 +1,8 @@
-# Xpra fork package release used by every Elsewindow test gate.
+# Xpra fork standalone release used by every Elsewindow test gate.
 #
 # `make xpra-images` (live tests) and `make xpra-installer-test` resolve exactly
 # this canonical kogeler/xpra release instead of the newest one. Write one
-# release name (the package version) or exact release tag on the only
+# release name (its version) or exact release tag on the only
 # non-comment line. The standalone installer's default for users is unchanged:
 # it still installs the newest release.
 #

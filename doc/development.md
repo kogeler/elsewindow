@@ -74,9 +74,10 @@ YAML-to-argv assembly, lifecycle failures and cleanup, public Xpra command
 integration, release validation, image provenance, and the installer harness.
 Journal tests use private Unix datagram receivers, including the isolated
 remote source bootstrap, and never send unit-test records to the host journal.
-The [CLI reference](cli.md) is the single option reference. Tests compare its
-complete option inventory, defaults, and choices with the production parser;
-the profile tables are checked against the packaged YAML mirrors.
+The [CLI reference](cli.md) is the single option reference. `make cli-reference`,
+part of `make check`, compares its complete option inventory, aliases, defaults,
+and choices with the production parser, and its profile tables with the packaged
+YAML mirrors.
 
 Run the destructive package acceptance only on a host with rootless Podman:
 
@@ -87,8 +88,10 @@ make xpra-installer-test
 It builds fresh Debian 13 and Ubuntu 26.04 containers and installs the
 [pinned Xpra test release](#pinned-xpra-test-release) by running the installer
 with `--release` and that release's exact tag. Each guest validates a clean
-installation as an ordinary user, a declined replacement, and a confirmed
-replacement by that same release. The gate never requires any other release and never installs
+installation as an ordinary user, a declined replacement, a refusal while an
+unrelated package depends on old Xpra system packages, and a confirmed
+replacement that purges those packages. Small fixture packages stand in for the
+packages of earlier releases. The gate never requires any other release and never installs
 host packages.
 
 ### Standalone system installer
@@ -105,12 +108,13 @@ and a freshness check before the first change re-resolves the same selector.
 
 The helper runs as the account that uses Xpra and refuses to run under `sudo`.
 When Xpra system packages or an earlier executable exist, it prints each one
-and accepts only interactive `y` or `yes` from `/dev/tty`. It then
+and accepts only interactive `y` or `yes` from a terminal. It then
 validates release metadata and ancestry, downloads the build into a private
 stage, and checks sizes, SHA-256 digests, `SHA256SUMS`, and the build manifest.
-It calls `/usr/bin/sudo` itself for APT only: update, a simulation that must not
-remove any unrelated package, the purge of the confirmed Xpra packages, and the
-installation of one fixed package list for both roles and distributions. That
+It calls `/usr/bin/sudo` itself for APT only: update, simulations of the purge
+and the installation that must not remove any unconfirmed package, the purge of
+the confirmed Xpra packages, and the installation, with `--no-remove`, of one
+fixed package list for both roles and distributions. That
 list, `REQUIRED_APT_PACKAGES`, holds what the fork's `standalone.md` requires for
 a server and a client, its optional packages for the features Elsewindow uses,
 and Elsewindow's own notification and portal prerequisites. Compare it with
@@ -146,14 +150,20 @@ The pin only stabilizes the gates. The standalone installer and the documented
 user installation still install the newest release by default, so a newer fork
 release can work for users while the gates still test the pinned one.
 
+The fork keeps only its three newest standalone releases and deletes older ones
+with their tags. Move the pin before the third newer release appears: once the
+pinned release is gone, every gate that needs it fails with `no canonical Xpra
+standalone fork release is named`.
+
 To move the pin:
 
 1. Run `make xpra-release-status XPRA_RELEASE=` to see the newest release.
-2. Write its name to `XPRA_TEST_RELEASE`.
-3. Run `make xpra-images`, the complete `make live-test` (resuming failed cases
+2. Compare its `standalone.md` with `REQUIRED_APT_PACKAGES`.
+3. Write its name to `XPRA_TEST_RELEASE`.
+4. Run `make xpra-images`, the complete `make live-test` (resuming failed cases
    with `LIVE_FROM` and finishing with one complete run), and
    `make xpra-installer-test`.
-4. Commit the pin only after all of them pass. If the new release fails,
+5. Commit the pin only after all of them pass. If the new release fails,
    keep the old pin and report the failing case with the release identity, as
    described below.
 
@@ -219,10 +229,12 @@ target's address and two explicit `--quic-bind` addresses:
   secret is already gone on both hosts;
 - an outsider with a foreign certificate and a valid pending secret is refused
   with Xpra's certificate status (19), and one with the consumed secret and the
-  pinned certificate with its authentication status (28), while the session
+  pinned certificate with one of its authentication statuses (3, 4 or 28), while
+  the session
   stays attached;
 - an HTTP/3 probe (`tests/live_support/quic_probe.py`) gets Xpra's `404 Path
-  not found` for every info and menu script name, so no script answers; it
+  not found` for the HTML client's pages and for every info and menu script name,
+  so none of them answers; it
   sends no WebTransport request, which hits the
   [known fork defect](security.md#quic-transport);
 - after the GUI settles, the session survives 70 idle seconds, beyond
@@ -264,8 +276,8 @@ capture, helper isolation, custom executable search paths, and rejection of
 changed persistent environments.
 Unexpected TCP-listener failures include bounded address details, and
 unexpected Xpra server sockets are reported in full.
-The target masks the package's `xpra.socket` and `xpra.service`; only SSH may
-listen on TCP.
+Only SSH may listen on TCP on the target. After each case the client must hold no
+Xpra client, SSH master, or QUIC secret of that case.
 Ordinary abrupt master loss is repeated at the default log level within the
 same topology, with bounded process, owned-path, and shutdown-timeline diagnostics on
 failure. A separate real-pipe regression fills an open SSH-output pipe before
@@ -366,7 +378,12 @@ Build and smoke the native amd64 executable with:
 ```bash
 make standalone
 make smoke-standalone
+make reproducibility-standalone
 ```
+
+The last target builds the executable again under another umask and requires the
+same bytes. `make package` and `make check` keep an executable that is already in
+`dist/`.
 
 `make checksums` deliberately fails until all release artifacts
 are assembled in `dist/`; it then writes the one exact release inventory.

@@ -206,11 +206,80 @@ def test_material_of_a_dead_owner_is_pruned_and_a_live_one_kept(
     unsafe = root / ("5" * 32)
     unsafe.mkdir(mode=0o755)
     (unsafe / quic.OWNER_NAME).write_text("1 0\n")
-    quic.prune_material(runtime)
+    quic.prune_material(root)
     assert live.is_dir() and unrecorded.is_dir() and unrelated.is_dir()
     assert (unsafe / quic.OWNER_NAME).exists()
     assert not dead.exists() and not stale.exists()
     quic.prune_material(runtime / "missing")
+
+
+def test_failed_material_leaves_nothing_and_a_refused_directory_stays(
+    runtime: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = runtime / quic.MATERIAL_ROOT / ("6" * 32)
+    monkeypatch.setattr(quic, "OPENSSL", "/usr/bin/false")
+    with pytest.raises(ValueError, match="cannot create"):
+        quic.create_material(directory)
+    assert not directory.exists()
+    monkeypatch.setattr(quic, "OPENSSL", str(runtime / "missing"))
+    assert quic.openssl_supported() is False
+    with pytest.raises(OSError):
+        quic.create_material(directory)
+    assert not directory.exists()
+    directory.mkdir(mode=0o755)
+    (directory / quic.KEY_NAME).write_text("foreign")
+    with pytest.raises(PermissionError):
+        quic.create_material(directory)
+    assert (directory / quic.KEY_NAME).read_text() == "foreign"
+
+
+def test_new_material_names_its_owner_before_anything_else(
+    runtime: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = runtime / quic.MATERIAL_ROOT / ("7" * 32)
+    real = subprocess.run
+
+    def pruned_meanwhile(*arguments: object, **options: object) -> object:
+        quic.prune_material(directory.parent)
+        return real(*arguments, **options)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(quic.subprocess, "run", pruned_meanwhile)
+    digest = quic.create_material(directory)
+    assert quic.certificate_sha256(quic.read_certificate(directory)) == digest
+
+
+def test_expiry_keeps_a_secret_published_while_it_waits(
+    runtime: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = runtime / quic.MATERIAL_ROOT / ("8" * 32)
+    quic.create_material(directory)
+    quic.write_secret(directory, b"a" * 64)
+    path = directory / quic.SECRET_NAME
+    old = time.time() - quic.ATTACH_WINDOW - 1
+    os.utime(path, (old, old))
+    real = quic._locked
+
+    def replaced_first(locked: Path) -> object:
+        monkeypatch.setattr(quic, "_locked", real)
+        quic.write_secret(locked, b"b" * 64)
+        return real(locked)
+
+    monkeypatch.setattr(quic, "_locked", replaced_first)
+    quic.expire_secret(directory)
+    assert path.read_bytes() == b"b" * 64
+
+
+def test_operations_reach_the_material_of_a_persistent_service(
+    runtime: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    system = tmp_path / "system"
+    root = system / str(os.getuid()) / quic.MATERIAL_ROOT
+    root.parent.mkdir(parents=True, mode=0o700)
+    monkeypatch.setattr(quic, "SYSTEM_RUNTIME", system)
+    assert quic.material_roots() == {runtime / quic.MATERIAL_ROOT, root}
+    directory = root / ("9" * 32)
+    quic.create_material(directory)
+    assert quic._material(str(directory)) == directory
 
 
 def test_the_newest_secret_is_published_whole_and_removed_only_by_its_owner(

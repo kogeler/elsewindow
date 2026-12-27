@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -155,6 +156,13 @@ def _smoke_children(
         f"#!/bin/sh\nenv > {observed}\necho xpra v1.0-fixture\n", encoding="utf-8"
     )
     xpra.chmod(0o755)
+    cache = home / ".cache/elsewindow"
+    unused, foreign = cache / ("0" * 64), cache / ("1" * 64)
+    (unused / "elsewindow.tar.gz").mkdir(parents=True)
+    (foreign / "xpra.tar.gz").mkdir(parents=True)
+    long_ago = time.time() - 365 * 24 * 3600
+    for release in (unused, foreign):
+        os.utime(release, (long_ago, long_ago))
     diagnosis = _run(
         [str(artifact), "--diagnose"],
         cwd=temporary,
@@ -170,9 +178,11 @@ def _smoke_children(
     ]
     if leaked:
         raise StandaloneSmokeError(f"Xpra inherited launcher variables: {leaked}")
-    releases = list((home / ".cache/elsewindow").glob("[0-9a-f]*"))
-    if len(releases) != 1:
-        raise StandaloneSmokeError("the standalone cache holds more than one release")
+    releases = {path.name for path in cache.glob("[0-9a-f]*")}
+    if len(releases) != 2 or unused.name in releases or foreign.name not in releases:
+        raise StandaloneSmokeError(
+            "the standalone cache keeps an unused release or lost a foreign one"
+        )
 
 
 def main() -> int:

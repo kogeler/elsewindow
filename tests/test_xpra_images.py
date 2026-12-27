@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 
 import pytest
@@ -34,9 +35,11 @@ def test_image_input_binds_role_files_release_and_asset() -> None:
     spec = images.SPECS[0]
     asset = selected.executable(spec.distro)
 
-    first = images.image_input_digest(spec, b"release-one", asset)
-    repeated = images.image_input_digest(spec, b"release-one", asset)
-    changed = images.image_input_digest(spec, b"release-two", asset)
+    first = images.image_input_digest(spec, selected, asset)
+    repeated = images.image_input_digest(spec, release(), asset)
+    changed = images.image_input_digest(
+        spec, dataclasses.replace(selected, commit="c" * 40), asset
+    )
 
     assert first == repeated
     assert first != changed

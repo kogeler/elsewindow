@@ -338,7 +338,7 @@ def owned_state_absent(
         'test ! -S "/run/user/1001/$display"; '
         'for path in /home/xpra-test/.xpra/*-"$display" '
         '/run/user/1001/xpra/*-"$display"; do '
-        'test ! -e "$path" && test ! -S "$path"; done; '
+        'if test -e "$path" || test -S "$path"; then exit 1; fi; done; '
         # Every QUIC listener's key, certificate and secret leave with it.
         'test -z "$(find /run/user/1001/elsewindow-quic -mindepth 1 -print '
         '2>/dev/null)"'

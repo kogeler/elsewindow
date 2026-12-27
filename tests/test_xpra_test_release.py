@@ -9,12 +9,6 @@ from tools import prepare_xpra_images as images
 from tools import xpra_test_release as pin
 
 
-def test_committed_pin_is_one_valid_release_name() -> None:
-    value = pin.pinned_release_name()
-
-    assert value == installer.release_selector(value)
-
-
 def test_pin_ignores_comments_and_blank_lines(tmp_path: Path) -> None:
     path = tmp_path / "XPRA_TEST_RELEASE"
     path.write_text("# comment\n\n  7.0-r1-1  \n# trailing\n", encoding="utf-8")

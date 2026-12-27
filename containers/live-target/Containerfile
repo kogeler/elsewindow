@@ -1,5 +1,5 @@
 # Disposable Ubuntu target for the remote Xpra SSH lifecycle test.
-# The image is built from a checksum-bound package release selected by the
+# The image is built from a checksum-bound standalone release selected by the
 # project helper. No source tree or host path is mounted into the container.
 
 FROM docker.io/library/ubuntu:26.04@sha256:889d056d5c6c0bfb55789ff3710681d68e50713cb562d2196dc07110599c7a6f AS xpra-target

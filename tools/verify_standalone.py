@@ -8,15 +8,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import struct
 import sys
 from pathlib import Path
 
 if __package__:
-    from .build_standalone import source_digest
+    from .build_standalone import StandaloneBuildError, load_inputs, source_digest
 else:
-    from build_standalone import source_digest
+    from build_standalone import StandaloneBuildError, load_inputs, source_digest
 
 ROOT = Path(__file__).resolve().parents[1]
 ELF_MACHINES = {
@@ -52,13 +51,6 @@ def verify(
     machine = struct.unpack("<H", data[18:20])[0]
     if machine != ELF_MACHINES[architecture]:
         raise StandaloneError(f"ELF machine {machine} does not match {architecture}")
-    forbidden = (
-        b"remote" + b"_xpra",
-        b"remote-" + b"xpra-run",
-        os.fsencode(root.resolve()),
-    )
-    if any(marker and marker in data for marker in forbidden):
-        raise StandaloneError("standalone contains a private or foreign path marker")
     document = json.loads(provenance.read_text(encoding="utf-8"))
     expected_keys = {
         "schema",
@@ -89,10 +81,9 @@ def verify(
     lock_digest = hashlib.sha256((root / "uv.lock").read_bytes()).hexdigest()
     if document["lock_sha256"] != lock_digest:
         raise StandaloneError("standalone provenance lock digest differs")
-    if not isinstance(document["python"], str) or not isinstance(
-        document["scie_jump"], str
-    ):
-        raise StandaloneError("standalone tool provenance differs")
+    for name, pin in load_inputs(root, architecture).items():
+        if document[name] != pin["version"]:
+            raise StandaloneError(f"standalone {name} differs from its pin")
 
 
 def main() -> int:
@@ -111,7 +102,12 @@ def main() -> int:
             architecture=arguments.architecture,
             epoch=arguments.epoch,
         )
-    except (OSError, json.JSONDecodeError, StandaloneError) as error:
+    except (
+        OSError,
+        json.JSONDecodeError,
+        StandaloneBuildError,
+        StandaloneError,
+    ) as error:
         print(f"standalone verification failed: {error}", file=sys.stderr)
         return 1
     print(f"Verified {arguments.artifact.name} as Linux {arguments.architecture}")

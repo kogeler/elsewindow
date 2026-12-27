@@ -579,7 +579,9 @@ async def test_attached_clients_are_read_from_public_xpra_info(
     for _ in range(2):
         with pytest.raises(SSHError, match="cannot read the remote Xpra clients"):
             await session._attached_clients()
-    assert shlex.split(programs[0])[:3] == [
+    # The account's module paths never reach the standalone Xpra.
+    assert shlex.split(programs[0])[:8] == [
+        *("env", "-u", "PYTHONHOME", "-u", "PYTHONPATH"),
         journal.XPRA_LOCATION,
         "info",
         "wayland-3",

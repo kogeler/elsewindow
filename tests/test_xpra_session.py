@@ -21,6 +21,7 @@ import pytest
 from ssh_wrapper.errors import SSHError
 
 import elsewindow.session as session_module
+from elsewindow import journal
 from elsewindow.desktop import application_argv
 from elsewindow.journal import XPRA_LOCATION, xpra_environment
 from elsewindow.live_config import (
@@ -566,6 +567,34 @@ async def test_capability_checks_use_public_cli_instead_of_version_numbers(
 
     assert local_calls == [[str(session.config.xpra_path), "attach", "--help"]]
     assert_remote_capability_probe(remote_calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "code", "reason"),
+    (
+        (journal.XPRA_MISSING, "xpra_missing", "Xpra installer"),
+        # The remote shell's own status for a command that it cannot find.
+        (127, "missing_dependency", "install python3"),
+        (1, "xpra_incompatible", "capability probe failed"),
+    ),
+)
+async def test_a_failed_remote_probe_names_what_is_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    code: str,
+    reason: str,
+) -> None:
+    session = XpraSession(_config(tmp_path))
+
+    async def remote(_program: str, _timeout: float = 15) -> tuple[int, bytes, bytes]:
+        return status, b"", b""
+
+    monkeypatch.setattr(session, "_run_mux", remote)
+    with pytest.raises(SSHError, match=reason) as raised:
+        await session._check_remote_capabilities()
+    assert raised.value.code == code
 
 
 @pytest.mark.asyncio

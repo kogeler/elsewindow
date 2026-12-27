@@ -52,6 +52,8 @@ from .persistent import PersistentSession, open_terminal
 LOCAL_PROCESS_STOP_TIMEOUT = 5.0
 SSH_CONFIGURATION_TIMEOUT = 15.0
 QUIC_PACKAGES = "openssl"
+# The remote shell's status when it does not find the command.
+SHELL_COMMAND_MISSING = 127
 INSTALL_ADVICE = "run the Elsewindow Xpra installer as that account"
 CAPABILITY_TIMEOUT = 15.0
 # The first start of an Xpra release unpacks it into the account's cache.
@@ -255,10 +257,15 @@ def build_xpra_command_argv(
 
 
 def owned_xpra_program(argv: tuple[str, ...]) -> str:
-    """Quote one direct remote Xpra command; the remote shell expands its home."""
+    """Quote one direct remote Xpra command; the remote shell expands its home.
+
+    The standalone Xpra runs its own Python, which must not see the account's
+    module paths.
+    """
     if argv[0] != XPRA_LOCATION:
         raise RuntimeError("the remote command does not run the owned Xpra")
-    return " ".join((XPRA_LOCATION, shlex.join(argv[1:])))
+    clean = "env -u PYTHONHOME -u PYTHONPATH"
+    return " ".join((clean, XPRA_LOCATION, shlex.join(argv[1:])))
 
 
 def _gpu_mode(profile: str) -> str:
@@ -837,6 +844,12 @@ class XpraSession:
                 f"Xpra is not installed at {XPRA_LOCATION} of the remote account; "
                 f"{INSTALL_ADVICE}",
             )
+        if status == SHELL_COMMAND_MISSING:
+            raise SSHError(
+                "missing_dependency",
+                "the remote account cannot start python3; install python3 on the "
+                "remote host",
+            )
         if status != 0:
             detail = self._diagnostic(stderr.decode("utf-8", errors="replace"))
             raise SSHError(
@@ -1221,8 +1234,9 @@ class XpraSession:
         if facts.get("openssl") is not True:
             raise SSHError(
                 "quic_unavailable",
-                "the remote host cannot create a QUIC certificate; on Debian/Ubuntu "
-                f"install {QUIC_PACKAGES} there, or use --transport=ssh",
+                "the remote host cannot create a QUIC certificate: it needs OpenSSL "
+                f"3.4 or newer at {quic.OPENSSL}; on Debian/Ubuntu install "
+                f"{QUIC_PACKAGES} there, or use --transport=ssh",
             )
         self._quic_runtime = runtime
         if unusable:

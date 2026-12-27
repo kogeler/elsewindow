@@ -47,7 +47,7 @@ from tests.live_support.agent_notification import (
 from tests.live_support.gui import application_state, verify_gui_defaults
 from tests.live_support.journal import LIVE_LOG_LEVELS
 from tests.live_support.process import (
-    CLIENT_XPRA_TREE,
+    CLIENT_XPRA_PYTHON,
     LIVE_EVIDENCE_PREFIX,
     PROXIED_ALIAS,
     QUIC_BUSY_PORTS,
@@ -1026,7 +1026,7 @@ async def run_quic_case(arguments: argparse.Namespace) -> dict[str, object]:
             raise RuntimeError("the one-time QUIC secret outlived its attach")
         foreign = scratch / "foreign"
         created = await asyncio.create_subprocess_exec(
-            f"{CLIENT_XPRA_TREE}/python/bin/python3.14",
+            CLIENT_XPRA_PYTHON,
             "-I",
             "-c",
             "import importlib.util,pathlib,sys;"
@@ -1042,7 +1042,7 @@ async def run_quic_case(arguments: argparse.Namespace) -> dict[str, object]:
         # It is generated straight into a private file by another process.
         valid = foreign / "valid"
         generated = await asyncio.create_subprocess_exec(
-            f"{CLIENT_XPRA_TREE}/python/bin/python3.14",
+            CLIENT_XPRA_PYTHON,
             "-I",
             "-c",
             "import os,sys;"
@@ -1072,7 +1072,7 @@ async def run_quic_case(arguments: argparse.Namespace) -> dict[str, object]:
         ):
             raise RuntimeError(f"an outsider QUIC attach was not refused: {refusals}")
         probe = await asyncio.create_subprocess_exec(
-            f"{CLIENT_XPRA_TREE}/python/bin/python3.14",
+            CLIENT_XPRA_PYTHON,
             "-I",
             str(Path(__file__).with_name("live_support") / "quic_probe.py"),
             target,

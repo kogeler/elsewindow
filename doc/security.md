@@ -165,6 +165,11 @@ such a request. There is no Xpra option to disable WebTransport. Until the
 fork fixes this, reach the QUIC port only from trusted networks: restrict it
 with `--quic-bind` and the host firewall, or keep the default SSH transport.
 
+**Known limitation: unbounded send buffer.** Xpra's QUIC writes never wait for
+the network. A client that reads slowly makes the remote server keep unsent
+pictures in memory without a limit. Only an authenticated client receives
+pictures, so this is not open to other peers.
+
 A QUIC failure, including an unreachable port, a certificate mismatch or a
 rejected secret, is an error. Elsewindow never falls back to SSH silently.
 QUIC changes only the data path: control commands, logs, the heartbeat and
@@ -199,7 +204,8 @@ names or diagnostics. Missing, invalid, or uninitialized IDs fail closed.
 The [diagnostic command](cli.md#informational-commands) performs no SSH
 connection. It reports only public versions, SHA-256 digests of packaged
 profiles, the Linux platform decision,
-and resolved local prerequisite commands. A missing command is emitted with
+and resolved local prerequisite commands. It starts `~/.local/bin/xpra` for its
+version and the system Python for the optional features. A missing command is emitted with
 the stable `elsewindow: missing_dependency:` prefix.
 
 The [Xpra installer](../tools/install_xpra_release.py) runs as the account that
@@ -214,17 +220,21 @@ its executables, so this trust ends at GitHub's release state.
 
 If Xpra system packages, retained configuration, or an earlier executable
 exist, the installer prints each one and accepts only `y` or `yes` from
-`/dev/tty`; declining changes nothing and makes no network request. There is no
+`/dev/tty`, or from standard input that is itself a terminal; declining changes
+nothing and makes no network request. A piped answer is refused, and there is no
 non-interactive confirmation switch. It rechecks this inventory immediately
 before the first change.
 
 Only APT runs as root, through fixed `/usr/bin/sudo`: a metadata update, the
 purge of exactly the confirmed Xpra packages, and the installation of a fixed
-list of distribution packages. A simulation runs first, and a plan that would
-remove any other package is refused. The executable is written atomically with
+list of distribution packages. Both changes are simulated first, and a plan that
+would remove any package other than the confirmed ones is refused. The real
+installation runs with `--no-remove`, and the new executable is already staged
+beside its destination before the purge starts. The executable is written atomically with
 the account's own rights, so root never handles a downloaded file. The helper
 refuses to run under `sudo`, never uses `dpkg -i` or `autoremove`, and does not
-change APT sources. A failure after the first change can leave Xpra absent; the
+change APT sources. Its only environment input besides `HOME` is an optional
+`GITHUB_TOKEN`, which is sent to GitHub alone to raise the API request limit. A failure after the first change can leave Xpra absent; the
 message says so, and the installer can be run again.
 
 Project container contexts and fixtures cross stdin/stdout only through the

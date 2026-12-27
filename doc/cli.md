@@ -87,10 +87,11 @@ describes the alias rule.
   the whole alias instead of adding to it.
 - `ELSEWINDOW_QUIC_BIND` holds one or more `--quic-bind` addresses separated
   by commas. Any `--quic-bind` option replaces the whole alias.
-- The remote host is replaced as a whole: if any of `--ssh-alias`, `--host`,
-  `--user`, `--port`, `--quic-host`, or `--quic-bind` is given, the aliases of
-  all six are ignored, so an exported QUIC host or address for one host never
-  applies to another.
+- The remote host is replaced as a whole: if `--ssh-alias` or `--host` is
+  given, the aliases of `--ssh-alias`, `--host`, `--user`, `--port`,
+  `--quic-host`, and `--quic-bind` are ignored without validation, so an exported
+  account or address for one host never applies to another. Any other option of
+  this group replaces only its own alias.
 - `--diagnose` does not read the aliases of those six options or
   `ELSEWINDOW_ENV`, so an exported session alias, even an invalid one, does not
   block it.
@@ -433,7 +434,7 @@ not require the portal packages. File dialogs select remote files. OpenURI and
 local file/URL opening remain disabled.
 
 The clipboard, cursor, wheel, keyboard-state, scaling and modal-window features
-use the maintained Xpra packages and GTK already required to display the
+use the maintained Xpra and the GTK already required to display the
 application; they do not require `xclip`, `wl-clipboard`, a portal, or a desktop
 notification daemon. SSH, Python, the verified Xpra installation, the graphical
 display, and session-ownership checks remain essential: without them there is
@@ -473,7 +474,8 @@ account, using remote `sudo` when required, and verifies the result. A refusal
 or missing terminal leaves the account unchanged. If persistence prerequisites
 are unavailable or consent is not granted, a new application runs as an ordinary
 session with an explicit warning: disconnecting the client or SSH will stop it.
-On Debian/Ubuntu the relevant remote packages are `systemd libpam-systemd`;
+On Debian/Ubuntu the relevant remote packages are `systemd libpam-systemd
+dbus-user-session`, which the Xpra installer does not install;
 a working user manager and approved linger are also required.
 Recorded persistent state prevents this fallback, including when its service
 cannot be inspected: restore the prerequisites to resume it. Elsewindow never

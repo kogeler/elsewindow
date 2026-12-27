@@ -14,9 +14,10 @@ All notable changes to Elsewindow are documented here.
   Options and aliases are validated while the command line is parsed, and an
   invalid alias is reported with its name and the reason. `ELSEWINDOW_ENV`
   takes one `--env` entry per line, and `ELSEWINDOW_QUIC_BIND` a comma-separated
-  list. Naming the remote host on the command line with any of `--ssh-alias`,
-  `--host`, `--user`, `--port`, `--quic-host` or `--quic-bind` ignores all six
-  aliases. `--diagnose` does not read session aliases.
+  list. Naming the remote host on the command line with `--ssh-alias` or
+  `--host` ignores the aliases of the user, port, QUIC host and QUIC addresses
+  too. `--diagnose` does not read the aliases of the remote host or
+  `ELSEWINDOW_ENV`.
   Elsewindow still reads no configuration file.
 - Add `--no-persistent` to override `ELSEWINDOW_PERSISTENT` on the command
   line.
@@ -36,6 +37,8 @@ All notable changes to Elsewindow are documented here.
     over SSH, and authenticates with a one-time secret per attach that a newer
     attach replaces and only its own attach removes. Xpra's HTTP info scripts
     are disabled.
+  - The remote host needs `openssl` 3.4 or newer, which the Xpra installer
+    installs on both supported distributions.
   - Persistent sessions keep the transport they were started with; a
     QUIC-started session can also be resumed over SSH, with a warning that its
     listener stays open.
@@ -50,12 +53,15 @@ All notable changes to Elsewindow are documented here.
 - **Breaking:** use the maintained fork's standalone Xpra instead of its DEB
   packages. One file at `~/.local/bin/xpra` on each host holds Python, Xpra, and
   every Python package, including PyOpenGL and aioquic. Elsewindow runs exactly
-  that file on both hosts and never searches `PATH` for Xpra. Run the new
-  installer once on both hosts, as the account that uses Xpra.
+  that file on both hosts and never searches `PATH` for Xpra. Exit applications
+  of persistent sessions, then run the new installer once on both hosts, as the
+  account that uses Xpra. Xpra unpacks about 270 MB into `~/.cache/xpra/` at its
+  first start. The old `~/.local/share/elsewindow/` can be deleted.
 - The Xpra installer now installs that executable for the calling account. It
   uses `sudo` only for APT, refuses to run under `sudo`, and offers to purge
-  earlier Xpra system packages. `--release NAME` selects a standalone release by
-  its version or exact tag.
+  earlier Xpra system packages. It refuses any APT plan that removes another
+  package and an answer that does not come from a terminal. `--release NAME`
+  selects a standalone release by its version or exact tag.
 - The standalone `elsewindow-linux-amd64` now unpacks once into
   `~/.cache/elsewindow/` instead of at every start, and its build is
   reproducible. It is built with `scie-jump` and python-build-standalone instead

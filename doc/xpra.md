@@ -37,7 +37,7 @@ PyOpenGL with its accelerator and aioquic; it uses GTK, codecs, GL, VA-API and
 the other native libraries of the system. Elsewindow's own notification bus and
 portal helpers run on the system Python and need the distribution's
 `dbus-daemon`, `python3-dbus` and `python3-gi`. The optional
-[QUIC transport](cli.md#data-transport) needs `openssl` on the remote host. The
+[QUIC transport](cli.md#data-transport) needs `openssl` 3.4 or newer on the remote host. The
 project installer installs all of these explicitly. The local side needs
 a working graphical session. The `h264` profile
 additionally requires a usable DRM render node and a hardware-specific VA-API
