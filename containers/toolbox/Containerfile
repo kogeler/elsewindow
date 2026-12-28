@@ -4,7 +4,7 @@
 # built standalone Elsewindow in, and Xpra is the release's own executable. The
 # system Python runs only the project's fixtures and desktop helpers.
 
-FROM docker.io/library/debian:13@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea AS xpra-client
+FROM docker.io/library/debian:13@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c AS xpra-client
 
 ENV PYTHONDONTWRITEBYTECODE=1
 

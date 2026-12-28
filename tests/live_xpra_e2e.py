@@ -71,6 +71,8 @@ from tests.live_support.xpra_target import (
 
 ATTACH_TIMEOUT = 60.0
 CLEANUP_TIMEOUT = 20.0
+# Below CLEANUP_TIMEOUT, and far below aioquic's 60 s idle timeout.
+CLIENT_END_TIMEOUT = 10.0
 # Longer than aioquic's 60-second idle timeout.
 QUIC_IDLE_SECONDS = 70.0
 # GTK stops blinking an idle text cursor after 10 seconds.
@@ -993,6 +995,26 @@ async def run_quic_case(arguments: argparse.Namespace) -> dict[str, object]:
 
     # The window can appear before the next poll confirms the attach.
     session._confirm_quic_attach = confirmation  # type: ignore[method-assign]
+    lifecycle = session._wait_lifecycle
+
+    async def ended() -> int:
+        status = await lifecycle()
+        # Elsewindow stops a client that outlives its server. Here the server's
+        # own disconnect must end it, before that clean-up can.
+        assert session.client is not None
+        try:
+            client = await asyncio.wait_for(session.client.wait(), CLIENT_END_TIMEOUT)
+        except TimeoutError:
+            raise SSHError(
+                "xpra_client_failed", "the QUIC client was not told of the server's end"
+            ) from None
+        if client:
+            raise SSHError(
+                "xpra_client_failed", f"the QUIC client ended with status {client}"
+            )
+        return status
+
+    session._wait_lifecycle = ended  # type: ignore[method-assign]
     task = asyncio.create_task(session.run())
     try:
         await wait_for_attach(

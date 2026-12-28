@@ -113,9 +113,8 @@ jobs:
         include:
           - architecture: amd64
             runner: ubuntu-26.04
-          # arm64: disabled until the Xpra fork publishes arm64 standalone builds.
-          # - architecture: arm64
-          #   runner: ubuntu-26.04-arm
+          - architecture: arm64
+            runner: ubuntu-26.04-arm
     steps:
       - name: Check out exact source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -232,9 +231,17 @@ jobs:
           category: /language:${{ matrix.language }}
 
   installer:
-    name: Debian 13 and Ubuntu 26.04 installer acceptance
-    runs-on: ubuntu-26.04
+    name: Debian 13 and Ubuntu 26.04 installer acceptance (${{ matrix.architecture }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            runner: ubuntu-26.04
+          - architecture: arm64
+            runner: ubuntu-26.04-arm
     steps:
       - name: Check out exact source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -246,9 +253,17 @@ jobs:
         run: make xpra-installer-test
 
   live:
-    name: Release-backed SSH lifecycle
-    runs-on: ubuntu-26.04
+    name: Release-backed SSH lifecycle (${{ matrix.architecture }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            runner: ubuntu-26.04
+          - architecture: arm64
+            runner: ubuntu-26.04-arm
     steps:
       - name: Check out exact source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

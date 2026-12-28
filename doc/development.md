@@ -97,8 +97,8 @@ host packages.
 ### Standalone system installer
 
 `tools/install_xpra_release.py` uses only the Python standard library and
-system APT/dpkg commands. It supports only amd64 Debian 13 and Ubuntu 26.04,
-checked before network access. With no arguments it installs; `resolve` is the
+system APT/dpkg commands. It supports only Debian 13 and Ubuntu 26.04 on amd64 and
+arm64, checked before network access. With no arguments it installs; `resolve` is the
 read-only release diagnostic. Both select the newest canonical release by
 default; `--release NAME` selects the canonical release whose version or exact
 tag equals `NAME`. Because the fork rebases `develop`, a named release replaces the
@@ -159,7 +159,8 @@ standalone fork release is named`.
 To move the pin:
 
 1. Run `make xpra-release-status XPRA_RELEASE=` to see the newest release.
-2. Compare its `standalone.md` with `REQUIRED_APT_PACKAGES`.
+2. Compare its `standalone.md` with `REQUIRED_APT_PACKAGES` and
+   `HARDWARE_VIDEO_PACKAGES`.
 3. Write its name to `XPRA_TEST_RELEASE`.
 4. Run `make xpra-images`, the complete `make live-test` (resuming failed cases
    with `LIVE_FROM` and finishing with one complete run), and
@@ -238,6 +239,8 @@ target's address and two explicit `--quic-bind` addresses:
   so none of them answers; it
   sends no WebTransport request, which hits the
   [known fork defect](security.md#quic-transport);
+- the server's own disconnect ends the client with status 0 when the
+  application exits, before Elsewindow stops it;
 - after the GUI settles, the session survives 70 idle seconds, beyond
   aioquic's 60-second timeout, with no picture update in between;
 - a listener bound only to `127.0.0.1` is unreachable from the client and
@@ -374,7 +377,7 @@ make smoke-wheel
 make smoke-sdist
 ```
 
-Build and smoke the native amd64 executable with:
+Build and smoke the executable of the native architecture with:
 
 ```bash
 make standalone
@@ -391,8 +394,12 @@ are assembled in `dist/`; it then writes the one exact release inventory.
 Wheel and sdist smoke clean-installs each artifact outside the checkout.
 Standalone smoke runs the executable in an empty home with hostile import
 state, starts a fixture Xpra, and proves that it inherits none of the launcher's
-variables. arm64 stays disabled, with its code commented out, until the Xpra
-fork publishes arm64 builds; it must then be tested on its own.
+variables.
+
+Every build and container target works natively on amd64 and arm64 and never
+cross-builds: images, the installer guests and the live matrix use the files of
+the host's own architecture. CI runs the standalone build, the installer
+acceptance and the live matrix on a runner of each architecture.
 
 Render and audit the documentation site with:
 

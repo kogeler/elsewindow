@@ -25,18 +25,6 @@ the complete GUI exercise passes. A bound is still missing: block the writing
 thread while the stream's unsent data exceeds it, in the maintained fork or
 through an upstream fix, then remove the limitation from `doc/cli.md`.
 
-## QUIC clients are not told that their server ended
-
-When the application of a `--transport=quic` session exits, the maintained
-fork's server logs that it disconnects the client and closes its listener, but
-the client receives nothing and keeps running. Release `8.0-r44374-4` does this;
-`8.0-r43272-3` ended the client with status 0. The server queues the last packets
-on its event loop thread and probably exits before they are sent. Elsewindow
-stops the client itself, and treats a server that ended normally before the
-attach was confirmed as a normal end (`XpraSession._confirm_quic_attach`). Fix it
-in the maintained fork: send the pending packets and the QUIC close before the
-process exits.
-
 ## QUIC video datagrams for software encoders
 
 The QUIC transport carries every Xpra packet on one reliable stream, and the

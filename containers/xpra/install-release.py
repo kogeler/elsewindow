@@ -45,16 +45,19 @@ def main() -> int:
             raise installer.ReleaseError("image release descriptor is not canonical")
         release, _published = parsed
         source = installer.validate_build(
-            RELEASE, release=release, distro=target.distro
+            RELEASE,
+            release=release,
+            distro=target.distro,
+            architecture=target.architecture,
         )
         if installer.list_xpra_packages():
             raise installer.ReleaseError("base image contains Xpra packages")
         installer.refresh_apt_metadata()
-        installer.install_runtime_packages()
+        installer.install_runtime_packages(target.architecture)
         EXECUTABLE.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
         shutil.copyfile(source, EXECUTABLE)
         EXECUTABLE.chmod(0o755)
-        asset = release.executable(target.distro)
+        asset = release.executable(target.distro, target.architecture)
         result = {
             "asset": {
                 "id": asset.asset_id,

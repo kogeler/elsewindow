@@ -30,6 +30,7 @@ sys.path.insert(0, str(ROOT))
 
 from tools import container_payload
 from tools import install_xpra_release as installer
+from tools.build_standalone import standalone_architecture
 from tools.xpra_test_release import pinned_release_name
 
 PODMAN: Final = os.environ.get("PODMAN", "podman")
@@ -414,14 +415,16 @@ def expected_result(
     result: Mapping[str, Any],
     release: installer.ForkRelease,
     distro: str,
+    architecture: str,
     purged: Sequence[str] = (),
 ) -> None:
-    asset = release.executable(distro)
+    asset = release.executable(distro, architecture)
     expected = {
         "asset_id": asset.asset_id,
         "asset_name": asset.name,
         "asset_sha256": asset.sha256,
         "commit": release.commit,
+        "architecture": architecture,
         "distro": distro,
         "executable": EXECUTABLE,
         "purged_packages": list(purged),
@@ -448,6 +451,7 @@ def run_system(
     pinned: installer.ForkRelease,
     run_id: str,
 ) -> dict[str, Any]:
+    architecture = standalone_architecture()
     base_id, image_id, image_input = prepare_image(distro, base)
     name = f"elsewindow-installer-{distro}-{run_id}"
     arguments = [
@@ -487,7 +491,7 @@ def run_system(
     try:
         install_command = interactive_installer_command(name, pinned.tag)
         initial = terminal_json_output(install_command, answer=None)
-        expected_result(initial, pinned, distro)
+        expected_result(initial, pinned, distro, architecture)
         if initial.get("replaced_executable") is not False:
             raise AcceptanceError("fresh container unexpectedly contained Xpra")
 
@@ -533,7 +537,7 @@ def run_system(
         )
 
         replacement = terminal_json_output(install_command, answer=b"yes\n")
-        expected_result(replacement, pinned, distro, OLD_XPRA_PACKAGES)
+        expected_result(replacement, pinned, distro, architecture, OLD_XPRA_PACKAGES)
         leftover = run(
             (
                 PODMAN,

@@ -766,17 +766,22 @@ class XpraSession:
                     reason += f": {diagnostic}"
                 self._disable_video("local", reason)
 
-    def _disable_video(self, side: str, reason: str) -> None:
+    def _disable_video(self, side: str, reason: str, *, fixable: bool = True) -> None:
         self.client_encoding_profile = DEFAULT_ENCODING_PROFILE
         if side == "remote":
             self.server_encoding_profile = DEFAULT_ENCODING_PROFILE
+        advice = (
+            f" On the {side} host, check GPU access "
+            "and install libva-drm2 and the appropriate VA-API driver "
+            "(mesa-va-drivers for supported AMD GPUs or intel-media-va-driver for "
+            "supported Intel GPUs on Debian/Ubuntu). No packages are installed automatically."
+            if fixable
+            else ""
+        )
         self.journal.emit(
             PRIORITIES["warning"],
             f"H.264 acceleration disabled for this connection: {reason}; using the "
-            f"{DEFAULT_ENCODING_PROFILE} profile. On the {side} host, check GPU access "
-            "and install libva-drm2 and the appropriate VA-API driver "
-            "(mesa-va-drivers for supported AMD GPUs or intel-media-va-driver for "
-            "supported Intel GPUs on Debian/Ubuntu). No packages are installed automatically.",
+            f"{DEFAULT_ENCODING_PROFILE} profile.{advice}",
         )
 
     async def _check_desktop_prerequisites(self, side: str) -> None:
@@ -790,11 +795,11 @@ class XpraSession:
                 status, output, _stderr = await self._run_mux(shlex.join(argv))
             result = probe_result(status, output)
         except (OSError, ValueError):
-            result = {"notifications": False, "render": False}
+            result = {"notifications": False, "render": False, "video": True}
         except SSHError as error:
             if error.code not in {"xpra_probe_timeout", "xpra_start_failed"}:
                 raise
-            result = {"notifications": False, "render": False}
+            result = {"notifications": False, "render": False, "video": True}
         label = "local" if side == "client" else "remote"
         if side == "client":
             self.local_notifications = result["notifications"]
@@ -815,7 +820,7 @@ class XpraSession:
                 "The application will continue without notification delivery.",
             )
         if (
-            not result["render"]
+            not (result["render"] and result["video"])
             and production_encoding(
                 self.client_encoding_profile
                 if side == "client"
@@ -823,9 +828,17 @@ class XpraSession:
             )
             == "h264"
         ):
-            self._disable_video(
-                label, f"no accessible DRM render device on the {label} host"
-            )
+            if result["video"]:
+                self._disable_video(
+                    label, f"no accessible DRM render device on the {label} host"
+                )
+            else:
+                self._disable_video(
+                    label,
+                    f"the Xpra build for the {label} host's architecture has no "
+                    "hardware video",
+                    fixable=False,
+                )
 
     async def _check_remote_capabilities(self) -> None:
         status, stdout, stderr = await self._run_mux(
@@ -1452,9 +1465,10 @@ class XpraSession:
                     # An application that exits at once ends the server before
                     # a poll sees the client. An ordinary server starts the
                     # application only for an attached client, so its status 0
-                    # proves the attach. The client may miss the disconnect,
-                    # which Xpra can lose when a QUIC server exits. A lost
-                    # master also ends the server and stays an error.
+                    # proves the attach. The client may still miss the
+                    # disconnect: the server does not wait to resend a lost
+                    # UDP packet. A lost master also ends the server and
+                    # stays an error.
                     with contextlib.suppress(TimeoutError):
                         await asyncio.wait_for(
                             client.wait(), timeout=LOCAL_PROCESS_STOP_TIMEOUT

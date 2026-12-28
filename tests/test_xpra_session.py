@@ -718,7 +718,12 @@ async def test_opengl_fallback_reports_the_public_failure_reason(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("side", ("client", "server"))
 @pytest.mark.parametrize(
-    "response", (b'{"notifications": false, "render": false}', b"{}", b"not-json")
+    "response",
+    (
+        b'{"notifications": false, "render": false, "video": true}',
+        b"{}",
+        b"not-json",
+    ),
 )
 async def test_optional_prerequisites_disable_only_features_and_preserve_config(
     tmp_path: Path,
@@ -754,6 +759,35 @@ async def test_optional_prerequisites_disable_only_features_and_preserve_config(
         warnings = capsys.readouterr().err
         assert "python3-dbus" in warnings and "libva-drm2" in warnings
         assert "private diagnostic" not in warnings
+    finally:
+        session.journal.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", ("client", "server"))
+async def test_a_host_without_hardware_video_gets_no_driver_advice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    side: str,
+) -> None:
+    config = replace(_config(tmp_path), encoding_profile=_native_video_profile())
+    session = XpraSession(config)
+
+    async def probe(*_args: Any) -> tuple[int, bytes, bytes]:
+        # An arm64 host with a GPU: the device exists, the codec does not.
+        return 0, b'{"notifications": true, "render": true, "video": false}', b""
+
+    monkeypatch.setattr(session, "_run_local", probe)
+    monkeypatch.setattr(session, "_run_mux", probe)
+    try:
+        await session._check_desktop_prerequisites(side)
+        assert session.client_encoding_profile == DEFAULT_ENCODING_PROFILE
+        assert session.server_encoding_profile == (
+            DEFAULT_ENCODING_PROFILE if side == "server" else config.encoding_profile
+        )
+        warning = capsys.readouterr().err
+        assert "has no hardware video" in warning and "libva" not in warning
     finally:
         session.journal.close()
 

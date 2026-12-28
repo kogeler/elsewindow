@@ -98,8 +98,7 @@ def release_names(version: str) -> tuple[str, ...]:
         f"elsewindow-{version}-py3-none-any.whl",
         f"elsewindow-{version}.tar.gz",
         "elsewindow-linux-amd64",
-        # arm64: disabled until the Xpra fork publishes arm64 standalone builds.
-        # "elsewindow-linux-arm64",
+        "elsewindow-linux-arm64",
         CHECKSUM_FILE,
     )
 

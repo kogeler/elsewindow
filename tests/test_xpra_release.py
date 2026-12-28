@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import io
+import itertools
 import json
 import os
 import subprocess
@@ -20,6 +21,8 @@ COMMIT = "1" * 40
 VERSION = "7.0-r1-1"
 TAG = f"{releases.TAG_PREFIX}{VERSION}"
 DISTRO = "debian-13"
+ARCHITECTURE = "amd64"
+SYSTEM = (DISTRO, ARCHITECTURE)
 EXECUTABLE = b"#!/bin/sh\necho xpra v7.0-r1\n"
 
 
@@ -28,14 +31,16 @@ def build_files(
 ) -> dict[str, bytes]:
     """Return every asset of one complete fixture release."""
     files = {releases.DOCUMENT: b"packages\n"}
-    for distro in releases.DISTROS:
-        name = releases.executable_name(version, distro)
-        files[name] = EXECUTABLE + distro.encode()
-        files[releases.manifest_name(version, distro)] = json.dumps(
+    for distro, architecture in itertools.product(
+        releases.DISTROS, releases.ARCHITECTURES
+    ):
+        name = releases.executable_name(version, distro, architecture)
+        files[name] = EXECUTABLE + f"{distro}-{architecture}".encode()
+        files[releases.manifest_name(version, distro, architecture)] = json.dumps(
             {
                 "schema": 1,
                 "distro": distro,
-                "architecture": "amd64",
+                "architecture": architecture,
                 "version": version,
                 "commit": COMMIT,
                 "executable": name,
@@ -234,11 +239,21 @@ def test_other_releases_never_hide_the_selected_one() -> None:
 def test_a_release_may_serve_systems_unknown_to_this_installer() -> None:
     value = release_value()
     value["assets"].append(
-        value["assets"][0] | {"id": 999, "name": f"xpra-{VERSION}-debian-13-arm64"}
+        value["assets"][0] | {"id": 999, "name": f"xpra-{VERSION}-debian-14-amd64"}
     )
     parsed = releases.parse_release(value)
     assert parsed is not None
     assert {item.name for item in parsed[0].assets} == releases.asset_names(VERSION)
+
+
+def test_a_release_without_arm64_still_serves_amd64() -> None:
+    files = {name: data for name, data in build_files().items() if "arm64" not in name}
+    release = parsed_release(files)
+    assert release.executable(DISTRO, "amd64").name.endswith("-amd64")
+    with pytest.raises(releases.ReleaseError, match="one asset named .*-arm64"):
+        release.executable(DISTRO, "arm64")
+    with pytest.raises(releases.ReleaseError, match="no executable for this system"):
+        release.executable(DISTRO, "riscv64")
 
 
 @pytest.mark.parametrize(
@@ -289,15 +304,15 @@ def test_fresh_resolution_detects_release_race() -> None:
 
 def test_image_release_labels_reject_stale_cache() -> None:
     selected = parsed_release()
-    asset = selected.executable(DISTRO)
-    labels = releases.image_release_labels(selected, asset, DISTRO)
-    releases.verify_image_release_labels(labels, selected, asset, DISTRO)
+    asset = selected.executable(*SYSTEM)
+    labels = releases.image_release_labels(selected, asset, *SYSTEM)
+    releases.verify_image_release_labels(labels, selected, asset, *SYSTEM)
     labels[f"{releases.IMAGE_LABEL_PREFIX}.commit"] = "f" * 40
 
     with pytest.raises(releases.ReleaseError, match="label differs"):
-        releases.verify_image_release_labels(labels, selected, asset, DISTRO)
+        releases.verify_image_release_labels(labels, selected, asset, *SYSTEM)
     with pytest.raises(releases.ReleaseError, match="does not match"):
-        releases.image_release_labels(selected, asset, "ubuntu-26.04")
+        releases.image_release_labels(selected, asset, DISTRO, "arm64")
 
 
 def test_verify_develop_commit_requires_selected_merge_base() -> None:
@@ -358,13 +373,17 @@ def stage_build(directory: Path, files: dict[str, bytes]) -> None:
         write_private(directory / name, value)
 
 
-def test_a_complete_build_is_accepted(tmp_path: Path) -> None:
+@pytest.mark.parametrize("architecture", releases.ARCHITECTURES)
+def test_a_complete_build_is_accepted(tmp_path: Path, architecture: str) -> None:
     files = build_files()
     stage_build(tmp_path / "stage", files)
     path = releases.validate_build(
-        tmp_path / "stage", release=parsed_release(files), distro=DISTRO
+        tmp_path / "stage",
+        release=parsed_release(files),
+        distro=DISTRO,
+        architecture=architecture,
     )
-    assert path.name == releases.executable_name(VERSION, DISTRO)
+    assert path.name == releases.executable_name(VERSION, DISTRO, architecture)
 
 
 @pytest.mark.parametrize(
@@ -385,7 +404,10 @@ def test_a_build_with_another_identity_is_rejected(
     stage_build(tmp_path / "stage", files)
     with pytest.raises(releases.ReleaseError, match=message):
         releases.validate_build(
-            tmp_path / "stage", release=parsed_release(files), distro=DISTRO
+            tmp_path / "stage",
+            release=parsed_release(files),
+            distro=DISTRO,
+            architecture=ARCHITECTURE,
         )
 
 
@@ -393,15 +415,25 @@ def test_build_bytes_and_checksums_must_match_the_release(tmp_path: Path) -> Non
     files = build_files()
     stage = tmp_path / "stage"
     stage_build(stage, files)
-    executable = stage / releases.executable_name(VERSION, DISTRO)
+    executable = stage / releases.executable_name(VERSION, *SYSTEM)
     write_private(executable, b"x" * executable.stat().st_size)
     with pytest.raises(releases.ReleaseError, match="digest does not match"):
-        releases.validate_build(stage, release=parsed_release(files), distro=DISTRO)
+        releases.validate_build(
+            stage,
+            release=parsed_release(files),
+            distro=DISTRO,
+            architecture=ARCHITECTURE,
+        )
 
     files[releases.CHECKSUMS] = f"{'a' * 64}  other\n".encode()
     stage_build(stage, files)
     with pytest.raises(releases.ReleaseError, match="SHA256SUMS differs"):
-        releases.validate_build(stage, release=parsed_release(files), distro=DISTRO)
+        releases.validate_build(
+            stage,
+            release=parsed_release(files),
+            distro=DISTRO,
+            architecture=ARCHITECTURE,
+        )
 
 
 @pytest.mark.parametrize(
@@ -591,10 +623,12 @@ def test_detect_system_rejects_derivative_and_architecture(tmp_path: Path) -> No
         )
 
     os_release.write_text("ID=debian\nVERSION_ID=13\n", encoding="utf-8")
-    with pytest.raises(releases.ReleaseError, match="only amd64"):
+    with pytest.raises(releases.ReleaseError, match="only amd64 and arm64"):
         releases.detect_system(
             os_release_path=os_release,
-            runner=lambda arguments: command_result(tuple(arguments), stdout="arm64\n"),
+            runner=lambda arguments: command_result(
+                tuple(arguments), stdout="riscv64\n"
+            ),
         )
 
 
@@ -617,7 +651,15 @@ def test_detect_system_accepts_standard_os_release_symlink(tmp_path: Path) -> No
 class Host:
     """One fixture host whose only real effects stay inside its home."""
 
-    def __init__(self, root: Path, *, packages: str = "", plan: str = "") -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        packages: str = "",
+        plan: str = "",
+        architecture: str = ARCHITECTURE,
+    ) -> None:
+        self.architecture = architecture
         self.home = root / "home"
         self.home.mkdir()
         self.os_release = root / "os-release"
@@ -634,7 +676,7 @@ class Host:
         self.calls.append(command)
         output = ""
         if command == (releases.DPKG, "--print-architecture"):
-            output = "amd64\n"
+            output = f"{self.architecture}\n"
         elif command[0] == releases.DPKG_QUERY:
             output = self.packages
         elif command == (str(self.home / releases.EXECUTABLE), "--version"):
@@ -681,10 +723,11 @@ def downloads(monkeypatch: pytest.MonkeyPatch) -> dict[str, bytes]:
 DEB = f"xpra:amd64\txpra\txpra\tii \t{VERSION}\n"
 
 
+@pytest.mark.parametrize("architecture", releases.ARCHITECTURES)
 def test_install_uses_root_only_for_apt(
-    tmp_path: Path, downloads: dict[str, bytes]
+    tmp_path: Path, downloads: dict[str, bytes], architecture: str
 ) -> None:
-    host = Host(tmp_path)
+    host = Host(tmp_path, architecture=architecture)
     result = host.install(
         StubApi([release_value(files=downloads)]),
         confirmation=lambda _installed: pytest.fail("a fresh host needs no prompt"),
@@ -695,7 +738,10 @@ def test_install_uses_root_only_for_apt(
     assert result["executable"] == str(executable)
     assert result["purged_packages"] == [] and result["replaced_executable"] is False
     apt = [call[1:] for call in host.root_calls if call[0] == releases.APT_GET]
-    packages = releases.REQUIRED_APT_PACKAGES
+    packages = releases.required_apt_packages(architecture)
+    assert result["architecture"] == architecture
+    # No distribution has libvpl2 for arm64, so asking for it would fail there.
+    assert ("libvpl2" in packages) is (architecture == "amd64")
     assert apt == [
         ("update",),
         ("--simulate", "--no-install-recommends", "install", *packages),

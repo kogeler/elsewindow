@@ -164,9 +164,8 @@ def test_checksum_inventory_is_exact_and_self_verifying(tmp_path: Path) -> None:
     (
         ("x86_64", "amd64"),
         ("AMD64", "amd64"),
-        # arm64: disabled until the Xpra fork publishes arm64 standalone builds.
-        # ("aarch64", "arm64"),
-        # ("ARM64", "arm64"),
+        ("aarch64", "arm64"),
+        ("ARM64", "arm64"),
     ),
 )
 def test_standalone_architecture_and_linux_names(machine: str, expected: str) -> None:

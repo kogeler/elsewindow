@@ -34,6 +34,8 @@ PORTAL_PATH = "/org/freedesktop/portal/desktop"
 NOTIFICATIONS_NAME = "org.freedesktop.Notifications"
 PORTAL_PACKAGES = "xdg-desktop-portal xdg-desktop-portal-gtk python3-gi"
 NOTIFICATION_PACKAGES = "dbus-daemon python3-dbus python3-gi"
+# The Xpra fork builds its hardware video codecs only for these machines.
+VIDEO_MACHINES = frozenset({"x86_64"})
 SERVICE_TIMEOUT = 5.0
 SERVICE_CPUS = 2
 MAX_APPLICATION_ENVIRONMENT_VARIABLES = 128
@@ -126,7 +128,7 @@ def probe_result(status: int, output: bytes) -> dict[str, bool]:
     value = json.loads(output) if status == 0 and len(output) <= 4096 else None
     if (
         not isinstance(value, dict)
-        or set(value) != {"notifications", "render"}
+        or set(value) != {"notifications", "render", "video"}
         or any(type(item) is not bool for item in value.values())
     ):
         raise ValueError("invalid optional capability reply")
@@ -236,7 +238,11 @@ def prerequisites(side: str) -> dict[str, bool]:
         )
     except OSError:
         render = False
-    return {"notifications": notification, "render": render}
+    return {
+        "notifications": notification,
+        "render": render,
+        "video": os.uname().machine in VIDEO_MACHINES,
+    }
 
 
 def notice(feature: str, reason: str, packages: str = PORTAL_PACKAGES) -> None:

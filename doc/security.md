@@ -209,13 +209,13 @@ version and the system Python for the optional features. A missing command is em
 the stable `elsewindow: missing_dependency:` prefix.
 
 The [Xpra installer](../tools/install_xpra_release.py) runs as the account that
-uses Xpra. It refuses unsupported systems before network access: only amd64
-Debian 13 and Ubuntu 26.04 are accepted. The default newest release must be an
+uses Xpra. It refuses unsupported systems before network access: only
+Debian 13 and Ubuntu 26.04 on amd64 and arm64 are accepted. The default newest release must be an
 ancestor of current `develop`; an operator-named `--release` instead requires
 its release tag to point directly at the commit of its marker, since older
 releases leave the rebased `develop` history. The executable must match the
 size and digest that GitHub reports, the release's `SHA256SUMS`, and a manifest
-that names the same distribution, version, and commit. The fork does not sign
+that names the same distribution, architecture, version, and commit. The fork does not sign
 its executables, so this trust ends at GitHub's release state.
 
 If Xpra system packages, retained configuration, or an earlier executable

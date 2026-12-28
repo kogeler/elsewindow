@@ -23,7 +23,7 @@ The release inventory is exact:
 | Destination | Artifacts |
 |---|---|
 | PyPI | wheel and sdist only |
-| GitHub Release | the same wheel and sdist bytes, the Linux amd64 executable, `SHA256SUMS.txt` |
+| GitHub Release | the same wheel and sdist bytes, the Linux amd64 and arm64 executables, `SHA256SUMS.txt` |
 
 Reusable CI builds every byte once. Publication jobs only download those
 verified artifacts; they never rebuild. Equivalent clean source trees must

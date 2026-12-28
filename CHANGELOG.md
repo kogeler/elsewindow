@@ -62,9 +62,12 @@ All notable changes to Elsewindow are documented here.
   earlier Xpra system packages. It refuses any APT plan that removes another
   package and an answer that does not come from a terminal. `--release NAME`
   selects a standalone release by its version or exact tag.
-- The standalone `elsewindow-linux-amd64` now unpacks once into
-  `~/.cache/elsewindow/` instead of at every start, and its build is
-  reproducible. It is built with `scie-jump` and python-build-standalone instead
+- The Xpra installer supports arm64 besides amd64. The fork's arm64 builds have
+  no hardware video: a requested H.264 profile falls back to RGB there, with a
+  warning that names this reason.
+- The standalone executables now unpack once into
+  `~/.cache/elsewindow/` instead of at every start, and their build is
+  reproducible. They are built with `scie-jump` and python-build-standalone instead
   of PyInstaller.
 - `bin/elsewindow` in a checkout starts the executable that `make standalone`
   builds, and refuses a stale build.
@@ -77,8 +80,6 @@ All notable changes to Elsewindow are documented here.
 - Remove `--prepare-xpra`, `ELSEWINDOW_XPRA_VENV`, the local Xpra Python
   environment, `make runtime-venv`, `make xpra-venv`, and
   `make xpra-opengl-check`. Run `~/.local/bin/xpra opengl` for the OpenGL check.
-- Do not publish `elsewindow-linux-arm64` until the Xpra fork provides arm64
-  builds.
 
 ## [0.3.0] - 2026-12-13
 

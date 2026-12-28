@@ -28,7 +28,7 @@ maintained fork is required](xpra.md#why-the-maintained-xpra-fork-is-required)
 and which upstream fixes were accepted, issue-driven, or retained only in the
 fork.
 
-On amd64 Debian 13 or Ubuntu 26.04, review the helper before use. The streamed
+On Debian 13 or Ubuntu 26.04, amd64 or arm64, review the helper before use. The streamed
 route is pending until the first reviewed `main` push:
 
 ```bash
@@ -86,12 +86,14 @@ Python 3.13 or 3.14 with `venv`, and network access for its pinned inputs.
 
 ## Download The Standalone Executable
 
-GitHub Releases provide `elsewindow-linux-amd64`. Verify it against the
+GitHub Releases provide `elsewindow-linux-amd64` and `elsewindow-linux-arm64`;
+`dpkg --print-architecture` names yours. Verify the file against the
 release's `SHA256SUMS.txt` and set mode `0755`. The executable bundles Python,
 Elsewindow, `ssh-wrapper`, and both YAML resources; it still requires system
 OpenSSH, `false`, the maintained Xpra, a graphical session, and GPU/VA-API
-support where selected. There is no arm64 executable until the Xpra fork
-publishes arm64 builds.
+support where selected. The Xpra builds for arm64 have no hardware video:
+an H.264 request falls back to the RGB profile there, with a warning. The two
+hosts may have different architectures.
 
 ```bash
 chmod 0755 ./elsewindow-linux-amd64

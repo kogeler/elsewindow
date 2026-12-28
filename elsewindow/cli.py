@@ -461,7 +461,7 @@ def _diagnose_optional() -> None:
         )
         capabilities = probe_result(result.returncode, result.stdout)
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        capabilities = {"notifications": False, "render": False}
+        capabilities = {"notifications": False, "render": False, "video": True}
     for feature, available in capabilities.items():
         print(
             f"optional-local-{feature}: {'available' if available else 'unavailable'}"
@@ -473,7 +473,13 @@ def _diagnose_optional() -> None:
             "notification service (for example dunst). Sessions continue without delivery.",
             file=sys.stderr,
         )
-    if not capabilities["render"]:
+    if not capabilities["video"]:
+        print(
+            "elsewindow: warning: the Xpra build for this architecture has no "
+            "hardware video; H.264 connections fall back to RGB.",
+            file=sys.stderr,
+        )
+    elif not capabilities["render"]:
         print(
             "elsewindow: warning: no accessible local DRM render device; H.264 "
             "connections fall back to RGB. Check GPU permissions and the system "

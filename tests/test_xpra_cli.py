@@ -57,7 +57,7 @@ def test_optional_diagnostics_warn_without_failing(
         cli.subprocess,
         "run",
         lambda *args, **kwargs: subprocess.CompletedProcess(
-            args, 0, b'{"notifications": false, "render": false}', b""
+            args, 0, b'{"notifications": false, "render": false, "video": true}', b""
         ),
     )
 

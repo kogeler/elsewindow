@@ -33,7 +33,7 @@ application's source tree.
   Make venvs beneath `.venvs/`. They serve development only. Keep its bootstrap standard-library-only, fail closed on
   invalid OS identity, and never reuse or remove another machine's environments.
 - `tools/install_xpra_release.py` installs the fork's verified standalone Xpra
-  for the calling account on amd64 Debian 13 and Ubuntu 26.04.
+  for the calling account on amd64 and arm64 Debian 13 and Ubuntu 26.04.
 - `tools/prepare_xpra_images.py` prepares release-backed client and target
   images by immutable ID.
 - `XPRA_TEST_RELEASE` is the single pin of the `kogeler/xpra` standalone release
@@ -191,15 +191,17 @@ aliases.
   stages it beside its destination, rechecks the
   confirmed inventory immediately before the first change, purges only the
   confirmed Xpra packages, and replaces the executable atomically.
-- `REQUIRED_APT_PACKAGES` is one symmetric list for both roles and
-  distributions: what the fork's `standalone.md` requires, its optional packages
+- `REQUIRED_APT_PACKAGES` is one symmetric list for both roles, distributions
+  and architectures: what the fork's `standalone.md` requires, its optional packages
   for features Elsewindow uses, the user manager of persistent sessions, and the
   desktop helpers' packages. Compare it
   with that document at every pin move. Refuse an APT plan that removes any other
   package. Never use `dpkg -i`, `autoremove`, or an added APT source.
-- arm64 code is commented out, not deleted, until the Xpra fork publishes arm64
-  standalone builds. Restore every such comment in one change and test that
-  architecture on its own.
+- amd64 and arm64 are equal targets: build, installer acceptance and the live
+  matrix run natively on each in CI. The fork's arm64 builds have no hardware
+  video, so `HARDWARE_VIDEO_PACKAGES` is empty there and an H.264 request falls
+  back to RGB without driver advice. Base images are pinned by the digest of
+  their multi-architecture index.
 - Every project-owned Podman transfer uses the bounded payload pipe. Do not add
   bind mounts, named data volumes, or `podman cp`.
 - Every rootless runtime container that consumes subordinate IDs declares a

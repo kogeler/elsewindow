@@ -21,7 +21,7 @@ follow a redirect with credentials, and refuse any repository other than
 | CI quality | `make doctor`, `make check` | `Makefile`, `tools/tree_policy.py`, `workflow_policy.py` |
 | CI compatibility | `make test` | `Makefile` |
 | CI distributions | `make package reproducibility smoke-wheel smoke-sdist` | `tools/` |
-| CI standalone (amd64) | `make standalone smoke-standalone` | `tools/*standalone*.py` |
+| CI standalone (amd64, arm64) | `make standalone smoke-standalone` | `tools/*standalone*.py` |
 | CI audit, scheduled audit | `make audit` | `dependency_audit.py` |
 | CI version | `make github-version-check` | `github_workflows.py version-gate` |
 | CI installer | `make xpra-installer-test` | `tests/xpra_installer_acceptance.py` |
@@ -39,8 +39,8 @@ follow a redirect with credentials, and refuse any repository other than
 - the full unit/policy suite on CPython 3.13 and 3.14;
 - normalized wheel/sdist build, two-tree reproducibility, clean installation,
   resources, console, and installed typing;
-- native one-file build, smoke and a repeated byte-identical build on the official `ubuntu-26.04` amd64 runner;
-  the arm64 job is commented out until the Xpra fork publishes arm64 builds;
+- native one-file build, smoke and a repeated byte-identical build on the official
+  `ubuntu-26.04` and `ubuntu-26.04-arm` runners;
 - exact-lock audit and pull-request dependency review; a pull request fails
   the audit only on findings its base does not already have, so a newly
   published advisory cannot block every pull request, including the updates
@@ -51,14 +51,14 @@ follow a redirect with credentials, and refuse any repository other than
 - exact version validation, progression for a new or unpublished version, and
   ordinary maintenance changes that retain an already published current
   version while `Unreleased` notes accumulate;
-- Debian 13 and Ubuntu 26.04 installer acceptance using only the
+- Debian 13 and Ubuntu 26.04 installer acceptance on both architectures, using only the
   maintained-fork standalone release pinned in `XPRA_TEST_RELEASE` and the job-scoped
   read token for rate-isolated API access inside its disposable guests;
 - one release-backed SSH/Xpra lifecycle gate using the standalone
-  executable, over both transports.
+  executable, over both transports, on a runner of each architecture.
 
-The architecture job builds its executable natively; no cross-labeled
-or foreign-platform artifact is accepted. Its label comes from the public
+Each architecture job builds its executable natively; no cross-labeled
+or foreign-platform artifact is accepted. Their labels come from the public
 [GitHub runner-images inventory](https://github.com/actions/runner-images#available-images).
 
 [`release.yml`](../../.github/workflows/release.yml) grants OIDC only to the

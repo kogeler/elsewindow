@@ -33,7 +33,7 @@ def release() -> installer.ForkRelease:
 def test_image_input_binds_role_files_release_and_asset() -> None:
     selected = release()
     spec = images.SPECS[0]
-    asset = selected.executable(spec.distro)
+    asset = selected.executable(spec.distro, "arm64")
 
     first = images.image_input_digest(spec, selected, asset)
     repeated = images.image_input_digest(spec, release(), asset)
@@ -49,11 +49,11 @@ def test_image_input_binds_role_files_release_and_asset() -> None:
 def test_image_labels_bind_release_input_and_role() -> None:
     selected = release()
     spec = images.SPECS[1]
-    asset = selected.executable(spec.distro)
+    asset = selected.executable(spec.distro, "arm64")
 
-    labels = images.expected_labels(spec, selected, asset, "d" * 64)
+    labels = images.expected_labels(spec, selected, asset, "d" * 64, "arm64")
 
-    installer.verify_image_release_labels(labels, selected, asset, spec.distro)
+    installer.verify_image_release_labels(labels, selected, asset, spec.distro, "arm64")
     assert labels[images.IMAGE_LABEL_INPUT] == "d" * 64
     assert labels[images.IMAGE_LABEL_ROLE] == spec.role
 

@@ -73,7 +73,7 @@ trust boundaries.
 ## Installing The Maintained Xpra Build
 
 [`tools/install_xpra_release.py`](tools/install_xpra_release.py) is a
-standard-library installer for amd64 Debian 13 and Ubuntu 26.04. Run it on both
+standard-library installer for Debian 13 and Ubuntu 26.04 on amd64 and arm64. Run it on both
 hosts as the account that uses Xpra. It resolves the newest canonical standalone
 release from `kogeler/xpra:develop`, verifies the executable against the digest
 that GitHub reports, the release's `SHA256SUMS`, and the identity in its build
@@ -111,7 +111,8 @@ terminal and invokes `/usr/bin/sudo` itself only for APT.
 
 ## Standalone Linux Executable
 
-GitHub Releases provide `elsewindow-linux-amd64`, one file with Elsewindow,
+GitHub Releases provide `elsewindow-linux-amd64` and `elsewindow-linux-arm64`
+(`dpkg --print-architecture` names yours). Each is one file with Elsewindow,
 CPython, `ssh-wrapper`, version metadata, and the reviewed YAML profiles. It
 does not hold OpenSSH, Xpra, GPU drivers, VA-API, or distribution packages.
 Verify the release's `SHA256SUMS.txt`, make the file executable, and start it
@@ -124,7 +125,7 @@ chmod 0755 ./elsewindow-linux-amd64
 
 The first start unpacks it once into `~/.cache/elsewindow/`; later starts run
 from there, and a start removes other versions that were not used for a week.
-There is no arm64 executable until the Xpra fork publishes arm64 builds.
+On arm64 the Xpra build has no hardware video; sessions use the RGB profile.
 
 ## Documentation
 

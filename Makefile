@@ -424,8 +424,8 @@ xpra-installer-test:
 	@$(SYSTEM_PYTHON) tests/xpra_installer_acceptance.py
 
 LIVE_HARNESS := tests/live_harness.py
-# arm64: disabled until the Xpra fork publishes arm64 standalone builds.
-LIVE_EXECUTABLE := dist/elsewindow-linux-amd64
+LIVE_EXECUTABLE = dist/$(shell $(SYSTEM_PYTHON) -c \
+	'from tools.build_standalone import standalone_name; print(standalone_name())')
 LIVE_CLIENT_CONFINE = --pull=never --userns=auto:size=2048 \
 	--security-opt=no-new-privileges --cap-drop=ALL --read-only \
 	--read-only-tmpfs=false --ipc=private --pid=private --uts=private \

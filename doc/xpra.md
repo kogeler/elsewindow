@@ -40,8 +40,8 @@ portal helpers run on the system Python and need the distribution's
 [QUIC transport](cli.md#data-transport) needs `openssl` 3.4 or newer on the remote host. The
 project installer installs all of these explicitly. The local side needs
 a working graphical session. The `h264` profile
-additionally requires a usable DRM render node and a hardware-specific VA-API
-driver on both systems.
+additionally requires amd64, a usable DRM render node and a hardware-specific
+VA-API driver on both systems.
 
 If a requested H.264 connection falls back to RGB, run `~/.local/bin/xpra opengl`
 in the local graphical session. This is the public Xpra OpenGL check that
@@ -54,8 +54,8 @@ bandwidth use and reduce responsiveness.
 
 This repository consumes the checksum-bound standalone releases of
 `kogeler/xpra`. `tools/install_xpra_release.py` can install the newest owned
-release, or a named one with `--release NAME`, on amd64 Debian 13 or Ubuntu
-26.04; see [Development](development.md#standalone-system-installer). The
+release, or a named one with `--release NAME`, on Debian 13 or Ubuntu
+26.04, amd64 or arm64; see [Development](development.md#standalone-system-installer). The
 launcher itself never installs or changes packages.
 
 ## Usage

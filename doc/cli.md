@@ -214,8 +214,11 @@ alpha-capable and lossless alternatives declared by the fork.
 H.264 requires usable DRM render nodes and hardware-specific VA-API drivers
 on both hosts. Before SSH startup, Elsewindow checks the public local
 `xpra opengl` result. Missing local acceleration selects the RGB client profile;
-an inaccessible remote render device selects RGB on both peers. Each fallback
-warns with driver/package guidance and does not install anything. Detailed codec, alpha, GPU, and application acceptance
+an inaccessible remote render device selects RGB on both peers. The fork's Xpra
+builds for arm64 have no hardware video, so a local arm64 host selects RGB for the
+client and a remote one for both peers, even with a render device. Each fallback
+warns, with driver/package guidance where a driver can help, and does not install
+anything. Detailed codec, alpha, GPU, and application acceptance
 belongs to the [maintained fork](xpra.md#why-the-maintained-xpra-fork-is-required).
 
 ### Network Profile

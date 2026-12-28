@@ -43,9 +43,8 @@ PAYLOAD = "elsewindow.tar.gz"
 ARCHITECTURES = {
     "amd64": "amd64",
     "x86_64": "amd64",
-    # arm64: disabled until the Xpra fork publishes arm64 standalone builds.
-    # "aarch64": "arm64",
-    # "arm64": "arm64",
+    "aarch64": "arm64",
+    "arm64": "arm64",
 }
 SHA256 = re.compile(r"[0-9a-f]{64}")
 MAX_DOWNLOAD = 256 * 1024 * 1024

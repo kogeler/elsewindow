@@ -19,8 +19,9 @@ def test_acceptance_streams_the_installer_with_the_exact_release() -> None:
 
 def test_acceptance_binds_the_result_to_the_release_and_account() -> None:
     release = parsed_release()
-    asset = release.executable("debian-13")
+    asset = release.executable("debian-13", "arm64")
     result: dict[str, Any] = {
+        "architecture": "arm64",
         "asset_id": asset.asset_id,
         "asset_name": asset.name,
         "asset_sha256": asset.sha256,
@@ -32,12 +33,14 @@ def test_acceptance_binds_the_result_to_the_release_and_account() -> None:
         "tag": release.tag,
         "version": release.version,
     }
-    acceptance.expected_result(result, release, "debian-13")
+    acceptance.expected_result(result, release, "debian-13", "arm64")
     for name in result:
         with pytest.raises(acceptance.AcceptanceError, match="differs"):
-            acceptance.expected_result(result | {name: "other"}, release, "debian-13")
+            acceptance.expected_result(
+                result | {name: "other"}, release, "debian-13", "arm64"
+            )
     migrated = result | {"purged_packages": ["xpra"]}
-    acceptance.expected_result(migrated, release, "debian-13", ("xpra",))
+    acceptance.expected_result(migrated, release, "debian-13", "arm64", ("xpra",))
 
 
 def test_acceptance_uses_only_one_digest_pinned_base(tmp_path: Path) -> None:

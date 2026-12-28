@@ -213,7 +213,7 @@ Runtime metadata is static in `pyproject.toml`; `uv.lock` and the maintainer
 groups remain outside the public archive and are never published as extras. Clean smoke installs the exact published `ssh-wrapper`
 wheel separately and proves that imports do not resolve from the checkout.
 
-GitHub additionally receives one native amd64 executable.
+GitHub additionally receives one native executable each for amd64 and arm64.
 `tools/build_standalone.py` installs the built wheel and the locked
 `ssh-wrapper` wheel into a pinned python-build-standalone interpreter, removes
 what Elsewindow never uses, and packs the tree with a pinned `scie-jump`, the
@@ -225,8 +225,7 @@ launcher's variables before any child can inherit them, holds a shared lock on
 its own release, and removes other Elsewindow releases that no process holds and
 none started for a week.
 The interpreter runs isolated, so the caller's Python environment has no effect.
-The executable contains neither Xpra nor system drivers. Builds for arm64 stay
-disabled until the Xpra fork publishes arm64 executables.
+The executable contains neither Xpra nor system drivers.
 `--diagnose` reports the bundled dependency and resource identities, probes
 the external `ssh` and `false` commands, and starts the installed Xpra once.
 

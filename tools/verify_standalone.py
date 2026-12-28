@@ -20,8 +20,7 @@ else:
 ROOT = Path(__file__).resolve().parents[1]
 ELF_MACHINES = {
     "amd64": 62,
-    # arm64: disabled until the Xpra fork publishes arm64 standalone builds.
-    # "arm64": 183,
+    "arm64": 183,
 }
 
 

@@ -44,9 +44,8 @@ MARKER_PATTERN: Final = re.compile(
     r"^<!-- xpra-standalone-release: (\{.*\}) -->$", re.MULTILINE
 )
 MARKER_KEYS: Final = frozenset({"commit", "owner", "run_id", "schema", "tag"})
-# arm64: disabled until the Xpra fork publishes arm64 standalone builds. Every
-# "amd64" of this file then becomes a second dimension beside the distribution.
-ARCHITECTURE: Final = "amd64"
+# Debian's names of the architectures that the fork builds for.
+ARCHITECTURES: Final = ("amd64", "arm64")
 SUPPORTED_SYSTEMS: Final = {
     ("debian", "13"): "debian-13",
     ("ubuntu", "26.04"): "ubuntu-26.04",
@@ -76,7 +75,7 @@ REQUIRED_PYTHON_PACKAGES: Final = frozenset(
     {"aioquic", "pyopengl", "pyopengl-accelerate"}
 )
 IMAGE_LABEL_PREFIX: Final = "io.elsewindow.xpra-release"
-# One symmetric set for both roles and both distributions: what the fork's
+# One symmetric set for both roles, distributions and architectures: what the fork's
 # document requires, and its optional packages for the features Elsewindow uses.
 REQUIRED_APT_PACKAGES: Final = (
     # Required by a server or a client.
@@ -106,11 +105,8 @@ REQUIRED_APT_PACKAGES: Final = (
     # The Wayland server that runs the remote application.
     "libgles2",
     "libwayland-server0",
-    # Hardware H.264.
-    "libva-drm2",
-    "libvpl2",
+    # Colours of H.264.
     "libyuv0",
-    "mesa-va-drivers",
     # Notification presentation on the client.
     "gir1.2-ayatanaappindicator3-0.1",
     "gir1.2-notify-0.7",
@@ -124,6 +120,12 @@ REQUIRED_APT_PACKAGES: Final = (
     "xdg-desktop-portal",
     "xdg-desktop-portal-gtk",
 )
+# Hardware H.264. The fork's arm64 builds have none, and the distributions have
+# no libvpl2 there.
+HARDWARE_VIDEO_PACKAGES: Final = {
+    "amd64": ("libva-drm2", "libvpl2", "mesa-va-drivers"),
+    "arm64": (),
+}
 EXECUTABLE: Final = Path(".local/bin/xpra")
 APT_GET: Final = "/usr/bin/apt-get"
 DPKG: Final = "/usr/bin/dpkg"
@@ -157,23 +159,32 @@ class ReleaseAsset:
     url: str
 
 
-def executable_name(version: str, distro: str) -> str:
-    """Return the fork's name of one distribution's executable."""
-    return f"xpra-{version}-{distro}-{ARCHITECTURE}"
+def required_apt_packages(architecture: str) -> tuple[str, ...]:
+    """Return the packages that one architecture's build needs."""
+    return (*REQUIRED_APT_PACKAGES, *HARDWARE_VIDEO_PACKAGES[architecture])
 
 
-def manifest_name(version: str, distro: str) -> str:
-    return f"{executable_name(version, distro)}.manifest.json"
+def executable_name(version: str, distro: str, architecture: str) -> str:
+    """Return the fork's name of one system's executable."""
+    return f"xpra-{version}-{distro}-{architecture}"
+
+
+def manifest_name(version: str, distro: str, architecture: str) -> str:
+    return f"{executable_name(version, distro, architecture)}.manifest.json"
 
 
 def asset_names(version: str) -> frozenset[str]:
-    """Return the complete asset set of one release."""
+    """Return every asset of one release that this installer knows."""
     return frozenset(
         {
             CHECKSUMS,
             DOCUMENT,
-            *(executable_name(version, distro) for distro in DISTROS),
-            *(manifest_name(version, distro) for distro in DISTROS),
+            *(
+                name(version, distro, architecture)
+                for name in (executable_name, manifest_name)
+                for distro in DISTROS
+                for architecture in ARCHITECTURES
+            ),
         }
     )
 
@@ -197,11 +208,11 @@ class ForkRelease:
             raise ReleaseError(f"release does not contain one asset named {name}")
         return matches[0]
 
-    def executable(self, distro: str) -> ReleaseAsset:
-        """Return the executable for one supported distribution."""
-        if distro not in DISTROS:
-            raise ReleaseError("release has no executable for this distribution")
-        return self.asset(executable_name(self.version, distro))
+    def executable(self, distro: str, architecture: str) -> ReleaseAsset:
+        """Return the executable for one supported system."""
+        if distro not in DISTROS or architecture not in ARCHITECTURES:
+            raise ReleaseError("release has no executable for this system")
+        return self.asset(executable_name(self.version, distro, architecture))
 
     def descriptor(self) -> dict[str, Any]:
         """Return canonical serializable release provenance."""
@@ -228,7 +239,7 @@ class ForkRelease:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class SystemTarget:
-    """One exact supported host distribution."""
+    """One exact supported host system."""
 
     os_id: str
     version_id: str
@@ -406,7 +417,9 @@ def parse_release(value: Any) -> tuple[ForkRelease, dt.datetime] | None:
             frozenset({"github.com"}),
         )
         parsed.append(ReleaseAsset(asset_id, name, size, digest, url))
-    if {item.name for item in parsed} != expected:
+    # Releases before the first arm64 build have only amd64 files. The files of
+    # the selected system are required when they are used.
+    if not {CHECKSUMS, DOCUMENT} <= {item.name for item in parsed}:
         raise ReleaseError("release API lacks a required asset")
     parsed.sort(key=lambda item: item.name)
     return (
@@ -614,13 +627,14 @@ def verify_release_is_current(
 
 
 def image_release_labels(
-    release: ForkRelease, asset: ReleaseAsset, distro: str
+    release: ForkRelease, asset: ReleaseAsset, distro: str, architecture: str
 ) -> dict[str, str]:
     """Return the complete immutable image-cache binding for one asset."""
-    if release.executable(distro) != asset:
-        raise ReleaseError("release asset does not match the selected distribution")
+    if release.executable(distro, architecture) != asset:
+        raise ReleaseError("release asset does not match the selected system")
     prefix = IMAGE_LABEL_PREFIX
     return {
+        f"{prefix}.architecture": architecture,
         f"{prefix}.asset-id": str(asset.asset_id),
         f"{prefix}.asset-name": asset.name,
         f"{prefix}.asset-sha256": asset.sha256,
@@ -638,9 +652,10 @@ def verify_image_release_labels(
     release: ForkRelease,
     asset: ReleaseAsset,
     distro: str,
+    architecture: str,
 ) -> None:
     """Reject a cached image unless every release label is exact."""
-    expected = image_release_labels(release, asset, distro)
+    expected = image_release_labels(release, asset, distro, architecture)
     for key, value in expected.items():
         if labels.get(key) != value:
             raise ReleaseError(f"cached image release label differs: {key}")
@@ -757,18 +772,22 @@ def parse_checksums(value: bytes) -> dict[str, str]:
     return parsed
 
 
-def build_assets(release: ForkRelease, distro: str) -> tuple[ReleaseAsset, ...]:
-    """Return the files that prove and hold one distribution's executable."""
+def build_assets(
+    release: ForkRelease, distro: str, architecture: str
+) -> tuple[ReleaseAsset, ...]:
+    """Return the files that prove and hold one system's executable."""
     return (
         release.asset(CHECKSUMS),
-        release.asset(manifest_name(release.version, distro)),
-        release.executable(distro),
+        release.asset(manifest_name(release.version, distro, architecture)),
+        release.executable(distro, architecture),
     )
 
 
-def validate_build(directory: Path, *, release: ForkRelease, distro: str) -> Path:
+def validate_build(
+    directory: Path, *, release: ForkRelease, distro: str, architecture: str
+) -> Path:
     """Verify one downloaded build against every record of its release."""
-    for asset in build_assets(release, distro):
+    for asset in build_assets(release, distro, architecture):
         verify_file(directory / asset.name, size=asset.size, sha256=asset.sha256)
     sums = parse_checksums((directory / CHECKSUMS).read_bytes())
     recorded = {item.name: item.sha256 for item in release.assets}
@@ -777,16 +796,18 @@ def validate_build(directory: Path, *, release: ForkRelease, distro: str) -> Pat
         raise ReleaseError("SHA256SUMS differs from the release assets")
     try:
         document = json.loads(
-            (directory / manifest_name(release.version, distro)).read_bytes()
+            (
+                directory / manifest_name(release.version, distro, architecture)
+            ).read_bytes()
         )
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ReleaseError("build manifest is invalid JSON") from error
     manifest = _mapping(document, "build manifest")
-    executable = executable_name(release.version, distro)
+    executable = executable_name(release.version, distro, architecture)
     for name, expected in (
         ("schema", 1),
         ("distro", distro),
-        ("architecture", ARCHITECTURE),
+        ("architecture", architecture),
         ("version", release.version),
         ("commit", release.commit),
         ("executable", executable),
@@ -799,11 +820,15 @@ def validate_build(directory: Path, *, release: ForkRelease, distro: str) -> Pat
     return directory / executable
 
 
-def download_build(release: ForkRelease, distro: str, directory: Path) -> Path:
-    """Download and verify one distribution's executable into a private stage."""
-    for asset in build_assets(release, distro):
+def download_build(
+    release: ForkRelease, distro: str, architecture: str, directory: Path
+) -> Path:
+    """Download and verify one system's executable into a private stage."""
+    for asset in build_assets(release, distro, architecture):
         download_asset(asset, directory / asset.name)
-    return validate_build(directory, release=release, distro=distro)
+    return validate_build(
+        directory, release=release, distro=distro, architecture=architecture
+    )
 
 
 def run_command(arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -908,6 +933,16 @@ def parse_os_release(value: str) -> dict[str, str]:
     return parsed
 
 
+def detect_architecture(*, runner: CommandRunner = run_command) -> str:
+    """Return Debian's name of the native architecture, if the fork builds for it."""
+    architecture = _checked(
+        runner, (DPKG, "--print-architecture"), "architecture detection"
+    ).stdout.strip()
+    if architecture not in ARCHITECTURES:
+        raise ReleaseError("installation supports only amd64 and arm64")
+    return architecture
+
+
 def detect_system(
     *,
     os_release_path: Path = Path("/etc/os-release"),
@@ -926,12 +961,7 @@ def detect_system(
     distro = SUPPORTED_SYSTEMS.get((os_id, version_id))
     if distro is None:
         raise ReleaseError("installation supports only Debian 13 or Ubuntu 26.04")
-    architecture = _checked(
-        runner, (DPKG, "--print-architecture"), "architecture detection"
-    ).stdout.strip()
-    if architecture != ARCHITECTURE:
-        raise ReleaseError("installation supports only amd64")
-    return SystemTarget(os_id, version_id, distro, architecture)
+    return SystemTarget(os_id, version_id, distro, detect_architecture(runner=runner))
 
 
 def list_xpra_packages(
@@ -1074,11 +1104,15 @@ def _refuse_unrelated_removals(plan: str, confirmed: set[str]) -> None:
 
 
 def simulate_changes(
-    packages: Sequence[InstalledPackage], *, runner: CommandRunner = run_command
+    packages: Sequence[InstalledPackage],
+    architecture: str,
+    *,
+    runner: CommandRunner = run_command,
 ) -> None:
     """Refuse a purge or an installation that removes an unconfirmed package."""
     confirmed = {package.package for package in packages}
-    plans = [("--no-install-recommends", "install", *REQUIRED_APT_PACKAGES)]
+    required = required_apt_packages(architecture)
+    plans = [("--no-install-recommends", "install", *required)]
     if packages:
         plans.append(("purge", *(package.binary for package in packages)))
     for plan in plans:
@@ -1088,7 +1122,9 @@ def simulate_changes(
         _refuse_unrelated_removals(completed.stdout, confirmed)
 
 
-def install_runtime_packages(*, runner: CommandRunner = run_command) -> None:
+def install_runtime_packages(
+    architecture: str, *, runner: CommandRunner = run_command
+) -> None:
     """Install the native libraries and helper packages through APT.
 
     The confirmed Xpra packages are already gone, so APT may remove nothing.
@@ -1101,7 +1137,7 @@ def install_runtime_packages(*, runner: CommandRunner = run_command) -> None:
             "--yes",
             "--no-remove",
             "--no-install-recommends",
-            *REQUIRED_APT_PACKAGES,
+            *required_apt_packages(architecture),
         ),
         "APT runtime installation",
     )
@@ -1219,7 +1255,7 @@ def install_latest_release(
         root_runner = run_sudo_command
     selected_api = api or GitHubApi(token=os.environ.get("GITHUB_TOKEN") or None)
     release = resolve_latest_release(selected_api, release_name=release_name)
-    asset = release.executable(target.distro)
+    asset = release.executable(target.distro, target.architecture)
     try:
         stage = Path(
             tempfile.mkdtemp(prefix="xpra-release-download-", dir=staging_parent)
@@ -1230,9 +1266,9 @@ def install_latest_release(
     changing = False
     staged: Path | None = None
     try:
-        source = download_build(release, target.distro, stage)
+        source = download_build(release, target.distro, target.architecture, stage)
         refresh_apt_metadata(runner=root_runner)
-        simulate_changes(replaced.packages, runner=root_runner)
+        simulate_changes(replaced.packages, target.architecture, runner=root_runner)
         # A destination that cannot take the file must fail before the purge.
         staged = stage_executable(source, home)
         verify_release_is_current(release, selected_api, release_name=release_name)
@@ -1240,7 +1276,7 @@ def install_latest_release(
             raise ReleaseError("installed Xpra changed after confirmation")
         changing = True
         purge_xpra_packages(replaced.packages, runner=root_runner)
-        install_runtime_packages(runner=root_runner)
+        install_runtime_packages(target.architecture, runner=root_runner)
         executable = place_executable(staged, home)
         verify_installed(executable, release.version, asset.sha256, runner=runner)
     except (OSError, ReleaseError) as error:
@@ -1307,6 +1343,12 @@ def parser() -> argparse.ArgumentParser:
         "resolve", help="print the newest or selected release descriptor"
     )
     resolve.add_argument("--asset-for", choices=DISTROS)
+    resolve.add_argument(
+        "--architecture",
+        choices=ARCHITECTURES,
+        default="amd64",
+        help="architecture of --asset-for (default: amd64)",
+    )
     _add_release_option(resolve, default=argparse.SUPPRESS)
     install = commands.add_parser(
         "install",
@@ -1324,7 +1366,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             descriptor = release.descriptor()
             if arguments.asset_for is not None:
                 descriptor["selected_asset"] = release.executable(
-                    arguments.asset_for
+                    arguments.asset_for, arguments.architecture
                 ).name
             result = descriptor
         else:

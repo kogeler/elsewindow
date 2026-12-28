@@ -2,7 +2,7 @@
 # The image is built from a checksum-bound standalone release selected by the
 # project helper. No source tree or host path is mounted into the container.
 
-FROM docker.io/library/ubuntu:26.04@sha256:889d056d5c6c0bfb55789ff3710681d68e50713cb562d2196dc07110599c7a6f AS xpra-target
+FROM docker.io/library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS xpra-target
 
 COPY containers/live-target/install-base.sh /usr/local/sbin/install-live-target
 RUN /bin/bash /usr/local/sbin/install-live-target \
