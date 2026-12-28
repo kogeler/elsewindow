@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -20,8 +21,18 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 LIVE_DRIVER = PROJECT_ROOT / "tests/live_xpra_e2e.py"
 LIVE_EVIDENCE_PREFIX = "elsewindow-live-evidence: "
 TARGET_ALIAS = "elsewindow-podman-e2e"
+# The same target behind a ProxyCommand, which QUIC cannot follow.
+PROXIED_ALIAS = "elsewindow-podman-e2e-proxied"
+# Held by an unrelated account during the QUIC case to exhaust a port range.
+QUIC_BUSY_PORTS = (14690, 14691)
 CLIENT_HOME = Path("/home/box")
-CLIENT_XPRA_VENV = "/work/xpra-venv"
+CLIENT_ELSEWINDOW = f"{CLIENT_HOME}/.local/bin/elsewindow"
+CLIENT_XPRA = f"{CLIENT_HOME}/.local/bin/xpra"
+# Stable names for the unpacked releases, whose interpreters run the fixtures.
+CLIENT_ELSEWINDOW_TREE = "/work/elsewindow-tree"
+CLIENT_XPRA_TREE = "/work/xpra-tree"
+CLIENT_ELSEWINDOW_PYTHON = f"{CLIENT_ELSEWINDOW_TREE}-python"
+CLIENT_XPRA_PYTHON = f"{CLIENT_XPRA_TREE}-python"
 OWNER_LABEL = "io.elsewindow.live.owner"
 RUN_LABEL = "io.elsewindow.live.run"
 CLEANUP_ATTEMPTS = 5
@@ -327,14 +338,12 @@ def file_metadata(path: Path) -> tuple[int, ...]:
     )
 
 
-def key_fingerprint(identity: Path) -> str:
-    completed = checked(
-        [require_program("ssh-keygen"), "-lf", str(identity)],
-        "reading an SSH key fingerprint",
-        text=True,
-    )
-    assert isinstance(completed.stdout, str)
-    fields = completed.stdout.split()
-    if len(fields) < 2:
-        raise LiveFailure("ssh-keygen returned a malformed fingerprint")
-    return fields[1]
+def key_fingerprint(path: Path) -> str:
+    """Return OpenSSH's SHA-256 name of the first key of a public or host file."""
+    fields = path.read_text(encoding="ascii").split()
+    try:
+        blob = base64.b64decode(fields[fields.index("ssh-ed25519") + 1], validate=True)
+    except (ValueError, IndexError) as error:
+        raise LiveFailure(f"no Ed25519 public key in {path.name}") from error
+    digest = base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii")
+    return f"SHA256:{digest.rstrip('=')}"

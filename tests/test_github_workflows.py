@@ -446,7 +446,9 @@ def test_publication_recovers_an_exact_draft_without_reuploading() -> None:
     )
 
     uploads = [name for method, name in github.writes if method == "UPLOAD"]
-    assert WHEEL not in uploads and len(uploads) == 4
+    assert uploads == [
+        name for name in workflows.release_names(VERSION) if name != WHEEL
+    ]
     assert not any(method == "POST" for method, _ in github.writes)
 
 

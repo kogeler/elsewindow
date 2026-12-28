@@ -3,7 +3,7 @@
 # Copyright (c) 2026 kogeler
 # SPDX-License-Identifier: MIT
 
-"""Build and verify both Xpra images from the newest owned fork release."""
+"""Build and verify both Xpra images from the pinned fork release."""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT))
 
 from tools import container_payload
 from tools import install_xpra_release as installer
+from tools.build_standalone import standalone_architecture
 from tools.xpra_test_release import pinned_release_name
 
 PODMAN: Final = os.environ.get("PODMAN", "podman")
@@ -48,7 +49,8 @@ if spec is None or spec.loader is None:
 module = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = module
 spec.loader.exec_module(module)
-packages = module.verify_installed_system(sys.argv[1], sys.argv[2])
+executable = pathlib.Path('/usr/local/share/elsewindow/xpra')
+module.verify_installed(executable, sys.argv[1], sys.argv[2])
 descriptor = json.loads(
     pathlib.Path('/usr/share/elsewindow/xpra-release.json').read_text(
         encoding='utf-8'
@@ -56,7 +58,6 @@ descriptor = json.loads(
 )
 print(module.canonical_json({
     'descriptor': descriptor,
-    'packages': [package.package for package in packages],
 }), end='')
 """
 
@@ -102,9 +103,6 @@ SPECS: Final = (
             ROOT / "containers/toolbox/Containerfile",
             ROOT / "containers/toolbox/entrypoint.sh",
             ROOT / "containers/toolbox/journald.conf",
-            ROOT / "pyproject.toml",
-            ROOT / "uv.lock",
-            ROOT / "tools/uv/requirements.txt",
             ROOT / "tools/container_payload.py",
             *COMMON_INPUTS,
         ),
@@ -201,16 +199,18 @@ def resolve_release(
 
 def image_input_digest(
     spec: ImageSpec,
-    release_json: bytes,
+    release: installer.ForkRelease,
     asset: installer.ReleaseAsset,
 ) -> str:
     digest = hashlib.sha256()
-    digest.update(b"elsewindow-image-v1\0")
+    digest.update(b"elsewindow-image-v2\0")
     digest.update(spec.role.encode("ascii"))
     digest.update(b"\0")
     digest.update(spec.distro.encode("ascii"))
     digest.update(b"\0")
-    digest.update(hashlib.sha256(release_json).digest())
+    # Not GitHub's own document: it counts the downloads of every asset.
+    identity = installer.canonical_json(release.descriptor()).encode("utf-8")
+    digest.update(hashlib.sha256(identity).digest())
     digest.update(bytes.fromhex(asset.sha256))
     for path in sorted(spec.inputs, key=lambda item: item.as_posix()):
         content = path.read_bytes()
@@ -243,9 +243,7 @@ def stream_failed(
 def build_context(
     process: subprocess.Popen[bytes],
     spec: ImageSpec,
-    release_path: Path,
-    archive_path: Path,
-    asset: installer.ReleaseAsset,
+    release_files: tuple[Path, ...],
 ) -> None:
     if process.stdin is None:
         raise ImageError("Podman build stdin is unavailable")
@@ -256,21 +254,16 @@ def build_context(
         for path in spec.inputs
     ]
     entries.extend(
-        (
-            container_payload.PayloadEntry(
-                release_path, PurePosixPath("xpra-release/release.json")
-            ),
-            container_payload.PayloadEntry(
-                archive_path, PurePosixPath("xpra-release/archive.tar")
-            ),
-        )
+        container_payload.PayloadEntry(path, PurePosixPath("xpra-release") / path.name)
+        for path in release_files
     )
     try:
         container_payload.write_archive(
             process.stdin,
             entries,
             max_members=len(entries),
-            max_bytes=asset.size + 8 * 1024 * 1024,
+            max_bytes=sum(entry.source.stat().st_size for entry in entries)
+            + 1024 * 1024,
         )
         process.stdin.close()
         process.stdin = None
@@ -304,8 +297,9 @@ def expected_labels(
     release: installer.ForkRelease,
     asset: installer.ReleaseAsset,
     image_input: str,
+    architecture: str,
 ) -> dict[str, str]:
-    values = installer.image_release_labels(release, asset, spec.distro)
+    values = installer.image_release_labels(release, asset, spec.distro, architecture)
     values[IMAGE_LABEL_INPUT] = image_input
     values[IMAGE_LABEL_ROLE] = spec.role
     return values
@@ -315,12 +309,12 @@ def build_image(
     spec: ImageSpec,
     release: installer.ForkRelease,
     asset: installer.ReleaseAsset,
-    release_path: Path,
-    archive_path: Path,
+    release_files: tuple[Path, ...],
     image_input: str,
+    architecture: str,
 ) -> tuple[str, str]:
     tag = f"localhost/elsewindow-{spec.role}:{release.release_id}-{image_input[:16]}"
-    labels = expected_labels(spec, release, asset, image_input)
+    labels = expected_labels(spec, release, asset, image_input, architecture)
     exists = (
         subprocess.run(
             (PODMAN, "image", "exists", tag),
@@ -358,9 +352,11 @@ def build_image(
             )
         except OSError as error:
             raise ImageError("cannot start the Xpra image build") from error
-        build_context(process, spec, release_path, archive_path, asset)
+        build_context(process, spec, release_files)
     actual_labels = inspect_labels(tag)
-    installer.verify_image_release_labels(actual_labels, release, asset, spec.distro)
+    installer.verify_image_release_labels(
+        actual_labels, release, asset, spec.distro, architecture
+    )
     if any(actual_labels.get(name) != value for name, value in labels.items()):
         raise ImageError("cached Xpra image build labels differ")
     image_id = require_image_id(
@@ -390,22 +386,22 @@ def verify_image(
         "--read-only",
         "--read-only-tmpfs=false",
         "--pids-limit=512",
-        "--memory=1g",
-        "--memory-swap=1g",
+        "--memory=2g",
+        "--memory-swap=2g",
         "--pull=never",
         "--unsetenv-all",
         "--env",
         "HOME=/tmp/home",
         "--env",
         "PYTHONDONTWRITEBYTECODE=1",
-        "--tmpfs=/tmp:rw,nosuid,nodev,size=128m,mode=1777",
+        "--tmpfs=/tmp:rw,exec,nosuid,nodev,size=1g,mode=1777",
         "--user=0",
         "--entrypoint=/usr/bin/python3",
         image_id,
         "-c",
         VERIFY_PROGRAM,
         release.version,
-        spec.distro,
+        asset.sha256,
     )
     try:
         raw = text(arguments)
@@ -434,14 +430,11 @@ def verify_image(
             "size": asset.size,
         },
         "distro": spec.distro,
-        "installed_packages": list(installer.REQUIRED_XPRA_PACKAGES),
         "release": release.descriptor(),
-        "schema": 1,
+        "schema": 2,
     }
-    if descriptor != expected_descriptor or value.get("packages") != list(
-        installer.REQUIRED_XPRA_PACKAGES
-    ):
-        raise ImageError("installed image package or release state differs")
+    if descriptor != expected_descriptor:
+        raise ImageError("installed image release state differs")
     return descriptor
 
 
@@ -450,30 +443,26 @@ def prepare_one(
     release: installer.ForkRelease,
     release_path: Path,
     stage: Path,
+    architecture: str,
 ) -> dict[str, Any]:
-    asset = release.asset(installer.ASSET_FOR_DISTRO[spec.distro])
-    archive_path = stage / asset.name
-    installer.download_asset(asset, archive_path)
-    complete = installer.validate_package_archive(
-        archive_path,
-        release=release,
-        asset=asset,
-        distro=spec.distro,
-    )
-    selected = installer.select_required_packages(complete)
-    if tuple(package.package for package in selected.packages) != (
-        installer.REQUIRED_XPRA_PACKAGES
-    ):
-        raise ImageError("release image package set differs")
-    release_bytes = release_path.read_bytes()
-    image_input = image_input_digest(spec, release_bytes, asset)
+    asset = release.executable(spec.distro, architecture)
+    directory = stage / spec.distro
+    directory.mkdir(mode=0o700)
+    installer.download_build(release, spec.distro, architecture, directory)
+    image_input = image_input_digest(spec, release, asset)
     tag, image_id = build_image(
         spec,
         release,
         asset,
-        release_path,
-        archive_path,
+        (
+            release_path,
+            *(
+                directory / item.name
+                for item in installer.build_assets(release, spec.distro, architecture)
+            ),
+        ),
         image_input,
+        architecture,
     )
     installed = verify_image(spec, release, asset, image_id)
     return {
@@ -534,7 +523,11 @@ def prepare() -> dict[str, Any]:
         release_path = stage / "release.json"
         release_path.write_text(installer.canonical_json(raw), encoding="utf-8")
         release_path.chmod(0o600)
-        images = [prepare_one(spec, release, release_path, stage) for spec in SPECS]
+        architecture = standalone_architecture()
+        images = [
+            prepare_one(spec, release, release_path, stage, architecture)
+            for spec in SPECS
+        ]
     installer.verify_release_is_current(release, api, release_name=release_name)
     assert_no_runtime(OWNER_LABEL)
     result = {

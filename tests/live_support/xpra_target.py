@@ -8,6 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from elsewindow.config import DEFAULT_CLIPBOARD_POLICY
+from elsewindow.journal import XPRA_LOCATION
 from elsewindow.live_config import DEFAULT_ENCODING_PROFILE
 from elsewindow.session import build_server_argv
 
@@ -20,6 +21,7 @@ APPLICATION_ENVIRONMENT = (
 )
 FIXTURE_HOME = "/home/xpra-test"
 FIXTURE_DIRECTORY = ".local/elsewindow-live"
+TARGET_XPRA = f"{FIXTURE_HOME}/.local/bin/xpra"
 REMOTE_APP = f"{FIXTURE_HOME}/{FIXTURE_DIRECTORY}/app"
 AGENT_CASE = "agent-notification"
 # Relative to the remote home, like an operator's `.local/<app>/...` command.
@@ -28,6 +30,20 @@ AGENT_MARKER = "/tmp/elsewindow-live-agent"
 OWNED_MARKER = "/tmp/elsewindow-live-owned"
 ABRUPT_MARKER = "/tmp/elsewindow-live-abrupt"
 PERSISTENT_MARKER = "/tmp/elsewindow-live-persistent"
+
+
+def transport_marker(marker: str, transport: str) -> str:
+    """Give each transport its own application, hence its own persistent key.
+
+    A persistent log ID is stable per remote application, so the same command
+    over both transports would share one ID and mix the two cases' journals.
+    """
+    return marker if transport == "ssh" else f"{marker}-{transport}"
+
+
+# The QUIC listener's negative and protection checks; always over QUIC.
+QUIC_CASE = "quic"
+QUIC_MARKER = "/tmp/elsewindow-live-quic"
 PERSISTENT_DISCONNECTS = ("detach", "client-kill", "master-close", "abrupt", "cancel")
 PERSISTENT_CONNECTIONS = len(PERSISTENT_DISCONNECTS) + 2
 UNRELATED_PROCESS_MARKER = "/tmp/elsewindow-live-unrelated-process"
@@ -127,7 +143,7 @@ def live_identity(
 
 def xpra_id(resources: LiveResources, target: str, display: str) -> bool:
     completed = run_process(
-        [resources.podman, *_target_user_argv(target, "xpra", "id", display)],
+        [resources.podman, *_target_user_argv(target, TARGET_XPRA, "id", display)],
         capture_output=True,
         check=False,
     )
@@ -208,11 +224,14 @@ def start_unrelated_resources(resources: LiveResources, target: str) -> None:
     server = (
         "dbus-run-session",
         "--",
-        *build_server_argv(
-            ("/bin/sleep", "3600"),
-            "elsewindow-unrelated",
-            DEFAULT_ENCODING_PROFILE,
-            DEFAULT_CLIPBOARD_POLICY,
+        *(
+            TARGET_XPRA if item == XPRA_LOCATION else item
+            for item in build_server_argv(
+                ("/bin/sleep", "3600"),
+                "elsewindow-unrelated",
+                DEFAULT_ENCODING_PROFILE,
+                DEFAULT_CLIPBOARD_POLICY,
+            )
         ),
     )
     checked(
@@ -319,7 +338,10 @@ def owned_state_absent(
         'test ! -S "/run/user/1001/$display"; '
         'for path in /home/xpra-test/.xpra/*-"$display" '
         '/run/user/1001/xpra/*-"$display"; do '
-        'test ! -e "$path" && test ! -S "$path"; done'
+        'if test -e "$path" || test -S "$path"; then exit 1; fi; done; '
+        # Every QUIC listener's key, certificate and secret leave with it.
+        'test -z "$(find /run/user/1001/elsewindow-quic -mindepth 1 -print '
+        '2>/dev/null)"'
     )
     completed = run_process(
         [

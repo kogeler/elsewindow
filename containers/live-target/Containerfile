@@ -1,8 +1,8 @@
 # Disposable Ubuntu target for the remote Xpra SSH lifecycle test.
-# The image is built from a checksum-bound package release selected by the
+# The image is built from a checksum-bound standalone release selected by the
 # project helper. No source tree or host path is mounted into the container.
 
-FROM docker.io/library/ubuntu:26.04@sha256:889d056d5c6c0bfb55789ff3710681d68e50713cb562d2196dc07110599c7a6f AS xpra-target
+FROM docker.io/library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS xpra-target
 
 COPY containers/live-target/install-base.sh /usr/local/sbin/install-live-target
 RUN /bin/bash /usr/local/sbin/install-live-target \
@@ -25,13 +25,15 @@ COPY --chmod=0700 \
     containers/xpra/install-release.py \
     tools/install_xpra_release.py \
     /usr/local/libexec/
-COPY --chmod=0600 \
-    xpra-release/release.json \
-    xpra-release/archive.tar \
-    /tmp/xpra-release/
+COPY --chmod=0600 xpra-release/ /tmp/xpra-release/
+# The account gets its own executable, and the first start unpacks it.
 RUN /usr/bin/python3 /usr/local/libexec/install-release.py \
-    && systemctl mask xpra.socket xpra.service sshd-unix-local.socket \
-    && rm -f /usr/local/libexec/install-release.py
+    && systemctl mask sshd-unix-local.socket \
+    && rm -f /usr/local/libexec/install-release.py \
+    && runuser -u xpra-test -- install -D -m 0755 \
+        /usr/local/share/elsewindow/xpra /home/xpra-test/.local/bin/xpra \
+    && runuser -u xpra-test -- env HOME=/home/xpra-test \
+        /home/xpra-test/.local/bin/xpra --version
 
 EXPOSE 22
 ENTRYPOINT ["/usr/local/sbin/elsewindow-e2e-entrypoint"]

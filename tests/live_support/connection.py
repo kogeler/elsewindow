@@ -11,9 +11,14 @@ from tools import container_payload
 from tools.runtime_dependency import runtime_version
 
 from .process import (
+    CLIENT_ELSEWINDOW,
+    CLIENT_ELSEWINDOW_PYTHON,
+    CLIENT_ELSEWINDOW_TREE,
     CLIENT_HOME,
-    CLIENT_XPRA_VENV,
+    CLIENT_XPRA,
+    CLIENT_XPRA_TREE,
     OWNER_LABEL,
+    PROXIED_ALIAS,
     RUN_LABEL,
     TARGET_ALIAS,
     ConnectionFiles,
@@ -48,6 +53,10 @@ def write_ssh_config(path: Path, *, identity: Path, known_hosts: Path) -> None:
                 "    UpdateHostKeys no",
                 "    ControlMaster no",
                 "    ControlPersist no",
+                "",
+                f"Host {PROXIED_ALIAS}",
+                "    HostName live-target",
+                "    ProxyCommand /usr/bin/false",
                 "",
             )
         ),
@@ -97,7 +106,7 @@ def prepare_connection_files(
     )
 
 
-def receive_work_tree(test_dir: Path, staging: Path) -> tuple[Path, str]:
+def receive_work_tree(test_dir: Path, staging: Path) -> Path:
     incoming = test_dir / "incoming-work-tree"
     archive = test_dir / "client-source.tar"
     container_payload.extract_archive(sys.stdin.buffer, incoming)
@@ -106,20 +115,11 @@ def receive_work_tree(test_dir: Path, staging: Path) -> tuple[Path, str]:
         for path in incoming.rglob("*")
         if path.is_file()
     )
-    required = {
-        "tests/live_xpra_e2e.py",
-    }
-    wheel_names = tuple(
-        name
-        for name in paths
-        if name.startswith("release/elsewindow-") and name.endswith("-py3-none-any.whl")
-    )
-    if (
-        not required.issubset(paths)
-        or len(wheel_names) != 1
-        or any(name.startswith("elsewindow/") for name in paths)
+    required = {"tests/live_xpra_e2e.py", "release/elsewindow"}
+    if not required.issubset(paths) or any(
+        name.startswith("elsewindow/") for name in paths
     ):
-        raise LiveFailure("live payload is not bound to one packaged Elsewindow wheel")
+        raise LiveFailure("live payload is not bound to one standalone Elsewindow")
     if any(
         name == ".live-client" or name.startswith(".live-client/") for name in paths
     ):
@@ -141,7 +141,7 @@ def receive_work_tree(test_dir: Path, staging: Path) -> tuple[Path, str]:
         container_payload.write_archive(destination, entries)
     archive.chmod(0o600)
     shutil.rmtree(incoming)
-    return archive, wheel_names[0]
+    return archive
 
 
 def verify_client_confinement(
@@ -237,8 +237,6 @@ def provision_client(
             f"{OWNER_LABEL}=live-client",
             "--network",
             network,
-            "--env",
-            f"ELSEWINDOW_XPRA_VENV={CLIENT_XPRA_VENV}",
             "--entrypoint",
             '["/usr/bin/tini","--","sleep","infinity"]',
             *policy,
@@ -255,7 +253,7 @@ def provision_client(
     shutil.copy2(key.identity_file, staging / "id_ed25519")
     for path in staging.iterdir():
         path.chmod(0o600)
-    archive, wheel_name = receive_work_tree(test_dir, staging.parents[1])
+    archive = receive_work_tree(test_dir, staging.parents[1])
     prepare_script = (
         'install -d -m 0700 "$HOME/.ssh"; '
         'cp -- .live-client/home/.ssh/config "$HOME/.ssh/config"; '
@@ -279,47 +277,60 @@ def provision_client(
             "streaming the work tree into the client",
             stdin=source,
         )
-    podman_exec(
-        resources,
-        client,
-        "/usr/local/bin/python",
-        "-m",
-        "pip",
-        "install",
-        "--quiet",
-        "--no-index",
-        "--no-deps",
-        "--user",
-        "/work/src/" + wheel_name,
-        purpose="clean-installing the verified Elsewindow wheel",
+    # Both products are one executable for this account; nothing else provides
+    # Elsewindow or Xpra. The first start unpacks each into its own cache.
+    for source, executable, cache, tree in (
+        (
+            "/work/src/release/elsewindow",
+            CLIENT_ELSEWINDOW,
+            "elsewindow",
+            CLIENT_ELSEWINDOW_TREE,
+        ),
+        ("/usr/local/share/elsewindow/xpra", CLIENT_XPRA, "xpra", CLIENT_XPRA_TREE),
+    ):
+        podman_exec(
+            resources,
+            client,
+            "sh",
+            "-ceu",
+            'install -D -m 0755 "$1" "$2"; "$2" --version; '
+            'set -- "$3" "$4" "$HOME/.cache/$3"/[0-9a-f]*/"$3.tar.gz"; '
+            'test "$#" -eq 3; ln -s "$3" "$2"; '
+            # One stable name for the interpreter, whatever its minor version.
+            'set -- "$2" "$3"/python/bin/python3.*; test "$#" -eq 2; '
+            'ln -s "$2" "$1-python"',
+            "install-standalone",
+            source,
+            executable,
+            cache,
+            tree,
+            purpose=f"installing the standalone {cache}",
+        )
+    probe = (
+        "import importlib.metadata, pathlib, sys, elsewindow, ssh_wrapper; "
+        "root = pathlib.Path(sys.argv[1]).resolve(); "
+        "assert all(pathlib.Path(module.__file__).is_relative_to(root) "
+        "for module in (elsewindow, ssh_wrapper)); "
+        "assert importlib.metadata.version('elsewindow') == elsewindow.__version__; "
+        f"assert importlib.metadata.version('ssh-wrapper') == {runtime_version()!r}"
     )
     podman_exec(
         resources,
         client,
-        "/usr/local/bin/python",
+        CLIENT_ELSEWINDOW_PYTHON,
+        "-I",
         "-c",
-        (
-            "import importlib.metadata, importlib.resources, pathlib, elsewindow, ssh_wrapper; "
-            "assert pathlib.Path(elsewindow.__file__).is_relative_to(pathlib.Path('/home/box/.local')); "
-            "assert importlib.metadata.version('elsewindow') == elsewindow.__version__; "
-            f"assert importlib.metadata.version('ssh-wrapper') == {runtime_version()!r}; "
-            "assert importlib.resources.files('elsewindow').joinpath('live-cli.yml').read_bytes(); "
-            "assert importlib.resources.files('elsewindow').joinpath('profiles.yml').read_bytes()"
-        ),
-        purpose="verifying the clean-installed product and dependency",
+        probe,
+        CLIENT_ELSEWINDOW_TREE,
+        purpose="verifying the standalone product and its dependency",
     )
     verify_client_confinement(resources, client, network)
     podman_exec(
         resources,
         client,
-        "env",
-        "PIP_NO_INDEX=1",
-        "PIP_FIND_LINKS=/usr/local/share/elsewindow/xpra-wheels",
-        "/usr/local/bin/python",
-        "-m",
-        "elsewindow",
-        "--prepare-xpra",
-        purpose="preparing the packaged local Xpra environment from verified offline wheels",
+        CLIENT_ELSEWINDOW,
+        "--diagnose",
+        purpose="diagnosing the client through the standalone Elsewindow",
     )
     return client
 

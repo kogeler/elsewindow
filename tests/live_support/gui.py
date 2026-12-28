@@ -12,7 +12,12 @@ import json
 import shlex
 from pathlib import Path
 
-from elsewindow.session import XpraSession, build_xpra_command_argv
+from elsewindow.journal import XPRA_LOCATION
+from elsewindow.session import (
+    XpraSession,
+    build_xpra_command_argv,
+    owned_xpra_program,
+)
 
 from .xpra_target import OWNED_TITLE
 
@@ -106,9 +111,25 @@ async def focus_dialog(session: XpraSession, marker: str) -> bool:
     return state.get("dialog") is True and state.get("dialog_active") is True
 
 
+async def transport_backlog(session: XpraSession) -> str:
+    """Summarize the transport's public send state for a failure message."""
+    argv = build_xpra_command_argv(
+        "server", "info", XPRA_LOCATION, display=session._remote_display
+    )
+    _status, output, _stderr = await session._run_mux(owned_xpra_program(argv))
+    names = ("pending", "rtt", "congestion-window", "in-flight", "bitrate", "loss")
+    return "; ".join(
+        line
+        for line in output.decode(errors="replace").splitlines()
+        if ".connection." in line and any(name in line for name in names)
+    )[:1500]
+
+
 async def verify_gui_defaults(
     session: XpraSession, marker: str, notifications: Path
 ) -> dict:
+    """Exercise ordinary GUI behaviour, including new dialog windows."""
+
     async def command(*argv: str) -> bytes:
         status, output, _stderr = await session._run_local(list(argv), 5)
         if status:
@@ -125,9 +146,9 @@ async def verify_gui_defaults(
         diagnostics = ""
         if "notification" in description:
             argv = build_xpra_command_argv(
-                "server", "info", "xpra", display=session._remote_display
+                "server", "info", XPRA_LOCATION, display=session._remote_display
             )
-            _status, output, _stderr = await session._run_mux(shlex.join(argv))
+            _status, output, _stderr = await session._run_mux(owned_xpra_program(argv))
             selected = [
                 line
                 for line in output.decode(errors="replace").splitlines()
@@ -138,6 +159,19 @@ async def verify_gui_defaults(
             f"timed out verifying {description}; fixture state={json.dumps(state)}"
             + diagnostics[:2048]
         )
+
+    async def settled_cursor() -> tuple[int, int, int, int, str]:
+        """Return the cursor once it stays the same: its update can arrive late."""
+        loop = asyncio.get_running_loop()
+        current, since = cursor_pixels(), loop.time()
+        deadline = since + 10
+        while loop.time() - since < 1:
+            if loop.time() > deadline:
+                raise RuntimeError("the forwarded cursor never settled")
+            await asyncio.sleep(0.1)
+            if (observed := cursor_pixels()) != current:
+                current, since = observed, loop.time()
+        return current
 
     ids = (
         await command(
@@ -174,8 +208,7 @@ async def verify_gui_defaults(
     await wait("remote text input and modifier release", text_received)
     # Capture an ordinary widget cursor, then the remote application's custom one.
     await point("notify")
-    await asyncio.sleep(0.2)
-    ordinary = cursor_pixels()
+    ordinary = await settled_cursor()
     await point("scroll")
 
     async def custom_cursor() -> bool:
@@ -227,12 +260,9 @@ async def verify_gui_defaults(
         )
 
     await wait("a portal notification on the local desktop bus", portal_notified)
-    await point("portal_dialog", click=True)
 
-    async def portal_dialog_open() -> bool:
-        current = await application_state(session, marker)
-        if current.get("portal_error"):
-            raise RuntimeError(current["portal_error"])
+    async def picker() -> str | None:
+        """Return the local window of the remote portal's file dialog, if any."""
         status, output, _stderr = await session._run_local(
             [
                 "xdotool",
@@ -243,45 +273,66 @@ async def verify_gui_defaults(
             ],
             5,
         )
-        if status or len(output.split()) != 1:
-            return False
-        popup = output.strip().decode()
+        found = output.decode().split()
+        return found[0] if status == 0 and len(found) == 1 else None
+
+    async def picker_open() -> bool:
+        if error := (await application_state(session, marker)).get("portal_error"):
+            raise RuntimeError(error)
+        return await picker() is not None
+
+    async def picker_gone() -> bool:
+        # The remote state is ahead of the picture: until the local window is
+        # unmapped, it still covers the button and would take the next click.
+        return await picker() is None
+
+    async def answered() -> bool:
+        return "portal_response" in await application_state(session, marker)
+
+    async def choose(path: Path) -> list[str] | None:
+        """Type one path into a new file dialog and return what it selected."""
+        await command("xdotool", "windowfocus", "--sync", window)
+        await point("portal_dialog", click=True)
+        await wait("the portal file dialog", picker_open)
+        popup = await picker()
+        if popup is None:
+            raise RuntimeError("the portal file dialog closed by itself")
         await command(
-            "xdotool",
-            "mousemove",
-            "--sync",
-            "--window",
-            popup,
-            "200",
-            "150",
-            "click",
-            "1",
+            *("xdotool", "mousemove", "--sync", "--window", popup, "200", "150"),
+            *("click", "1"),
         )
         await command(
-            "xdotool",
-            "windowfocus",
-            "--sync",
-            popup,
-            "key",
-            "--clearmodifiers",
-            "ctrl+l",
+            *("xdotool", "windowfocus", "--sync", popup),
+            *("key", "--clearmodifiers", "ctrl+l"),
         )
-        await command("xdotool", "sleep", "0.3")
-        await command("xdotool", "type", "--delay", "100", "--clearmodifiers", marker)
-        await command("xdotool", "sleep", "0.5")
+        # GTK completes the name as soon as it has read the directory. A key that
+        # arrives at that moment is lost, so let it finish before the name.
+        for part in (f"{path.parent}/", path.name):
+            await command("xdotool", "sleep", "0.5")
+            await command("xdotool", "type", "--delay", "100", "--clearmodifiers", part)
+            await command("xdotool", "sleep", "1")
         await command("xdotool", "key", "--clearmodifiers", "Return")
-        await command("xdotool", "sleep", "0.5", "key", "--clearmodifiers", "alt+s")
-        return True
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        # Return usually accepts the dialog. The button is for a completion that
+        # took the key; an unneeded key would reach the application instead.
+        while not await answered() and loop.time() - started < 3:
+            await asyncio.sleep(0.1)
+        if not await answered() and await picker() is not None:
+            await command("xdotool", "key", "--clearmodifiers", "alt+s")
+        await wait("an answer of the portal file dialog", answered)
+        try:
+            await wait("closing the portal file dialog locally", picker_gone)
+        except RuntimeError as error:
+            raise RuntimeError(
+                f"{error}; {await transport_backlog(session)}"
+            ) from error
+        state = await application_state(session, marker)
+        return state["portal_files"] if state["portal_response"] == 0 else None
 
-    await wait("the portal file dialog", portal_dialog_open)
-
-    async def portal_selected() -> bool:
-        current = await application_state(session, marker)
-        return current.get("portal_response") == 0 and current.get("portal_files") == [
-            Path(marker).as_uri()
-        ]
-
-    await wait("the selected remote file from the portal", portal_selected)
+    chosen = await choose(Path(marker))
+    if chosen != [Path(marker).as_uri()]:
+        raise RuntimeError(f"the portal file dialog selected other files: {chosen}")
     await command("xdotool", "windowfocus", "--sync", window)
     await point("dialog", click=True)
 

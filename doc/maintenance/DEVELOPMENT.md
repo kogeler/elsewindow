@@ -46,10 +46,11 @@ YAML and `py.typed`, and type-checks a consumer against the installed package.
 `make standalone` builds only the native host architecture. The verifier
 checks its exact name, ELF machine, executable mode, source and `uv.lock` provenance,
 and absence of private paths. `make smoke-standalone` exercises help, version,
-resources, dependency identity, invalid configuration, and missing OpenSSH/
-Xpra diagnostics from an unrelated directory. PyInstaller output is not
-claimed byte-identical; its non-release provenance JSON records the exact
-artifact hash, size, build tools, epoch, source digest, and lock digest.
+resources, dependency identity, invalid configuration, missing OpenSSH/
+Xpra diagnostics, and a clean child environment from an unrelated directory.
+Equal inputs give a byte-identical executable; its non-release provenance JSON
+records the exact artifact hash, size, pinned inputs, epoch, source digest, and
+lock digest. `bin/elsewindow` uses that source digest to refuse a stale build.
 Archive timestamps use the fixed `315532800` normalization epoch. A commit
 timestamp, repository ref, or local artifact digest is never a prerequisite
 for running or accepting the current working tree.
@@ -62,7 +63,7 @@ make live-test
 make xpra-installer-test
 ```
 
-The live payload excludes the package source and clean-installs the verified
-wheel into the client. The driver proves the installed import and metadata
-before the detach and master-loss cases. Internal codec, renderer, application,
+The live payload excludes the package source and installs the standalone
+executable into the client. The driver runs on the executable's own interpreter
+and proves the origin of its modules before the detach and master-loss cases. Internal codec, renderer, application,
 and downstream-patch acceptance belongs to the maintained Xpra fork.

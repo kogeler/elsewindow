@@ -3,10 +3,13 @@ from __future__ import annotations
 import copy
 import hashlib
 import io
+import itertools
 import json
 import os
 import subprocess
-import tarfile
+import urllib.error
+import urllib.request
+from email.message import Message
 from pathlib import Path
 from typing import Any, Self
 
@@ -16,109 +19,60 @@ from tools import install_xpra_release as releases
 
 COMMIT = "1" * 40
 VERSION = "7.0-r1-1"
-DIGEST = "2" * 64
-TAG = f"kogeler-deb-{VERSION}-run123-attempt1"
+TAG = f"{releases.TAG_PREFIX}{VERSION}"
+DISTRO = "debian-13"
+ARCHITECTURE = "amd64"
+SYSTEM = (DISTRO, ARCHITECTURE)
+EXECUTABLE = b"#!/bin/sh\necho xpra v7.0-r1\n"
 
 
-def package_manifest(content: bytes = b"deb-package") -> dict[str, Any]:
-    filename = f"xpra_{VERSION}_amd64.deb"
-    return {
-        "architecture": "amd64",
-        "base_image_id": "base",
-        "base_version": "13",
-        "builder_image_id": "builder",
-        "builder_image_input_sha256": DIGEST,
-        "checkout_commit": COMMIT,
-        "debian_version": VERSION,
-        "distro": "debian-13",
-        "packages": [
+def build_files(
+    version: str = VERSION, *, manifest: dict[str, Any] | None = None
+) -> dict[str, bytes]:
+    """Return every asset of one complete fixture release."""
+    files = {releases.DOCUMENT: b"packages\n"}
+    for distro, architecture in itertools.product(
+        releases.DISTROS, releases.ARCHITECTURES
+    ):
+        name = releases.executable_name(version, distro, architecture)
+        files[name] = EXECUTABLE + f"{distro}-{architecture}".encode()
+        files[releases.manifest_name(version, distro, architecture)] = json.dumps(
             {
-                "architecture": "amd64",
-                "name": filename,
-                "package": "xpra",
-                "sha256": hashlib.sha256(content).hexdigest(),
-                "size": len(content),
-                "version": VERSION,
+                "schema": 1,
+                "distro": distro,
+                "architecture": architecture,
+                "version": version,
+                "commit": COMMIT,
+                "executable": name,
+                "python_packages": dict.fromkeys(
+                    releases.REQUIRED_PYTHON_PACKAGES, "1.0"
+                ),
             }
-        ],
-        "revision": 1,
-        "revision_first_parent_count": 1,
-        "schema": 2,
-        "selection": {},
-        "selection_cache_sha256": DIGEST,
-        "selection_resolution_sha256": DIGEST,
-        "selection_sha256": DIGEST,
-        "source_commit": COMMIT,
-        "source_ref": "develop",
-        "source_ref_commit": COMMIT,
-        "workflow_sha256": DIGEST,
-    }
-
-
-def package_tar(
-    tmp_path: Path,
-    *,
-    content: bytes = b"deb-package",
-    manifest_content: bytes | None = None,
-    package_version: str | None = None,
-    extra_member: tuple[str, bytes] | None = None,
-) -> bytes:
-    manifest = package_manifest(
-        content if manifest_content is None else manifest_content
-    )
-    if package_version is not None:
-        manifest["packages"][0]["version"] = package_version
-    filename = manifest["packages"][0]["name"]
-    sums = f"{manifest['packages'][0]['sha256']}  {filename}\n".encode()
-    values = {
-        "SHA256SUMS": sums,
-        "manifest.json": releases.canonical_json(manifest).encode(),
-        filename: content,
-    }
-    if extra_member is not None:
-        values[extra_member[0]] = extra_member[1]
-    stream = io.BytesIO()
-    with tarfile.open(fileobj=stream, mode="w", format=tarfile.USTAR_FORMAT) as archive:
-        for name, value in values.items():
-            member = tarfile.TarInfo(name)
-            member.mode = 0o600
-            member.size = len(value)
-            archive.addfile(member, io.BytesIO(value))
-    return stream.getvalue()
+            | (manifest or {})
+        ).encode()
+    files[releases.CHECKSUMS] = "".join(
+        f"{hashlib.sha256(value).hexdigest()}  {name}\n"
+        for name, value in files.items()
+    ).encode()
+    return files
 
 
 def release_value(
     *,
-    archive: bytes,
+    files: dict[str, bytes] | None = None,
     release_id: int = 10,
     published_at: str = "2026-08-29T12:00:00Z",
-    run_id: int = 123,
     version: str = VERSION,
 ) -> dict[str, Any]:
-    other = b"ubuntu"
-    payloads = {
-        releases.ASSET_NAMES[0]: archive,
-        releases.ASSET_NAMES[1]: other,
-    }
-    attempt = 1
-    transaction = {
-        "assets": {
-            name: {
-                "digest": f"sha256:{hashlib.sha256(value).hexdigest()}",
-                "size": len(value),
-            }
-            for name, value in payloads.items()
-        },
-        "attempt": attempt,
+    payloads = build_files(version) if files is None else files
+    tag = f"{releases.TAG_PREFIX}{version}"
+    marker = {
         "commit": COMMIT,
-        "owner": releases.TRANSACTION_OWNER,
-        "repository": releases.REPOSITORY,
-        "run_id": run_id,
+        "owner": releases.MARKER_OWNER,
+        "run_id": "123",
         "schema": 1,
-        "version": version,
-        "workflow": releases.WORKFLOW,
+        "tag": tag,
     }
-    tag = f"kogeler-deb-{version}-run{run_id}-attempt{attempt}"
     return {
         "assets": [
             {
@@ -126,26 +80,31 @@ def release_value(
                     f"https://github.com/{releases.REPOSITORY}/releases/download/"
                     f"{tag}/{name}"
                 ),
-                "digest": metadata["digest"],
+                "digest": f"sha256:{hashlib.sha256(value).hexdigest()}",
                 "id": index + 100,
                 "name": name,
-                "size": metadata["size"],
+                "size": len(value),
             }
-            for index, (name, metadata) in enumerate(transaction["assets"].items())
+            for index, (name, value) in enumerate(payloads.items())
         ],
         "body": (
-            "Packages.\n\n"
-            f"{releases.TRANSACTION_PREFIX}"
-            f"{json.dumps(transaction, sort_keys=True)} -->"
+            f"Xpra.\n\n{releases.MARKER_PREFIX} "
+            f"{json.dumps(marker, sort_keys=True)} -->\n"
         ),
         "draft": False,
         "id": release_id,
-        "name": version,
+        "name": f"Xpra {version}",
         "prerelease": False,
         "published_at": published_at,
         "tag_name": tag,
         "target_commitish": COMMIT,
     }
+
+
+def parsed_release(files: dict[str, bytes] | None = None) -> releases.ForkRelease:
+    parsed = releases.parse_release(release_value(files=files))
+    assert parsed is not None
+    return parsed[0]
 
 
 class StubApi:
@@ -169,66 +128,68 @@ def write_private(path: Path, content: bytes) -> None:
     path.chmod(0o600)
 
 
-def test_resolve_selects_newest_owned_release(tmp_path: Path) -> None:
-    archive = package_tar(tmp_path)
+def test_resolve_selects_newest_owned_release() -> None:
     older = release_value(
-        archive=archive,
-        release_id=9,
-        published_at="2026-08-28T12:00:00Z",
-        run_id=122,
+        release_id=9, published_at="2026-08-28T12:00:00Z", version="7.0-r1-0"
     )
-    newer = release_value(archive=archive)
+    newer = release_value()
+    # The fork keeps its retired DEB releases; they carry another marker.
     unrelated = {
-        "body": "ordinary upstream release",
+        "body": '<!-- xpra-deb-transaction:{"schema":1} -->',
         "id": 11,
-        "tag_name": "unrelated",
+        "tag_name": "kogeler-deb-9.0-r1-1-run1-attempt1",
     }
     api = StubApi([older, unrelated, newer])
 
     selected = releases.resolve_latest_release(api)  # type: ignore[arg-type]
 
     assert selected.release_id == 10
+    assert selected.version == VERSION
     assert selected.commit == COMMIT
-    assert tuple(asset.name for asset in selected.assets) == tuple(
-        sorted(releases.ASSET_NAMES)
-    )
+    assert {asset.name for asset in selected.assets} == releases.asset_names(VERSION)
     assert api.verified == [COMMIT]
 
 
 @pytest.mark.parametrize(
     ("mutation", "message"),
     [
-        (lambda value: value.update(draft=True), "ordinary release"),
+        (lambda value: value.update(name="Xpra 9"), "name does not match"),
+        (lambda value: value.update(tag_name="standalone-9.0-r1-1"), "its marker"),
+        (lambda value: value.update(target_commitish="f" * 40), "target does not"),
+        (lambda value: value.update(body=value["body"] * 2), "ambiguous"),
         (
-            lambda value: value["assets"][0].update(digest=f"sha256:{'f' * 64}"),
-            "digest differs",
+            lambda value: value.update(body=value["body"].replace('"123"', '"x"')),
+            "run id",
         ),
+        (lambda value: value["assets"][0].update(name="other"), "lacks a required"),
+        (lambda value: value["assets"].pop(), "lacks a required"),
         (
-            lambda value: value.update(target_commitish="f" * 40),
-            "target does not match",
-        ),
-        (
-            lambda value: value.update(body=value["body"] + value["body"]),
-            "ambiguous",
+            lambda value: value["assets"][0].update(name=value["assets"][1]["name"]),
+            "duplicate asset",
         ),
     ],
 )
-def test_owned_release_metadata_fails_closed(
-    tmp_path: Path, mutation: Any, message: str
-) -> None:
-    value = release_value(archive=package_tar(tmp_path))
+def test_owned_release_metadata_fails_closed(mutation: Any, message: str) -> None:
+    value = release_value()
     mutation(value)
 
     with pytest.raises(releases.ReleaseError, match=message):
         releases.parse_release(value)
 
 
-def test_duplicate_release_identity_is_rejected(tmp_path: Path) -> None:
-    value = release_value(archive=package_tar(tmp_path))
-    duplicate = copy.deepcopy(value)
+def test_release_body_line_endings_do_not_hide_the_marker() -> None:
+    value = release_value()
+    value["body"] = value["body"].replace("\n", "\r\n")
+    assert releases.parse_release(value) is not None
+
+
+def test_duplicate_release_identity_is_rejected() -> None:
+    value = release_value()
 
     with pytest.raises(releases.ReleaseError, match="duplicate identities"):
-        releases.resolve_latest_release(StubApi([value, duplicate]))  # type: ignore[arg-type]
+        releases.resolve_latest_release(  # type: ignore[arg-type]
+            StubApi([value, copy.deepcopy(value)])
+        )
 
 
 def test_empty_release_collection_is_rejected() -> None:
@@ -236,52 +197,89 @@ def test_empty_release_collection_is_rejected() -> None:
         releases.resolve_latest_release(StubApi([]))  # type: ignore[arg-type]
 
 
-def test_missing_release_asset_is_rejected(tmp_path: Path) -> None:
-    value = release_value(archive=package_tar(tmp_path))
-    value["assets"].pop()
-
-    with pytest.raises(releases.ReleaseError, match="wrong asset set"):
-        releases.parse_release(value)
-
-
-def test_resolve_selects_named_release(tmp_path: Path) -> None:
-    archive = package_tar(tmp_path)
-    older_version = "6.4.4-r1+kogeler.1"
+def test_resolve_selects_named_release() -> None:
     older = release_value(
-        archive=archive,
-        release_id=8,
-        published_at="2026-08-27T12:00:00Z",
-        run_id=121,
-        version=older_version,
+        release_id=8, published_at="2026-08-27T12:00:00Z", version="6.4-r1-1"
     )
-    rerun = release_value(
-        archive=archive,
-        release_id=9,
-        published_at="2026-08-28T12:00:00Z",
-        run_id=122,
-        version=older_version,
-    )
-    newer = release_value(archive=archive)
-    api = StubApi([older, rerun, newer])
+    api = StubApi([older, release_value()])
 
-    by_name = releases.resolve_latest_release(  # type: ignore[arg-type]
-        api, release_name=older_version
-    )
-    by_tag = releases.resolve_latest_release(  # type: ignore[arg-type]
-        api, release_name=older["tag_name"]
-    )
-
-    assert (by_name.release_id, by_name.version) == (9, older_version)
-    assert (by_tag.release_id, by_tag.tag) == (8, older["tag_name"])
+    for selector in ("6.4-r1-1", older["tag_name"]):
+        selected = releases.resolve_latest_release(  # type: ignore[arg-type]
+            api, release_name=selector
+        )
+        assert (selected.release_id, selected.version) == (8, "6.4-r1-1")
+        releases.verify_release_is_current(  # type: ignore[arg-type]
+            selected, api, release_name=selector
+        )
     assert api.verified == []
-    assert api.tagged == [(rerun["tag_name"], COMMIT), (older["tag_name"], COMMIT)]
-    releases.verify_release_is_current(  # type: ignore[arg-type]
-        by_name, StubApi([older, rerun, newer]), release_name=older_version
+    assert set(api.tagged) == {(older["tag_name"], COMMIT)}
+
+
+def test_other_releases_never_hide_the_selected_one() -> None:
+    selected = release_value()
+    malformed = release_value(
+        release_id=8, published_at="2026-08-27T12:00:00Z", version="6.4-r1-1"
     )
+    malformed["assets"].clear()
+    draft = release_value(
+        release_id=12, published_at="2026-09-27T12:00:00Z", version="9.0-r1-1"
+    )
+    draft.update(draft=True, published_at=None)
+    api = StubApi([draft, malformed, selected])
+    assert releases.resolve_latest_release(api).release_id == 10  # type: ignore[arg-type]
+    named = releases.resolve_latest_release(  # type: ignore[arg-type]
+        api, release_name=VERSION
+    )
+    assert named.release_id == 10
+    # The selected release itself is still checked completely.
+    with pytest.raises(releases.ReleaseError, match="lacks a required"):
+        releases.resolve_latest_release(api, release_name="6.4-r1-1")  # type: ignore[arg-type]
 
 
-def test_unknown_or_invalid_release_name_is_rejected(tmp_path: Path) -> None:
-    api = StubApi([release_value(archive=package_tar(tmp_path))])
+def test_a_release_may_serve_systems_unknown_to_this_installer() -> None:
+    value = release_value()
+    value["assets"].append(
+        value["assets"][0] | {"id": 999, "name": f"xpra-{VERSION}-debian-14-amd64"}
+    )
+    parsed = releases.parse_release(value)
+    assert parsed is not None
+    assert {item.name for item in parsed[0].assets} == releases.asset_names(VERSION)
+
+
+def test_a_release_without_arm64_still_serves_amd64() -> None:
+    files = {name: data for name, data in build_files().items() if "arm64" not in name}
+    release = parsed_release(files)
+    assert release.executable(DISTRO, "amd64").name.endswith("-amd64")
+    with pytest.raises(releases.ReleaseError, match="one asset named .*-arm64"):
+        release.executable(DISTRO, "arm64")
+    with pytest.raises(releases.ReleaseError, match="no executable for this system"):
+        release.executable(DISTRO, "riscv64")
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    ((401, "GITHUB_TOKEN"), (403, "limit"), (429, "limit"), (500, "status 500")),
+)
+def test_api_failures_name_their_reason(status: int, reason: str) -> None:
+    class Failing:
+        def open(self, request: Any, *, timeout: float) -> Any:
+            raise urllib.error.HTTPError(request.full_url, status, "x", Message(), None)
+
+    api = releases.GitHubApi(opener=Failing())  # type: ignore[arg-type]
+    with pytest.raises(releases.ReleaseError, match=reason):
+        api.releases()
+
+
+def test_redirects_leave_neither_https_nor_the_known_hosts() -> None:
+    handler = releases._RestrictedRedirect()
+    request = urllib.request.Request("https://github.com/x")
+    for url in ("http://github.com/x", "https://example.invalid/x"):
+        with pytest.raises(releases.ReleaseError):
+            handler.redirect_request(request, io.BytesIO(), 302, "x", {}, url)
+
+
+def test_unknown_or_invalid_release_name_is_rejected() -> None:
+    api = StubApi([release_value()])
 
     with pytest.raises(releases.ReleaseError, match="is named 9.9.9"):
         releases.resolve_latest_release(api, release_name="9.9.9")  # type: ignore[arg-type]
@@ -292,35 +290,29 @@ def test_unknown_or_invalid_release_name_is_rejected(tmp_path: Path) -> None:
     assert api.tagged == []
 
 
-def test_fresh_resolution_detects_release_race(tmp_path: Path) -> None:
-    content = package_tar(tmp_path)
+def test_fresh_resolution_detects_release_race() -> None:
     old_value = release_value(
-        archive=content,
-        release_id=9,
-        published_at="2026-08-28T12:00:00Z",
-        run_id=122,
+        release_id=9, published_at="2026-08-28T12:00:00Z", version="7.0-r1-0"
     )
     selected = releases.resolve_latest_release(StubApi([old_value]))  # type: ignore[arg-type]
-    new_value = release_value(archive=content)
 
     with pytest.raises(releases.ReleaseError, match="newer or changed"):
         releases.verify_release_is_current(  # type: ignore[arg-type]
-            selected, StubApi([old_value, new_value])
+            selected, StubApi([old_value, release_value()])
         )
 
 
-def test_image_release_labels_reject_stale_cache(tmp_path: Path) -> None:
-    value = release_value(archive=package_tar(tmp_path))
-    parsed = releases.parse_release(value)
-    assert parsed is not None
-    selected, _published = parsed
-    asset = selected.asset(releases.ASSET_NAMES[0])
-    labels = releases.image_release_labels(selected, asset, "debian-13")
-    releases.verify_image_release_labels(labels, selected, asset, "debian-13")
+def test_image_release_labels_reject_stale_cache() -> None:
+    selected = parsed_release()
+    asset = selected.executable(*SYSTEM)
+    labels = releases.image_release_labels(selected, asset, *SYSTEM)
+    releases.verify_image_release_labels(labels, selected, asset, *SYSTEM)
     labels[f"{releases.IMAGE_LABEL_PREFIX}.commit"] = "f" * 40
 
     with pytest.raises(releases.ReleaseError, match="label differs"):
-        releases.verify_image_release_labels(labels, selected, asset, "debian-13")
+        releases.verify_image_release_labels(labels, selected, asset, *SYSTEM)
+    with pytest.raises(releases.ReleaseError, match="does not match"):
+        releases.image_release_labels(selected, asset, DISTRO, "arm64")
 
 
 def test_verify_develop_commit_requires_selected_merge_base() -> None:
@@ -375,82 +367,81 @@ def test_verify_tag_commit_requires_exact_lightweight_tag(
     assert urls == [f"{releases.TAG_REF_API}/{TAG}"]
 
 
-def test_validate_package_archive(tmp_path: Path) -> None:
-    content = package_tar(tmp_path)
-    value = release_value(archive=content)
-    parsed = releases.parse_release(value)
-    assert parsed is not None
-    selected, _published = parsed
-    asset = selected.asset(releases.ASSET_NAMES[0])
-    path = tmp_path / asset.name
-    write_private(path, content)
+def stage_build(directory: Path, files: dict[str, bytes]) -> None:
+    directory.mkdir(exist_ok=True)
+    for name, value in files.items():
+        write_private(directory / name, value)
 
-    validated = releases.validate_package_archive(
-        path, release=selected, asset=asset, distro="debian-13"
+
+@pytest.mark.parametrize("architecture", releases.ARCHITECTURES)
+def test_a_complete_build_is_accepted(tmp_path: Path, architecture: str) -> None:
+    files = build_files()
+    stage_build(tmp_path / "stage", files)
+    path = releases.validate_build(
+        tmp_path / "stage",
+        release=parsed_release(files),
+        distro=DISTRO,
+        architecture=architecture,
     )
-
-    assert validated.version == VERSION
-    assert validated.checkout_commit == COMMIT
-    assert [package.package for package in validated.packages] == ["xpra"]
+    assert path.name == releases.executable_name(VERSION, DISTRO, architecture)
 
 
-def test_archive_rejects_unexpected_member(tmp_path: Path) -> None:
-    content = package_tar(tmp_path, extra_member=("unexpected", b"data"))
-    value = release_value(archive=content)
-    selected, _published = releases.parse_release(value)  # type: ignore[misc]
-    asset = selected.asset(releases.ASSET_NAMES[0])
-    path = tmp_path / asset.name
-    write_private(path, content)
-
-    with pytest.raises(releases.ReleaseError, match="unexpected member"):
-        releases.validate_package_archive(
-            path, release=selected, asset=asset, distro="debian-13"
+@pytest.mark.parametrize(
+    ("manifest", "message"),
+    (
+        ({"commit": "f" * 40}, "wrong commit"),
+        ({"version": "7.0-r1-2"}, "wrong version"),
+        ({"distro": "debian-12"}, "wrong distro"),
+        ({"architecture": "arm64"}, "wrong architecture"),
+        ({"schema": 2}, "wrong schema"),
+        ({"python_packages": {"aioquic": "1.0"}}, "lacks a required"),
+    ),
+)
+def test_a_build_with_another_identity_is_rejected(
+    tmp_path: Path, manifest: dict[str, Any], message: str
+) -> None:
+    files = build_files(manifest=manifest)
+    stage_build(tmp_path / "stage", files)
+    with pytest.raises(releases.ReleaseError, match=message):
+        releases.validate_build(
+            tmp_path / "stage",
+            release=parsed_release(files),
+            distro=DISTRO,
+            architecture=ARCHITECTURE,
         )
 
 
-def test_archive_rejects_package_byte_mismatch(tmp_path: Path) -> None:
-    content = package_tar(tmp_path, content=b"actual", manifest_content=b"expected")
-    value = release_value(archive=content)
-    selected, _published = releases.parse_release(value)  # type: ignore[misc]
-    asset = selected.asset(releases.ASSET_NAMES[0])
-    path = tmp_path / asset.name
-    write_private(path, content)
+def test_build_bytes_and_checksums_must_match_the_release(tmp_path: Path) -> None:
+    files = build_files()
+    stage = tmp_path / "stage"
+    stage_build(stage, files)
+    executable = stage / releases.executable_name(VERSION, *SYSTEM)
+    write_private(executable, b"x" * executable.stat().st_size)
+    with pytest.raises(releases.ReleaseError, match="digest does not match"):
+        releases.validate_build(
+            stage,
+            release=parsed_release(files),
+            distro=DISTRO,
+            architecture=ARCHITECTURE,
+        )
 
-    with pytest.raises(releases.ReleaseError, match="package bytes differ"):
-        releases.validate_package_archive(
-            path, release=selected, asset=asset, distro="debian-13"
+    files[releases.CHECKSUMS] = f"{'a' * 64}  other\n".encode()
+    stage_build(stage, files)
+    with pytest.raises(releases.ReleaseError, match="SHA256SUMS differs"):
+        releases.validate_build(
+            stage,
+            release=parsed_release(files),
+            distro=DISTRO,
+            architecture=ARCHITECTURE,
         )
 
 
-def test_archive_rejects_mixed_package_version(tmp_path: Path) -> None:
-    content = package_tar(tmp_path, package_version="other-version")
-    value = release_value(archive=content)
-    parsed = releases.parse_release(value)
-    assert parsed is not None
-    selected, _published = parsed
-    asset = selected.asset(releases.ASSET_NAMES[0])
-    path = tmp_path / asset.name
-    write_private(path, content)
-
-    with pytest.raises(releases.ReleaseError, match="mixed version"):
-        releases.validate_package_archive(
-            path, release=selected, asset=asset, distro="debian-13"
-        )
-
-
-def test_archive_file_must_be_private(tmp_path: Path) -> None:
-    content = package_tar(tmp_path)
-    value = release_value(archive=content)
-    selected, _published = releases.parse_release(value)  # type: ignore[misc]
-    asset = selected.asset(releases.ASSET_NAMES[0])
-    path = tmp_path / asset.name
-    path.write_bytes(content)
-    path.chmod(0o644)
-
-    with pytest.raises(releases.ReleaseError, match="identity or size"):
-        releases.validate_package_archive(
-            path, release=selected, asset=asset, distro="debian-13"
-        )
+@pytest.mark.parametrize(
+    "content", (b"", b"short  name\n", b"a" * 64 + b"  ../name\n", b"a" * 64 + b"  x")
+)
+def test_malformed_checksums_are_rejected(content: bytes) -> None:
+    with pytest.raises(releases.ReleaseError, match="SHA256SUMS"):
+        releases.parse_checksums(content)
 
 
 class Response(io.BytesIO):
@@ -483,12 +474,12 @@ def test_download_asset_creates_verified_private_file(tmp_path: Path) -> None:
     value = b"release-asset"
     asset = releases.ReleaseAsset(
         1,
-        releases.ASSET_NAMES[0],
+        releases.CHECKSUMS,
         len(value),
         hashlib.sha256(value).hexdigest(),
         "https://github.com/kogeler/xpra/releases/download/tag/asset",
     )
-    destination = tmp_path / "asset.tar"
+    destination = tmp_path / "asset"
 
     releases.download_asset(  # type: ignore[arg-type]
         asset,
@@ -507,12 +498,12 @@ def test_download_failure_removes_partial_file(tmp_path: Path) -> None:
     value = b"release-asset"
     asset = releases.ReleaseAsset(
         1,
-        releases.ASSET_NAMES[0],
+        releases.CHECKSUMS,
         len(value) + 1,
         hashlib.sha256(value).hexdigest(),
         "https://github.com/kogeler/xpra/releases/download/tag/asset",
     )
-    destination = tmp_path / "asset.tar"
+    destination = tmp_path / "asset"
 
     with pytest.raises(releases.ReleaseError, match="Content-Length"):
         releases.download_asset(  # type: ignore[arg-type]
@@ -529,9 +520,9 @@ def test_download_failure_removes_partial_file(tmp_path: Path) -> None:
 
 def test_verify_file_rejects_hard_link(tmp_path: Path) -> None:
     value = b"archive"
-    path = tmp_path / "archive.tar"
+    path = tmp_path / "file"
     write_private(path, value)
-    os.link(path, tmp_path / "other.tar")
+    os.link(path, tmp_path / "other")
 
     with pytest.raises(releases.ReleaseError, match="identity or size"):
         releases.verify_file(
@@ -575,24 +566,6 @@ def test_privileged_commands_use_the_fixed_sudo_boundary(
             "update",
         )
     ]
-
-
-@pytest.mark.parametrize(
-    "value",
-    (
-        "relative",
-        "/var/tmp/outside",
-        "/var/tmp/xpra-release-install.short",
-        "/var/tmp/xpra-release-install.0123456789\nextra",
-    ),
-)
-def test_root_staging_path_is_exact(value: str) -> None:
-    with pytest.raises(releases.ReleaseError, match="root staging directory"):
-        releases._root_stage_path(value, Path("/var/tmp"))
-
-    assert releases._root_stage_path(
-        "/var/tmp/xpra-release-install.0123456789\n", Path("/var/tmp")
-    ) == Path("/var/tmp/xpra-release-install.0123456789")
 
 
 def test_detect_system_rejects_unreadable_state_before_command_or_network(
@@ -650,10 +623,12 @@ def test_detect_system_rejects_derivative_and_architecture(tmp_path: Path) -> No
         )
 
     os_release.write_text("ID=debian\nVERSION_ID=13\n", encoding="utf-8")
-    with pytest.raises(releases.ReleaseError, match="only amd64"):
+    with pytest.raises(releases.ReleaseError, match="only amd64 and arm64"):
         releases.detect_system(
             os_release_path=os_release,
-            runner=lambda arguments: command_result(tuple(arguments), stdout="arm64\n"),
+            runner=lambda arguments: command_result(
+                tuple(arguments), stdout="riscv64\n"
+            ),
         )
 
 
@@ -673,233 +648,271 @@ def test_detect_system_accepts_standard_os_release_symlink(tmp_path: Path) -> No
     assert target.distro == "debian-13"
 
 
-def test_declined_existing_inventory_stops_before_release_network(
-    tmp_path: Path,
-) -> None:
-    os_release = tmp_path / "os-release"
-    os_release.write_text("ID=debian\nVERSION_ID=13\n", encoding="utf-8")
-    inventory = f"xpra:amd64\txpra\txpra\tii \t{VERSION}\n"
-    confirmed: list[tuple[releases.InstalledPackage, ...]] = []
+class Host:
+    """One fixture host whose only real effects stay inside its home."""
 
-    def runner(arguments: releases.Sequence[str]) -> subprocess.CompletedProcess[str]:
-        if tuple(arguments) == (releases.DPKG, "--print-architecture"):
-            return command_result(tuple(arguments), stdout="amd64\n")
-        if arguments[0] == releases.DPKG_QUERY:
-            return command_result(tuple(arguments), stdout=inventory)
-        raise AssertionError(f"unexpected command before confirmation: {arguments}")
+    def __init__(
+        self,
+        root: Path,
+        *,
+        packages: str = "",
+        plan: str = "",
+        architecture: str = ARCHITECTURE,
+    ) -> None:
+        self.architecture = architecture
+        self.home = root / "home"
+        self.home.mkdir()
+        self.os_release = root / "os-release"
+        self.os_release.write_text("ID=debian\nVERSION_ID=13\n", encoding="utf-8")
+        self.packages = packages
+        self.plan = plan
+        self.calls: list[tuple[str, ...]] = []
+        self.root_calls: list[tuple[str, ...]] = []
+
+    def run(
+        self, arguments: releases.Sequence[str]
+    ) -> subprocess.CompletedProcess[str]:
+        command = tuple(arguments)
+        self.calls.append(command)
+        output = ""
+        if command == (releases.DPKG, "--print-architecture"):
+            output = f"{self.architecture}\n"
+        elif command[0] == releases.DPKG_QUERY:
+            output = self.packages
+        elif command == (str(self.home / releases.EXECUTABLE), "--version"):
+            output = "xpra v7.0-r1\n"
+        return command_result(command, stdout=output)
+
+    def run_as_root(
+        self, arguments: releases.Sequence[str]
+    ) -> subprocess.CompletedProcess[str]:
+        command = tuple(arguments)
+        self.root_calls.append(command)
+        if command[0] == releases.DPKG_QUERY:
+            return command_result(command, stdout=self.packages)
+        assert command[0] == releases.APT_GET
+        if "purge" in command and "--simulate" not in command:
+            self.packages = ""
+        return command_result(
+            command, stdout=self.plan if "--simulate" in command else ""
+        )
+
+    def install(self, api: Any, **options: Any) -> dict[str, Any]:
+        return releases.install_latest_release(
+            runner=self.run,
+            privileged_runner=self.run_as_root,
+            api=api,
+            os_release_path=self.os_release,
+            environment={"HOME": str(self.home)},
+            staging_parent=self.home.parent,
+            **options,
+        )
+
+
+@pytest.fixture
+def downloads(monkeypatch: pytest.MonkeyPatch) -> dict[str, bytes]:
+    files = build_files()
+
+    def download(asset: releases.ReleaseAsset, destination: Path) -> None:
+        write_private(destination, files[asset.name])
+
+    monkeypatch.setattr(releases, "download_asset", download)
+    return files
+
+
+DEB = f"xpra:amd64\txpra\txpra\tii \t{VERSION}\n"
+
+
+@pytest.mark.parametrize("architecture", releases.ARCHITECTURES)
+def test_install_uses_root_only_for_apt(
+    tmp_path: Path, downloads: dict[str, bytes], architecture: str
+) -> None:
+    host = Host(tmp_path, architecture=architecture)
+    result = host.install(
+        StubApi([release_value(files=downloads)]),
+        confirmation=lambda _installed: pytest.fail("a fresh host needs no prompt"),
+    )
+    executable = host.home / releases.EXECUTABLE
+    assert executable.read_bytes() == downloads[result["asset_name"]]
+    assert executable.stat().st_mode & 0o777 == 0o700
+    assert result["executable"] == str(executable)
+    assert result["purged_packages"] == [] and result["replaced_executable"] is False
+    apt = [call[1:] for call in host.root_calls if call[0] == releases.APT_GET]
+    packages = releases.required_apt_packages(architecture)
+    assert result["architecture"] == architecture
+    # No distribution has libvpl2 for arm64, so asking for it would fail there.
+    assert ("libvpl2" in packages) is (architecture == "amd64")
+    assert apt == [
+        ("update",),
+        ("--simulate", "--no-install-recommends", "install", *packages),
+        ("install", "--yes", "--no-remove", "--no-install-recommends", *packages),
+    ]
+    assert not list(tmp_path.glob("xpra-release-download-*"))
+    assert not list(executable.parent.glob(".xpra-*"))
+
+
+def test_install_replaces_old_packages_and_executable_after_consent(
+    tmp_path: Path, downloads: dict[str, bytes]
+) -> None:
+    host = Host(tmp_path, packages=DEB, plan="Remv xpra [1]\nPurg xpra:amd64 [1]\n")
+    executable = host.home / releases.EXECUTABLE
+    executable.parent.mkdir(parents=True)
+    executable.write_text("old", encoding="utf-8")
+    asked: list[releases.InstalledXpra] = []
+
+    def accept(installed: releases.InstalledXpra) -> bool:
+        asked.append(installed)
+        return True
+
+    result = host.install(
+        StubApi([release_value(files=downloads)]), confirmation=accept
+    )
+    assert [package.binary for package in asked[0].packages] == ["xpra:amd64"]
+    assert asked[0].executable == executable
+    assert result["purged_packages"] == ["xpra:amd64"]
+    assert result["replaced_executable"] is True
+    assert executable.read_bytes() == downloads[result["asset_name"]]
+    assert host.root_calls.index(
+        (releases.APT_GET, "--simulate", "purge", "xpra:amd64")
+    ) < host.root_calls.index((releases.APT_GET, "purge", "--yes", "xpra:amd64"))
+
+
+# A dependent package, and an Xpra package that the operator never confirmed.
+@pytest.mark.parametrize("other", ("desktop-session", "xpra-common"))
+@pytest.mark.parametrize("packages", ("", DEB))
+def test_install_refuses_to_remove_unconfirmed_packages(
+    tmp_path: Path, downloads: dict[str, bytes], packages: str, other: str
+) -> None:
+    host = Host(tmp_path, packages=packages, plan=f"Remv {other} [1]\n")
+    with pytest.raises(releases.ReleaseError, match=f"{other}.*no packages"):
+        host.install(
+            StubApi([release_value(files=downloads)]),
+            confirmation=lambda _installed: True,
+        )
+    assert not (host.home / releases.EXECUTABLE).exists()
+    assert not any("--yes" in call for call in host.root_calls)
+
+
+def test_an_unusable_destination_fails_before_the_first_change(
+    tmp_path: Path, downloads: dict[str, bytes]
+) -> None:
+    host = Host(tmp_path, packages=DEB)
+    (host.home / releases.EXECUTABLE).mkdir(parents=True)
+    with pytest.raises(releases.ReleaseError, match="is a directory$"):
+        host.install(
+            StubApi([release_value(files=downloads)]),
+            confirmation=lambda _installed: True,
+        )
+    assert host.packages == DEB
+    assert not any("--yes" in call for call in host.root_calls)
+
+
+def test_xpra_changed_after_the_confirmation_stops_the_installation(
+    tmp_path: Path, downloads: dict[str, bytes]
+) -> None:
+    host = Host(tmp_path, packages=DEB)
+
+    def accept(_installed: releases.InstalledXpra) -> bool:
+        host.packages += DEB.replace("xpra", "xpra-late", 2)
+        return True
+
+    with pytest.raises(releases.ReleaseError, match="changed after confirmation"):
+        host.install(StubApi([release_value(files=downloads)]), confirmation=accept)
+    assert not any("--yes" in call for call in host.root_calls)
+    assert not list((host.home / ".local/bin").iterdir())
+
+
+def test_the_installed_executable_is_verified(tmp_path: Path) -> None:
+    executable = tmp_path / "xpra"
+    executable.write_bytes(b"xpra")
+    digest = hashlib.sha256(b"xpra").hexdigest()
+
+    def runner(
+        packages: str = "", version: str = "xpra v7.0-r1"
+    ) -> releases.CommandRunner:
+        def run(
+            arguments: releases.Sequence[str],
+        ) -> subprocess.CompletedProcess[str]:
+            command = tuple(arguments)
+            output = packages if command[0] == releases.DPKG_QUERY else version
+            return command_result(command, stdout=output)
+
+        return run
+
+    releases.verify_installed(executable, "7.0-r1-1", digest, runner=runner())
+    for options, changed, reason in (
+        ({"packages": DEB}, digest, "packages remain"),
+        ({"version": "xpra v6.0-r1"}, digest, "another version"),
+        ({}, "0" * 64, "differs from its release"),
+    ):
+        with pytest.raises(releases.ReleaseError, match=reason):
+            releases.verify_installed(
+                executable, "7.0-r1-1", changed, runner=runner(**options)
+            )
+    with pytest.raises(releases.ReleaseError, match="is missing"):
+        releases.verify_installed(
+            tmp_path / "missing", "7.0-r1-1", digest, runner=runner()
+        )
+
+
+def test_a_failed_change_says_that_the_installation_is_incomplete(
+    tmp_path: Path, downloads: dict[str, bytes], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = Host(tmp_path)
+
+    def failing(_source: Path, _home: Path) -> Path:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(releases, "place_executable", failing)
+    with pytest.raises(releases.ReleaseError, match="installation is incomplete"):
+        host.install(StubApi([release_value(files=downloads)]))
+
+
+def test_declined_installation_stops_before_release_network(tmp_path: Path) -> None:
+    host = Host(tmp_path, packages=DEB)
 
     class NoNetworkApi:
         def releases(self) -> tuple[Any, ...]:
             raise AssertionError("release API must not run after declined confirmation")
 
-    def decline(packages: tuple[releases.InstalledPackage, ...]) -> bool:
-        confirmed.append(packages)
-        return False
-
     with pytest.raises(releases.InstallationCancelled, match="no changes"):
-        releases.install_latest_release(
-            confirmation=decline,
-            runner=runner,
-            api=NoNetworkApi(),  # type: ignore[arg-type]
-            os_release_path=os_release,
-            euid=1000,
-            staging_parent=tmp_path,
-        )
-
-    assert [[package.binary for package in packages] for packages in confirmed] == [
-        ["xpra:amd64"]
-    ]
+        host.install(NoNetworkApi(), confirmation=lambda _installed: False)
+    assert host.root_calls == []
 
 
-def test_required_package_set_is_exact() -> None:
-    packages = tuple(
-        releases.PackageRecord(
-            f"{name}_{VERSION}_amd64.deb", name, VERSION, "amd64", 1, DIGEST
-        )
-        for name in releases.REQUIRED_XPRA_PACKAGES
-    )
-    archive = releases.PackageArchive("debian-13", VERSION, COMMIT, packages, {})
-    selected = releases.select_required_packages(archive)
-
-    assert tuple(package.package for package in selected.packages) == (
-        releases.REQUIRED_XPRA_PACKAGES
-    )
-
-    with pytest.raises(releases.ReleaseError, match="lacks required packages"):
-        releases.select_required_packages(
-            releases.PackageArchive("debian-13", VERSION, COMMIT, packages[:-1], {})
-        )
+def test_the_account_must_run_the_installer_itself(tmp_path: Path) -> None:
+    own = {"HOME": str(tmp_path)}
+    assert releases.account_home(os.getuid(), own) == tmp_path
+    with pytest.raises(releases.ReleaseError, match="without sudo"):
+        releases.account_home(0, own | {"SUDO_UID": "1000"})
+    for home in ("", "relative", "/", str(tmp_path / "missing")):
+        with pytest.raises(releases.ReleaseError, match="own directory"):
+            releases.account_home(os.getuid(), {"HOME": home})
 
 
-def test_extract_package_files_reverifies_bytes(tmp_path: Path) -> None:
-    content = package_tar(tmp_path)
-    value = release_value(archive=content)
-    selected, _published = releases.parse_release(value)  # type: ignore[misc]
-    asset = selected.asset(releases.ASSET_NAMES[0])
-    path = tmp_path / asset.name
-    write_private(path, content)
-    archive = releases.validate_package_archive(
-        path, release=selected, asset=asset, distro="debian-13"
-    )
-
-    extracted = releases.extract_package_files(path, archive, tmp_path / "packages")
-
-    assert [item.name for item in extracted] == [f"xpra_{VERSION}_amd64.deb"]
-    assert extracted[0].read_bytes() == b"deb-package"
-    assert extracted[0].stat().st_mode & 0o777 == 0o600
-
-
-def required_runtime_files(distro: str = "debian-13") -> list[str]:
-    root = "usr/lib/python3/dist-packages/xpra"
-    extension = ".cpython-313-x86_64-linux-gnu.so"
-    files = [
-        "usr/bin/xpra",
-        f"{root}/client/base/client.py",
-        f"{root}/client/gtk3/opengl/client_window.py",
-        f"{root}/codecs/checks.py",
-        f"{root}/codecs/libva/__init__.py",
-        f"{root}/codecs/libva/encoder{extension}",
-        f"{root}/codecs/libva/decoder{extension}",
-        f"{root}/codecs/libyuv/converter{extension}",
-        f"{root}/codecs/video.py",
-        f"{root}/opengl/backing.py",
-        f"{root}/scripts/main.py",
-        f"{root}/server/core.py",
-        f"{root}/wayland/client/wait_for_display{extension}",
-        f"{root}/x11/bindings/core{extension}",
-    ]
-    if distro == "ubuntu-26.04":
-        files += [
-            f"{root}/wayland/server/display{extension}",
-            f"{root}/wayland/server/events{extension}",
-            f"{root}/wayland/server/compositor{extension}",
-            f"{root}/wayland/server/seamless.py",
-        ]
-    return files
-
-
-def deb_set(
-    tmp_path: Path, distro: str, contents: dict[str, list[str]]
-) -> tuple[
-    releases.PackageArchive,
-    tuple[Path, ...],
-    releases.CommandRunner,
-    dict[str, str],
-]:
-    """Build a fake DEB set; ``contents`` and the fields stay live for the runner."""
-    records = []
-    paths = []
-    for package in contents:
-        path = tmp_path / f"{package}_{VERSION}_amd64.deb"
-        write_private(path, b"deb")
-        digest = hashlib.sha256(b"deb").hexdigest()
-        records.append(
-            releases.PackageRecord(path.name, package, VERSION, "amd64", 3, digest)
-        )
-        paths.append(path)
-    archive = releases.PackageArchive(distro, VERSION, COMMIT, tuple(records), {})
-    fields = {"Version": VERSION, "Architecture": "amd64"}
-
-    def runner(arguments: releases.Sequence[str]) -> subprocess.CompletedProcess[str]:
-        assert arguments[0] == releases.DPKG_DEB
-        package = Path(arguments[2]).name.partition("_")[0]
-        if arguments[1] == "--field":
-            value = package if arguments[-1] == "Package" else fields[arguments[-1]]
-            return command_result(tuple(arguments), stdout=f"{value}\n")
-        assert arguments[1] == "--contents"
-        output = "".join(
-            f"lrwxrwxrwx root/root 0 2026-08-30 00:00 ./{member} -> /tmp/target\n"
-            if member.endswith("#symlink")
-            else f"-rw-r--r-- root/root 1 2026-08-30 00:00 ./{member}\n"
-            for member in contents[package]
-        )
-        return command_result(tuple(arguments), stdout=output.replace("#symlink", ""))
-
-    return archive, tuple(paths), runner, fields
-
-
-def test_verify_deb_metadata_uses_actual_control_fields(tmp_path: Path) -> None:
-    archive, paths, runner, fields = deb_set(
-        tmp_path, "debian-13", {"xpra-common": required_runtime_files()}
-    )
-
-    releases.verify_deb_metadata(archive, paths, runner=runner)
-
-    fields["Version"] = "wrong"
-    with pytest.raises(releases.ReleaseError, match="version differs"):
-        releases.verify_deb_metadata(archive, paths, runner=runner)
-
-
-def test_verify_deb_metadata_requires_regular_unique_runtime_files(
+def test_placing_an_executable_never_writes_into_the_running_one(
     tmp_path: Path,
 ) -> None:
-    members = required_runtime_files()
-    archive, paths, runner, _fields = deb_set(
-        tmp_path, "debian-13", {"xpra-codecs": members}
-    )
-    decoder = next(member for member in members if "/libva/decoder" in member)
-    decoder_index = members.index(decoder)
-
-    members[decoder_index] = f"{decoder}#symlink"
-    with pytest.raises(releases.ReleaseError, match="required runtime file"):
-        releases.verify_deb_metadata(archive, paths, runner=runner)
-
-    members[decoder_index] = decoder
-    members.append(decoder.replace("cpython-313", "cpython-314"))
-    with pytest.raises(releases.ReleaseError, match="required runtime file"):
-        releases.verify_deb_metadata(archive, paths, runner=runner)
-
-
-def test_verify_deb_metadata_accepts_runtime_files_in_any_selected_package(
-    tmp_path: Path,
-) -> None:
-    members = required_runtime_files()
-    contents = {"xpra-common": members[:1], "xpra-server": members[1:]}
-
-    archive, paths, runner, _fields = deb_set(tmp_path, "debian-13", contents)
-    releases.verify_deb_metadata(archive, paths, runner=runner)
-
-    contents["xpra-common"], contents["xpra-server"] = members[1:], members[:1]
-    releases.verify_deb_metadata(archive, paths, runner=runner)
-
-    contents["xpra-server"] = members[:2]
-    with pytest.raises(releases.ReleaseError, match="required runtime file"):
-        releases.verify_deb_metadata(archive, paths, runner=runner)
-
-
-def test_deb_content_listing_rejects_unsafe_or_duplicate_paths(tmp_path: Path) -> None:
-    path = tmp_path / "package.deb"
-    write_private(path, b"deb")
-    lines = [
-        "-rw-r--r-- root/root 1 2026-08-30 00:00 ./usr/bin/xpra\n",
-        "-rw-r--r-- root/root 1 2026-08-30 00:00 ./../escape\n",
-    ]
-
-    def runner(arguments: releases.Sequence[str]) -> subprocess.CompletedProcess[str]:
-        return command_result(tuple(arguments), stdout="".join(lines))
-
-    with pytest.raises(releases.ReleaseError, match="content line 2 is invalid"):
-        releases._deb_regular_files(path, runner)
-
-    lines[1] = lines[0]
-    with pytest.raises(releases.ReleaseError, match="content line 2 is invalid"):
-        releases._deb_regular_files(path, runner)
-
-
-def test_verify_deb_metadata_requires_wayland_server_only_in_ubuntu(
-    tmp_path: Path,
-) -> None:
-    contents = {"xpra-server": required_runtime_files()}
-
-    debian, paths, runner, _fields = deb_set(tmp_path, "debian-13", contents)
-    releases.verify_deb_metadata(debian, paths, runner=runner)
-
-    ubuntu, paths, runner, _fields = deb_set(tmp_path, "ubuntu-26.04", contents)
-    with pytest.raises(releases.ReleaseError, match="required runtime file"):
-        releases.verify_deb_metadata(ubuntu, paths, runner=runner)
-
-    contents["xpra-server"] = required_runtime_files("ubuntu-26.04")
-    releases.verify_deb_metadata(ubuntu, paths, runner=runner)
+    source = tmp_path / "source"
+    source.write_bytes(b"new")
+    executable = tmp_path / releases.EXECUTABLE
+    executable.parent.mkdir(parents=True)
+    executable.write_bytes(b"old")
+    with executable.open("rb") as running:
+        staged = releases.stage_executable(source, tmp_path)
+        assert staged.parent == executable.parent
+        assert executable.read_bytes() == b"old"
+        assert releases.place_executable(staged, tmp_path) == executable
+        assert running.read() == b"old"
+    assert executable.read_bytes() == b"new"
+    # A link is replaced, not followed.
+    target = tmp_path / "target"
+    target.write_bytes(b"target")
+    executable.unlink()
+    executable.symlink_to(target)
+    releases.place_executable(releases.stage_executable(source, tmp_path), tmp_path)
+    assert not executable.is_symlink()
+    assert target.read_bytes() == b"target"
 
 
 def test_xpra_inventory_uses_namespace_and_source_metadata() -> None:
@@ -931,10 +944,11 @@ def test_existing_xpra_inventory_requires_an_explicit_interactive_yes() -> None:
             "xpra-client:amd64", "xpra-client", "xpra", "rc ", VERSION
         ),
     )
+    installed = releases.InstalledXpra(packages, Path("/home/x/.local/bin/xpra"))
     rejected_output = io.StringIO()
 
     assert not releases.confirm_xpra_replacement(
-        packages,
+        installed,
         input_stream=io.StringIO("n\n"),
         output_stream=rejected_output,
     )
@@ -944,15 +958,16 @@ def test_existing_xpra_inventory_requires_an_explicit_interactive_yes() -> None:
     assert VERSION in prompt
     assert "dpkg status: ii" in prompt
     assert "dpkg status: rc" in prompt
+    assert "  - /home/x/.local/bin/xpra\n" in prompt
     assert prompt.endswith("[y/N]: ")
 
     assert releases.confirm_xpra_replacement(
-        packages,
+        installed,
         input_stream=io.StringIO("yes\n"),
         output_stream=io.StringIO(),
     )
     assert not releases.confirm_xpra_replacement(
-        packages,
+        installed,
         input_stream=io.StringIO("\n"),
         output_stream=io.StringIO(),
     )
@@ -1004,7 +1019,7 @@ def test_default_confirmation_uses_the_controlling_terminal(
 
     monkeypatch.setattr("builtins.open", open_terminal)
 
-    assert releases.confirm_xpra_replacement((package,))
+    assert releases.confirm_xpra_replacement(releases.InstalledXpra((package,), None))
     assert calls == [
         (
             "/dev/tty",
@@ -1023,6 +1038,25 @@ def test_default_confirmation_uses_the_controlling_terminal(
     assert terminal_output.output.getvalue().endswith("[y/N]: ")
 
 
+class TerminalInputText(io.StringIO):
+    """Standard input that is a terminal of its own."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+def test_a_piped_answer_never_confirms(monkeypatch: pytest.MonkeyPatch) -> None:
+    package = releases.InstalledPackage("xpra:amd64", "xpra", "xpra", "ii ", VERSION)
+
+    def no_terminal(*_arguments: object, **_options: object) -> None:
+        raise OSError("no controlling terminal")
+
+    monkeypatch.setattr("builtins.open", no_terminal)
+    monkeypatch.setattr(releases.sys, "stdin", io.StringIO("y\n"))
+    with pytest.raises(releases.ReleaseError, match="from a terminal; no changes"):
+        releases.confirm_xpra_replacement(releases.InstalledXpra((package,), None))
+
+
 def test_default_confirmation_falls_back_without_a_controlling_terminal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1033,10 +1067,10 @@ def test_default_confirmation_falls_back_without_a_controlling_terminal(
         raise OSError("no controlling terminal")
 
     monkeypatch.setattr("builtins.open", no_terminal)
-    monkeypatch.setattr(releases.sys, "stdin", io.StringIO("y\n"))
+    monkeypatch.setattr(releases.sys, "stdin", TerminalInputText("y\n"))
     monkeypatch.setattr(releases.sys, "stderr", output)
 
-    assert releases.confirm_xpra_replacement((package,))
+    assert releases.confirm_xpra_replacement(releases.InstalledXpra((package,), None))
     assert "xpra:amd64" in output.getvalue()
 
 
@@ -1060,10 +1094,10 @@ def test_default_confirmation_closes_partial_terminal_before_fallback(
         raise OSError("terminal output unavailable")
 
     monkeypatch.setattr("builtins.open", open_terminal)
-    monkeypatch.setattr(releases.sys, "stdin", io.StringIO("yes\n"))
+    monkeypatch.setattr(releases.sys, "stdin", TerminalInputText("yes\n"))
     monkeypatch.setattr(releases.sys, "stderr", output)
 
-    assert releases.confirm_xpra_replacement((package,))
+    assert releases.confirm_xpra_replacement(releases.InstalledXpra((package,), None))
     assert terminal_input.closed
     assert output.getvalue().endswith("[y/N]: ")
 
@@ -1072,124 +1106,11 @@ def test_empty_xpra_inventory_needs_no_prompt() -> None:
     output = io.StringIO()
 
     assert releases.confirm_xpra_replacement(
-        (), input_stream=io.StringIO(""), output_stream=output
+        releases.InstalledXpra((), None),
+        input_stream=io.StringIO(""),
+        output_stream=output,
     )
     assert output.getvalue() == ""
-
-
-def test_confirmed_inventory_must_be_unchanged_before_mutation() -> None:
-    original = releases.InstalledPackage("xpra:amd64", "xpra", "xpra", "ii ", VERSION)
-
-    def inventory(package: str) -> str:
-        return f"{package}:amd64\t{package}\txpra\tii \t{VERSION}\n"
-
-    assert releases.recheck_confirmed_inventory(
-        (original,),
-        runner=lambda arguments: command_result(
-            tuple(arguments), stdout=inventory("xpra")
-        ),
-    ) == (original,)
-
-    with pytest.raises(releases.ReleaseError, match="changed after confirmation"):
-        releases.recheck_confirmed_inventory(
-            (original,),
-            runner=lambda arguments: command_result(
-                tuple(arguments), stdout=inventory("xpra-client")
-            ),
-        )
-
-
-def test_simulation_requires_every_local_xpra_package(tmp_path: Path) -> None:
-    paths = tuple(
-        tmp_path / f"{name}_{VERSION}_amd64.deb"
-        for name in releases.REQUIRED_XPRA_PACKAGES
-    )
-    output = "".join(
-        (
-            f"Inst {name} [older-version] ({VERSION} local-deb [amd64])\n"
-            if index % 2
-            else f"Inst {name} ({VERSION} local-deb [amd64])\n"
-        )
-        for index, name in enumerate(releases.REQUIRED_XPRA_PACKAGES)
-    )
-    calls: list[tuple[str, ...]] = []
-
-    def runner(arguments: releases.Sequence[str]) -> subprocess.CompletedProcess[str]:
-        calls.append(tuple(arguments))
-        return command_result(tuple(arguments), stdout=output)
-
-    releases.simulate_install(paths, VERSION, runner=runner)
-
-    assert calls[0][:6] == (
-        releases.APT_GET,
-        "--simulate",
-        "--no-install-recommends",
-        "--reinstall",
-        "--allow-downgrades",
-        "install",
-    )
-    assert calls[0][6:] == (
-        *releases.REQUIRED_APT_PACKAGES,
-        *(str(path) for path in paths),
-    )
-    assert releases.REQUIRED_APT_PACKAGES == (
-        "libva-drm2",
-        "python3-opengl",
-        "python3-venv",
-        "dbus-daemon",
-        "python3-dbus",
-        "python3-gi",
-        "xdg-desktop-portal",
-        "xdg-desktop-portal-gtk",
-    )
-
-    missing = output.replace(f"Inst xpra ({VERSION} local-deb [amd64])\n", "")
-    with pytest.raises(releases.ReleaseError, match="exact local Xpra set"):
-        releases.simulate_install(
-            paths,
-            VERSION,
-            runner=lambda arguments: command_result(tuple(arguments), stdout=missing),
-        )
-
-
-def test_apt_metadata_refresh_uses_one_fixed_command() -> None:
-    calls: list[tuple[str, ...]] = []
-
-    def runner(arguments: releases.Sequence[str]) -> subprocess.CompletedProcess[str]:
-        calls.append(tuple(arguments))
-        return command_result(tuple(arguments))
-
-    releases.refresh_apt_metadata(runner=runner)
-
-    assert calls == [(releases.APT_GET, "update")]
-
-
-def test_local_deb_installation_uses_apt_for_dependency_resolution(
-    tmp_path: Path,
-) -> None:
-    paths = tuple(
-        tmp_path / f"{name}_{VERSION}_amd64.deb"
-        for name in releases.REQUIRED_XPRA_PACKAGES
-    )
-    calls: list[tuple[str, ...]] = []
-
-    def runner(arguments: releases.Sequence[str]) -> subprocess.CompletedProcess[str]:
-        calls.append(tuple(arguments))
-        return command_result(tuple(arguments))
-
-    releases.install_local_packages(paths, runner=runner)
-
-    assert calls == [
-        (
-            releases.APT_GET,
-            "install",
-            "--yes",
-            "--no-install-recommends",
-            *releases.REQUIRED_APT_PACKAGES,
-            *(str(path) for path in paths),
-        )
-    ]
-    assert all(call[0] != releases.DPKG for call in calls)
 
 
 def test_empty_purge_skips_apt_and_rechecks_inventory() -> None:
@@ -1211,72 +1132,6 @@ def test_empty_purge_skips_apt_and_rechecks_inventory() -> None:
             ),
         )
     ]
-
-
-def test_verify_installed_system_checks_exact_inventory_and_runtime(
-    tmp_path: Path,
-) -> None:
-    xpra = tmp_path / "usr/bin/xpra"
-    xpra.parent.mkdir(parents=True)
-    xpra.write_text("#!/bin/sh\n", encoding="utf-8")
-    css = tmp_path / "usr/share/xpra/css"
-    css.mkdir(parents=True)
-    (css / "base.css").write_text("* {}\n", encoding="utf-8")
-    inventory = "".join(
-        f"{name}:amd64\t{name}\txpra\tii \t{VERSION}\n"
-        for name in releases.REQUIRED_XPRA_PACKAGES
-    )
-
-    calls: list[tuple[str, ...]] = []
-
-    def runner(arguments: releases.Sequence[str]) -> subprocess.CompletedProcess[str]:
-        calls.append(tuple(arguments))
-        if arguments[0] == releases.DPKG_QUERY:
-            return command_result(tuple(arguments), stdout=inventory)
-        return command_result(tuple(arguments))
-
-    packages = releases.verify_installed_system(
-        VERSION,
-        "debian-13",
-        runner=runner,
-        root=tmp_path,
-    )
-
-    assert (
-        tuple(package.package for package in packages)
-        == releases.REQUIRED_XPRA_PACKAGES
-    )
-    assert calls[-2] == (
-        releases.PYTHON,
-        "-c",
-        "; ".join(f"import {module}" for module in releases.COMMON_RUNTIME_IMPORTS),
-    )
-
-    releases.verify_installed_system(
-        VERSION,
-        "ubuntu-26.04",
-        runner=runner,
-        root=tmp_path,
-    )
-    assert calls[-2] == (
-        releases.PYTHON,
-        "-c",
-        "; ".join(
-            f"import {module}"
-            for module in (
-                *releases.COMMON_RUNTIME_IMPORTS,
-                *releases.DISTRO_RUNTIME_IMPORTS["ubuntu-26.04"],
-            )
-        ),
-    )
-
-    with pytest.raises(releases.ReleaseError, match="distribution is unsupported"):
-        releases.verify_installed_system(
-            VERSION,
-            "unsupported",
-            runner=runner,
-            root=tmp_path,
-        )
 
 
 def test_cli_defaults_to_install_and_has_no_confirmation_bypass(
@@ -1324,16 +1179,14 @@ def test_cli_installs_named_release(
 
 
 def test_cli_resolves_named_release_and_rejects_invalid_names(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    value = release_value(archive=package_tar(tmp_path))
-    parsed = releases.parse_release(value)
-    assert parsed is not None
+    selected = parsed_release()
     calls: list[str | None] = []
 
     def resolve(release_name: str | None = None) -> releases.ForkRelease:
         calls.append(release_name)
-        return parsed[0]
+        return selected
 
     monkeypatch.setattr(releases, "release_from_environment", resolve)
 

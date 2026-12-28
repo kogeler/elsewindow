@@ -1,46 +1,23 @@
 # Disposable Debian client for the remote Xpra SSH lifecycle test.
+#
+# It holds no Elsewindow and no Python environment: the harness streams the
+# built standalone Elsewindow in, and Xpra is the release's own executable. The
+# system Python runs only the project's fixtures and desktop helpers.
 
-# The export stage turns the committed universal lock into the hashed runtime
-# and Xpra requirement sets, exactly as the product build exports them. uv
-# comes from its one hash-pinned owner file and never reaches the client;
-# reading the lock runs no package code.
-FROM docker.io/library/python:3.13-slim@sha256:8fef26df932191825664e4957ff488c96dfe64918327634a357a55facbc994d3 AS runtime-export
+FROM docker.io/library/debian:13@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c AS xpra-client
 
-ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PIP_NO_CACHE_DIR=1 \
-    PIP_ROOT_USER_ACTION=ignore \
-    PYTHONDONTWRITEBYTECODE=1
-
-COPY tools/uv/requirements.txt /tmp/uv-requirements.txt
-RUN python -m pip install --quiet --require-hashes \
-        --only-binary=:all: --no-deps \
-        --requirement /tmp/uv-requirements.txt
-COPY pyproject.toml uv.lock /export/
-RUN uv export --quiet --project /export --frozen --no-default-groups \
-        --no-emit-project --format requirements.txt \
-        --output-file /export/requirements.txt \
-    && uv export --quiet --project /export --frozen --only-group xpra \
-        --no-emit-project --format requirements.txt \
-        --output-file /export/requirements-xpra.txt \
-    && uv export --quiet --project /export --frozen --only-group xpra-build \
-        --no-emit-project --format requirements.txt \
-        --output-file /export/requirements-xpra-build.txt
-
-FROM docker.io/library/python:3.13-slim@sha256:8fef26df932191825664e4957ff488c96dfe64918327634a357a55facbc994d3 AS xpra-client
-
-ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
-	PIP_NO_CACHE_DIR=1 \
-    PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONDONTWRITEBYTECODE=1
 
 RUN useradd --create-home --uid 1000 --shell /bin/bash box \
     && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install --yes \
         --no-install-recommends \
+        ca-certificates \
         openssh-client \
         procps \
+        python3 \
         systemd \
         tini \
-        python3-opengl \
         x11-utils \
         xauth \
         xdotool \
@@ -49,12 +26,6 @@ RUN useradd --create-home --uid 1000 --shell /bin/bash box \
         xvfb \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=runtime-export /export/requirements.txt /tmp/requirements.txt
-RUN python -m pip install --quiet --require-hashes \
-        --only-binary=:all: --requirement /tmp/requirements.txt \
-    && python -m pip check \
-    && rm -f /tmp/requirements.txt
-
 COPY tools/container_payload.py /usr/local/libexec/container-payload
 COPY --chmod=0644 containers/toolbox/journald.conf /etc/systemd/journald.conf.d/elsewindow-live.conf
 COPY containers/toolbox/entrypoint.sh /usr/local/sbin/toolbox-entrypoint
@@ -62,21 +33,11 @@ COPY --chmod=0700 \
     containers/xpra/install-release.py \
     tools/install_xpra_release.py \
     /usr/local/libexec/
-COPY --chmod=0600 \
-    xpra-release/release.json \
-    xpra-release/archive.tar \
-    /tmp/xpra-release/
+COPY --chmod=0600 xpra-release/ /tmp/xpra-release/
 RUN chmod 0755 /usr/local/libexec/container-payload \
         /usr/local/sbin/toolbox-entrypoint \
     && /usr/bin/python3 /usr/local/libexec/install-release.py \
     && rm -f /usr/local/libexec/install-release.py
-
-COPY --from=runtime-export /export/requirements-xpra.txt /usr/local/share/elsewindow/requirements-xpra.txt
-COPY --from=runtime-export /export/requirements-xpra-build.txt /usr/local/share/elsewindow/requirements-xpra-build.txt
-RUN python -m pip download --quiet --require-hashes --only-binary=:all: \
-        --no-deps --dest /usr/local/share/elsewindow/xpra-wheels \
-        --requirement /usr/local/share/elsewindow/requirements-xpra.txt \
-        --requirement /usr/local/share/elsewindow/requirements-xpra-build.txt
 
 USER box
 WORKDIR /work

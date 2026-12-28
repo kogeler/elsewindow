@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 
 import pytest
@@ -11,27 +12,20 @@ from tools import prepare_xpra_images as images
 def release() -> installer.ForkRelease:
     return installer.ForkRelease(
         7,
-        "release-tag",
-        "7.0-r1",
+        "standalone-7.0-r1-1",
+        "7.0-r1-1",
         "a" * 40,
         "2026-08-29T00:00:00Z",
-        9,
-        1,
-        (
+        "9",
+        tuple(
             installer.ReleaseAsset(
-                10,
-                installer.ASSET_NAMES[0],
+                index,
+                name,
                 100,
                 "b" * 64,
-                "https://github.com/kogeler/xpra/releases/download/tag/debian",
-            ),
-            installer.ReleaseAsset(
-                11,
-                installer.ASSET_NAMES[1],
-                200,
-                "c" * 64,
-                "https://github.com/kogeler/xpra/releases/download/tag/ubuntu",
-            ),
+                f"https://github.com/kogeler/xpra/releases/download/tag/{name}",
+            )
+            for index, name in enumerate(sorted(installer.asset_names("7.0-r1-1")), 1)
         ),
     )
 
@@ -39,33 +33,27 @@ def release() -> installer.ForkRelease:
 def test_image_input_binds_role_files_release_and_asset() -> None:
     selected = release()
     spec = images.SPECS[0]
-    asset = selected.asset(installer.ASSET_FOR_DISTRO[spec.distro])
+    asset = selected.executable(spec.distro, "arm64")
 
-    first = images.image_input_digest(spec, b"release-one", asset)
-    repeated = images.image_input_digest(spec, b"release-one", asset)
-    changed = images.image_input_digest(spec, b"release-two", asset)
+    first = images.image_input_digest(spec, selected, asset)
+    repeated = images.image_input_digest(spec, release(), asset)
+    changed = images.image_input_digest(
+        spec, dataclasses.replace(selected, commit="c" * 40), asset
+    )
 
     assert first == repeated
     assert first != changed
     assert len(first) == 64
 
 
-def test_disposable_target_masks_the_packaged_xpra_listener() -> None:
-    target = next(spec for spec in images.SPECS if spec.role == "target")
-    source = target.containerfile.read_text()
-    assert source.index("systemctl mask xpra.socket xpra.service") > source.index(
-        "/usr/bin/python3 /usr/local/libexec/install-release.py"
-    )
-
-
 def test_image_labels_bind_release_input_and_role() -> None:
     selected = release()
     spec = images.SPECS[1]
-    asset = selected.asset(installer.ASSET_FOR_DISTRO[spec.distro])
+    asset = selected.executable(spec.distro, "arm64")
 
-    labels = images.expected_labels(spec, selected, asset, "d" * 64)
+    labels = images.expected_labels(spec, selected, asset, "d" * 64, "arm64")
 
-    installer.verify_image_release_labels(labels, selected, asset, spec.distro)
+    installer.verify_image_release_labels(labels, selected, asset, spec.distro, "arm64")
     assert labels[images.IMAGE_LABEL_INPUT] == "d" * 64
     assert labels[images.IMAGE_LABEL_ROLE] == spec.role
 

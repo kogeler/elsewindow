@@ -11,13 +11,8 @@
 
 GITHUB_SCRIPTS := .github/scripts
 GITHUB_WORKFLOWS := $(GITHUB_SCRIPTS)/github_workflows.py
-# Graphics and accelerator source-build prerequisites that the distribution and
-# standalone smoke need on a fresh hosted runner. Nothing else installs system
-# packages: startup and every other target only report what is missing.
-GITHUB_RUNNER_PACKAGES := python3-venv python3-opengl python3-dev build-essential
-
 .PHONY: github-version-check github-ci-result github-release-state \
-	github-release-publish github-pr-body github-runner-packages
+	github-release-publish github-pr-body
 
 # BASE_REF: the exact base commit, empty for a manual run.
 github-version-check:
@@ -38,13 +33,3 @@ github-release-publish: checksums release-notes
 
 github-pr-body:
 	@$(SYSTEM_PYTHON) $(GITHUB_SCRIPTS)/pr_body.py sync --changelog CHANGELOG.md
-
-github-runner-packages:
-	@if [[ "$${GITHUB_ACTIONS:-}" != true || \
-		"$${RUNNER_ENVIRONMENT:-}" != github-hosted ]]; then \
-		printf '%s\n' 'github-runner-packages prepares only a GitHub-hosted runner' >&2; \
-		exit 1; \
-	fi
-	@sudo apt-get update
-	@sudo DEBIAN_FRONTEND=noninteractive apt-get install --yes \
-		--no-install-recommends $(GITHUB_RUNNER_PACKAGES)

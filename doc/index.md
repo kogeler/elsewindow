@@ -7,7 +7,10 @@ removes only the process group, sockets, and runtime state owned by that
 invocation.
 
 The application renders through the remote Wayland compositor and remote GPU;
-only Xpra picture, input, clipboard, and control traffic crosses SSH.
+by default only Xpra picture, input, clipboard, and control traffic crosses
+SSH. The opt-in [QUIC transport](cli.md#data-transport) moves the Xpra data
+stream to a UDP listener whose certificate and one-time secret travel over that
+same SSH connection.
 
 ## Start here
 

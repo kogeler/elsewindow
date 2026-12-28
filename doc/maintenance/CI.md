@@ -20,22 +20,18 @@ follow a redirect with credentials, and refuse any repository other than
 |---|---|---|
 | CI quality | `make doctor`, `make check` | `Makefile`, `tools/tree_policy.py`, `workflow_policy.py` |
 | CI compatibility | `make test` | `Makefile` |
-| CI distributions | `make github-runner-packages`, `make package reproducibility smoke-wheel smoke-sdist` | `tools/` |
-| CI standalone (amd64, arm64) | `make github-runner-packages`, `make standalone smoke-standalone` | `tools/*standalone*.py` |
+| CI distributions | `make package reproducibility smoke-wheel smoke-sdist` | `tools/` |
+| CI standalone (amd64, arm64) | `make standalone smoke-standalone` | `tools/*standalone*.py` |
 | CI audit, scheduled audit | `make audit` | `dependency_audit.py` |
 | CI version | `make github-version-check` | `github_workflows.py version-gate` |
 | CI installer | `make xpra-installer-test` | `tests/xpra_installer_acceptance.py` |
 | CI live | `make live-test` | `tests/live_harness.py` |
+| Scheduled Xpra pin check | `make xpra-pin-check` | `tools/xpra_test_release.py` |
 | CI gate | `make github-ci-result` | `github_workflows.py ci-result` |
 | Release state | `make github-release-state` | `github_workflows.py release-state` |
 | GitHub release | `make github-release-publish` | `github_workflows.py release-publish` |
 | PR changelog body | `make github-pr-body` | `pr_body.py sync` |
 | Pages build | `make docs-audit` | `tools/audit_docs_site.py` |
-
-`make github-runner-packages` is the only target that installs system
-packages: the graphics and accelerator source-build prerequisites of the
-distribution and standalone smoke on a fresh hosted runner. It refuses to run
-anywhere but a GitHub-hosted runner.
 
 [`ci.yml`](../../.github/workflows/ci.yml) owns these independent gates:
 
@@ -44,8 +40,8 @@ anywhere but a GitHub-hosted runner.
 - the full unit/policy suite on CPython 3.13 and 3.14;
 - normalized wheel/sdist build, two-tree reproducibility, clean installation,
   resources, console, and installed typing;
-- native one-file builds and smoke on the official `ubuntu-26.04` amd64 and
-  `ubuntu-26.04-arm` arm64 runners;
+- native one-file build, smoke and a repeated byte-identical build on the official
+  `ubuntu-26.04` and `ubuntu-26.04-arm` runners;
 - exact-lock audit and pull-request dependency review; a pull request fails
   the audit only on findings its base does not already have, so a newly
   published advisory cannot block every pull request, including the updates
@@ -56,12 +52,15 @@ anywhere but a GitHub-hosted runner.
 - exact version validation, progression for a new or unpublished version, and
   ordinary maintenance changes that retain an already published current
   version while `Unreleased` notes accumulate;
-- Debian 13 and Ubuntu 26.04 installer acceptance using only the
-  maintained-fork package release pinned in `XPRA_TEST_RELEASE` and the job-scoped
+- Debian 13 and Ubuntu 26.04 installer acceptance on both architectures, using only the
+  maintained-fork standalone release pinned in `XPRA_TEST_RELEASE` and the job-scoped
   read token for rate-isolated API access inside its disposable guests;
-- one release-backed SSH/Xpra lifecycle gate using a clean-installed wheel.
+- one release-backed SSH/Xpra lifecycle gate using the standalone
+  executable, over both transports, on a runner of each architecture. It resolves
+  the same pinned release with the job token, because runners share the anonymous
+  API limit of their addresses.
 
-The two architecture jobs build their executable natively; no cross-labeled
+Each architecture job builds its executable natively; no cross-labeled
 or foreign-platform artifact is accepted. Their labels come from the public
 [GitHub runner-images inventory](https://github.com/actions/runner-images#available-images).
 
@@ -101,6 +100,13 @@ strict audit daily against the default branch, so a new advisory is reported
 without waiting for a push. A red scheduled run or `main` audit means the
 findings need a dependency update before the next release.
 
+The same workflow checks that the fork still keeps the release pinned in
+`XPRA_TEST_RELEASE`. Once that release is deleted, the installer and live gates
+fail on every pull request, whatever it changes, so the check already fails when
+five newer releases exist. [Move the pin](../development.md#pinned-xpra-test-release)
+then; open Dependabot pull requests need `@dependabot rebase` afterwards if they
+failed.
+
 ### Required status checks
 
 The `main` ruleset requires one status check, `CI gate`, plus the ruleset's
@@ -126,7 +132,7 @@ Run `make validate-actions` after workflow changes. This locally checks syntax
 and pinned actions in a checksum-bound actionlint container. `make check` also
 runs [`workflow_policy.py`](../../.github/scripts/workflow_policy.py), which
 requires SHA-pinned actions, single make invocations as the only `run` steps,
-the job token only for GitHub adapter steps, unfiltered required triggers, and
+the job token only for steps that call the GitHub API, unfiltered required triggers, and
 a CI gate that always reports and needs every other job; its own tests use
 fixture workflows. The documentation audit validates generated routes, links,
 anchors, canonical URLs, sitemap forms, `robots.txt`, and `llms.txt`.

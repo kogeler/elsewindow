@@ -18,13 +18,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from ssh_wrapper.connection import ConnectionSpec
 from ssh_wrapper.errors import SSHError
 
 import elsewindow.session as session_module
-from elsewindow.config import DEFAULT_CLIPBOARD_POLICY, XpraConfig
+from elsewindow import journal
 from elsewindow.desktop import application_argv
-from elsewindow.journal import xpra_environment
+from elsewindow.journal import XPRA_LOCATION, xpra_environment
 from elsewindow.live_config import (
     DEFAULT_ENCODING_PROFILE,
     command_cli_options,
@@ -38,6 +37,7 @@ from elsewindow.live_config import (
 )
 from elsewindow.session import XpraSession, build_xpra_command_argv
 from tests.live_xpra_e2e import verify_no_remote_tcp_listener
+from tests.session_fixtures import session_config as _config
 
 
 @pytest.mark.asyncio
@@ -56,31 +56,6 @@ async def test_live_listener_failure_identifies_unexpected_ports() -> None:
 
     with pytest.raises(RuntimeError, match=r"127\.0\.0\.1:5353"):
         await verify_no_remote_tcp_listener(Session(), 22)
-
-
-def _config(
-    tmp_path: Path,
-) -> XpraConfig:
-    executable = tmp_path / "executable"
-    executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    executable.chmod(0o755)
-    return XpraConfig(
-        connection=ConnectionSpec.from_alias("workstation"),
-        application=("spotify", "--profile", "value with spaces", "semi;colon"),
-        encoding_profile=DEFAULT_ENCODING_PROFILE,
-        network_profile=load_network_profiles()[0],
-        clipboard=DEFAULT_CLIPBOARD_POLICY,
-        connect_timeout=2,
-        ready_timeout=0.2,
-        probe_timeout=0.1,
-        poll_interval=0.01,
-        heartbeat_interval=0.05,
-        lease_timeout=0.2,
-        grace_timeout=0.05,
-        ssh_path=executable,
-        false_path=executable,
-        xpra_path=executable,
-    )
 
 
 def _native_video_profile() -> str:
@@ -133,7 +108,7 @@ def test_exact_server_metadata_probe_and_mirrored_default_profiles(
     assert server == (
         "env",
         f"XPRA_WAYLAND_GPU={session_module._gpu_mode(config.encoding_profile)}",
-        "xpra",
+        XPRA_LOCATION,
         "seamless",
         *session_module._production_server_base_options(),
         f"--session-name={session.session_name}",
@@ -157,6 +132,7 @@ def test_exact_server_metadata_probe_and_mirrored_default_profiles(
         "attach",
         session._uri(),
         f"--ssh={session._wrapper}",
+        f"--remote-xpra={XPRA_LOCATION}",
         *static_cli_options("client", "base"),
         *network_profile(config.network_profile).client_options(),
         *production_transport_options("client", config.encoding_profile),
@@ -208,6 +184,7 @@ def test_every_canonical_auxiliary_command_flows_to_runtime_argv() -> None:
         "detach",
         uri,
         f"--ssh={wrapper}",
+        f"--remote-xpra={XPRA_LOCATION}",
         *command_cli_options("client", "detach"),
     )
 
@@ -261,7 +238,7 @@ def test_h264_uses_the_mirrored_adaptive_alpha_and_selected_network_profile(
     assert server == (
         "env",
         f"XPRA_WAYLAND_GPU={session_module._gpu_mode(encoding_profile)}",
-        "xpra",
+        XPRA_LOCATION,
         "seamless",
         *session_module._production_server_base_options(),
         f"--session-name={session.session_name}",
@@ -277,6 +254,7 @@ def test_h264_uses_the_mirrored_adaptive_alpha_and_selected_network_profile(
         "attach",
         session._uri(),
         f"--ssh={session._wrapper}",
+        f"--remote-xpra={XPRA_LOCATION}",
         *static_cli_options("client", "base"),
         *network_profile(selected_network).client_options(),
         *production_transport_options("client", encoding_profile),
@@ -393,7 +371,11 @@ def assert_remote_capability_probe(calls: list[str]) -> None:
     assert len(calls) == 1
     argv = shlex.split(calls[0])
     assert argv[:2] == ["python3", "-c"]
-    assert json.loads(base64.b64decode(argv[-1])) == ["xpra", "seamless", "--help"]
+    assert json.loads(base64.b64decode(argv[-1])) == [
+        XPRA_LOCATION,
+        "seamless",
+        "--help",
+    ]
 
 
 def test_session_name_uses_the_normalized_application_basename(tmp_path: Path) -> None:
@@ -490,7 +472,7 @@ def test_session_metadata_probe_validates_identity_without_connecting(
             expected_argv_sha256,
         )
 
-    assert (ready.returncode, ready.stdout, ready.stderr) == (0, b"", b"")
+    assert (ready.returncode, ready.stdout, ready.stderr) == (0, b"0\n", b"")
     assert mismatch.returncode == 2
     assert ambiguous.returncode == 2
     assert ambiguous.stderr == b"metadata-duplicate-config-field\n"
@@ -588,6 +570,34 @@ async def test_capability_checks_use_public_cli_instead_of_version_numbers(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "code", "reason"),
+    (
+        (journal.XPRA_MISSING, "xpra_missing", "Xpra installer"),
+        # The remote shell's own status for a command that it cannot find.
+        (127, "missing_dependency", "install python3"),
+        (1, "xpra_incompatible", "capability probe failed"),
+    ),
+)
+async def test_a_failed_remote_probe_names_what_is_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    code: str,
+    reason: str,
+) -> None:
+    session = XpraSession(_config(tmp_path))
+
+    async def remote(_program: str, _timeout: float = 15) -> tuple[int, bytes, bytes]:
+        return status, b"", b""
+
+    monkeypatch.setattr(session, "_run_mux", remote)
+    with pytest.raises(SSHError, match=reason) as raised:
+        await session._check_remote_capabilities()
+    assert raised.value.code == code
+
+
+@pytest.mark.asyncio
 async def test_h264_capabilities_add_the_public_local_opengl_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -665,7 +675,7 @@ async def test_native_video_local_opengl_failure_falls_back_without_changing_ser
     assert session.server_argv() == server
     warning = capsys.readouterr().err
     assert "H.264 acceleration disabled" in warning
-    assert "python3-opengl" in warning and "private diagnostic" not in warning
+    assert "libva-drm2" in warning and "private diagnostic" not in warning
 
 
 @pytest.mark.asyncio
@@ -708,7 +718,12 @@ async def test_opengl_fallback_reports_the_public_failure_reason(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("side", ("client", "server"))
 @pytest.mark.parametrize(
-    "response", (b'{"notifications": false, "render": false}', b"{}", b"not-json")
+    "response",
+    (
+        b'{"notifications": false, "render": false, "video": true}',
+        b"{}",
+        b"not-json",
+    ),
 )
 async def test_optional_prerequisites_disable_only_features_and_preserve_config(
     tmp_path: Path,
@@ -749,6 +764,35 @@ async def test_optional_prerequisites_disable_only_features_and_preserve_config(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("side", ("client", "server"))
+async def test_a_host_without_hardware_video_gets_no_driver_advice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    side: str,
+) -> None:
+    config = replace(_config(tmp_path), encoding_profile=_native_video_profile())
+    session = XpraSession(config)
+
+    async def probe(*_args: Any) -> tuple[int, bytes, bytes]:
+        # An arm64 host with a GPU: the device exists, the codec does not.
+        return 0, b'{"notifications": true, "render": true, "video": false}', b""
+
+    monkeypatch.setattr(session, "_run_local", probe)
+    monkeypatch.setattr(session, "_run_mux", probe)
+    try:
+        await session._check_desktop_prerequisites(side)
+        assert session.client_encoding_profile == DEFAULT_ENCODING_PROFILE
+        assert session.server_encoding_profile == (
+            DEFAULT_ENCODING_PROFILE if side == "server" else config.encoding_profile
+        )
+        warning = capsys.readouterr().err
+        assert "has no hardware video" in warning and "libva" not in warning
+    finally:
+        session.journal.close()
+
+
+@pytest.mark.asyncio
 async def test_optional_probe_never_hides_lost_ssh_authority(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -781,6 +825,8 @@ class _WaitProcess:
         ((23, 1), (0, 0), (0, 1), None),
         ((0, 1), (23, 0), (0, 1), "remote Xpra exited"),
         ((0, 1), (0, 1), (255, 0), "SSH master was lost"),
+        # A QUIC client leaves normally when master loss stops the server.
+        ((0, 0), (0, 1), (255, 0), "SSH master was lost"),
     ],
 )
 async def test_first_lifecycle_exit_controls_result(

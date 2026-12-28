@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import io
+import json
 import tarfile
 import zipfile
 from pathlib import Path
@@ -16,6 +18,11 @@ import pytest
 from tools import smoke_distribution
 from tools.build_standalone import (
     StandaloneBuildError,
+    current,
+    fetch,
+    load_inputs,
+    pack,
+    source_digest,
     standalone_architecture,
     standalone_name,
 )
@@ -154,7 +161,12 @@ def test_checksum_inventory_is_exact_and_self_verifying(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("machine", "expected"),
-    (("x86_64", "amd64"), ("AMD64", "amd64"), ("aarch64", "arm64"), ("ARM64", "arm64")),
+    (
+        ("x86_64", "amd64"),
+        ("AMD64", "amd64"),
+        ("aarch64", "arm64"),
+        ("ARM64", "arm64"),
+    ),
 )
 def test_standalone_architecture_and_linux_names(machine: str, expected: str) -> None:
     assert standalone_architecture(machine) == expected
@@ -168,3 +180,125 @@ def test_standalone_rejects_foreign_platforms_and_architectures() -> None:
         StandaloneBuildError, match="unsupported standalone architecture"
     ):
         standalone_architecture("mips64")
+
+
+def _inputs(root: Path, **changes: str) -> None:
+    pin = {
+        "version": "1.0",
+        "url": "https://example.invalid/input",
+        "sha256": "a" * 64,
+    } | changes
+    tables = "".join(
+        f"[amd64.{name}]\n"
+        + "".join(f"{key} = {json.dumps(value)}\n" for key, value in pin.items())
+        for name in ("python", "scie_jump")
+    )
+    path = root / "tools/standalone/inputs.toml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"schema = 1\n{tables}", encoding="utf-8")
+
+
+def test_standalone_inputs_must_be_pinned(tmp_path: Path) -> None:
+    _inputs(tmp_path)
+    assert set(load_inputs(tmp_path, "amd64")) == {"python", "scie_jump"}
+    with pytest.raises(StandaloneBuildError, match="no standalone inputs"):
+        load_inputs(tmp_path, "arm64")
+    for changes in ({"url": "http://example.invalid/x"}, {"sha256": "latest"}):
+        _inputs(tmp_path, **changes)
+        with pytest.raises(StandaloneBuildError, match="not pinned"):
+            load_inputs(tmp_path, "amd64")
+
+
+def test_a_cached_standalone_input_is_reused_only_while_exact(tmp_path: Path) -> None:
+    data = b"interpreter"
+    pin = {
+        "version": "1.0",
+        "url": "https://localhost:1/missing",
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }
+    cached = tmp_path / pin["sha256"]
+    cached.write_bytes(data)
+    assert fetch(pin, tmp_path) == cached
+    cached.write_bytes(b"damaged")
+    with pytest.raises(StandaloneBuildError, match="cannot download"):
+        fetch(pin, tmp_path)
+    assert not cached.exists()
+
+
+def test_the_standalone_payload_depends_only_on_its_content(tmp_path: Path) -> None:
+    packed = []
+    for name, order, mode in (("first", "ab", 0o644), ("second", "ba", 0o600)):
+        tree = tmp_path / name
+        tree.mkdir()
+        for item in order:
+            (tree / item).write_text(item, encoding="utf-8")
+            (tree / item).chmod(mode)
+        (tree / "empty").mkdir(mode=0o755 if mode == 0o644 else 0o700)
+        payload = tmp_path / f"{name}.tar.gz"
+        pack(tree, payload, 1_600_000_000)
+        packed.append(payload.read_bytes())
+    assert packed[0] == packed[1]
+
+
+def _checkout(root: Path) -> Path:
+    """Create the maintained inputs of a build and one matching result."""
+    _inputs(root)
+    for name in (
+        ".version",
+        "pyproject.toml",
+        "uv.lock",
+        "README.md",
+        "LICENSE",
+        "MANIFEST.in",
+        "tools/build_distributions.py",
+        "tools/normalize_wheel.py",
+        "tools/runtime_dependency.py",
+        "tools/build_standalone.py",
+        "tools/standalone/sitecustomize.py",
+        "tools/standalone/licenses/part.txt",
+        "elsewindow/cli.py",
+    ):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"{name}\n", encoding="utf-8")
+    artifact = root / "dist/elsewindow-linux-amd64"
+    artifact.parent.mkdir()
+    artifact.write_text('#!/bin/sh\nprintf "<%s>\\n" "$@"\n', encoding="utf-8")
+    artifact.chmod(0o755)
+    provenance = root / ".artifacts/standalone-provenance-amd64.json"
+    provenance.parent.mkdir()
+    provenance.write_text(
+        json.dumps(
+            {
+                "source_sha256": source_digest(root),
+                "artifact": {
+                    "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest()
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return artifact
+
+
+@pytest.mark.parametrize(
+    "changed",
+    (
+        "elsewindow/cli.py",
+        "README.md",
+        "tools/standalone/licenses/part.txt",
+        # Another executable of the same size.
+        "dist/elsewindow-linux-amd64",
+    ),
+)
+def test_only_a_build_of_the_current_sources_is_selected(
+    tmp_path: Path, changed: str
+) -> None:
+    with pytest.raises(StandaloneBuildError, match="not built; run: make standalone"):
+        current(tmp_path)
+    artifact = _checkout(tmp_path)
+    assert current(tmp_path) == artifact
+    path = tmp_path / changed
+    path.write_text(path.read_text(encoding="utf-8").swapcase(), encoding="utf-8")
+    with pytest.raises(StandaloneBuildError, match="stale; run: make standalone"):
+        current(tmp_path)

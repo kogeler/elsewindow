@@ -21,11 +21,9 @@ container acceptance target from [Development](development.md). Changes to
 Xpra arguments require a fresh comparison with both canonical fork YAML files
 and tests of the complete assembled argv.
 
-The exact runtime pin, the lower-bounded maintainer dependency groups, and
-the `xpra` and `xpra-build` groups belong in
-[`pyproject.toml`](../pyproject.toml). Run `make lock` and review the `uv.lock`
-diff after changing a dependency. Do not hand-edit the lock or the Xpra hash
-locks that `make xpra-requirements` exports from it.
+The exact runtime pin and the lower-bounded maintainer dependency groups
+belong in [`pyproject.toml`](../pyproject.toml). Run `make lock` and review the `uv.lock`
+diff after changing a dependency. Do not hand-edit the lock.
 
 Tests exercise code: public functions, command lines, and Make targets, with
 fixtures. A test never asserts the literal text, values, counts, or inventory
@@ -35,6 +33,12 @@ validator that owns it, [`tools/tree_policy.py`](../tools/tree_policy.py),
 [`workflow_policy.py`](../.github/scripts/workflow_policy.py), or
 [`lock_validation.py`](../.github/scripts/lock_validation.py), which
 `make check` runs on the real tree, and test the validator with fixtures.
+
+Elsewindow has no configuration files. Every parameter of the `elsewindow`
+command is a flag with one `ELSEWINDOW_*` environment-variable alias (the
+long flag name in upper case, dashes as underscores); an explicit flag wins
+over its alias, and the alias wins over the built-in default. Add a flag, its
+alias, its default, and its [CLI reference](cli.md) entry together.
 
 ## Changelog and release intent
 
@@ -58,6 +62,7 @@ Review for these properties:
 
 - no secondary authentication or reconnect path;
 - no forwarding or Xpra TCP listener;
+- no configuration file; every parameter is a flag with its environment alias;
 - cleanup targets only recorded owned resources;
 - errors remain bounded and path-free;
 - profile values have one YAML authority;

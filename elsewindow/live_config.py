@@ -37,10 +37,32 @@ PROFILE_FIELDS = frozenset(
 )
 ROLE_FIELDS = {
     "server": frozenset(
-        {"base", "clipboard", "commands", "diagnostics", "lifecycle", "transports"}
+        {
+            "base",
+            "churn",
+            "clipboard",
+            "commands",
+            "diagnostics",
+            "lifecycle",
+            "programs",
+            "shutdown",
+            "transports",
+        }
     ),
-    "client": frozenset({"base", "clipboard", "commands", "diagnostics", "transports"}),
+    "client": frozenset(
+        {
+            "base",
+            "churn",
+            "clipboard",
+            "commands",
+            "diagnostics",
+            "programs",
+            "transports",
+        }
+    ),
 }
+# Blocks that map a policy or scenario name to one exact argument list.
+NAMED_BLOCKS = frozenset({"clipboard", "programs"})
 ROLE_COMMANDS = {
     "server": frozenset({"info", "version"}),
     "client": frozenset({"detach", "version"}),
@@ -294,25 +316,26 @@ def load_live_cli(path: Path = LIVE_CLI_PATH) -> dict[str, dict[str, Any]]:
         if not isinstance(role_payload, dict) or set(role_payload) != expected_fields:
             raise LiveConfigError(f"live CLI {role} fields are inconsistent")
         role_result: dict[str, Any] = {}
-        for block in expected_fields - {"commands", "transports", "clipboard"}:
+        for block in expected_fields - {"commands", "transports"} - NAMED_BLOCKS:
             options = _option_list(role_payload[block], label=f"{role}.{block}")
             role_result[block] = options
             all_options.extend(options)
-        clipboard = role_payload["clipboard"]
-        if (
-            not isinstance(clipboard, dict)
-            or not clipboard
-            or any(not KEY_RE.fullmatch(policy) for policy in clipboard)
-        ):
-            raise LiveConfigError(
-                f"live CLI {role} clipboard policies are inconsistent"
-            )
-        role_result["clipboard"] = {
-            policy: _option_list(options, label=f"{role}.clipboard.{policy}")
-            for policy, options in clipboard.items()
-        }
-        for options in role_result["clipboard"].values():
-            all_options.extend(options)
+        for block in NAMED_BLOCKS & expected_fields:
+            named = role_payload[block]
+            if (
+                not isinstance(named, dict)
+                or not named
+                or any(not KEY_RE.fullmatch(name) for name in named)
+            ):
+                raise LiveConfigError(
+                    f"live CLI {role} {block} policies are inconsistent"
+                )
+            role_result[block] = {
+                name: _option_list(options, label=f"{role}.{block}.{name}")
+                for name, options in named.items()
+            }
+            for options in role_result[block].values():
+                all_options.extend(options)
         commands = role_payload.get("commands")
         if not isinstance(commands, dict) or set(commands) != ROLE_COMMANDS[role]:
             raise LiveConfigError(f"live CLI {role} commands are inconsistent")

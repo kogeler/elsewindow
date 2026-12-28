@@ -1,7 +1,12 @@
 # Copyright (c) 2026 kogeler
 # SPDX-License-Identifier: MIT
 
-"""Require equivalent clean source trees to produce byte-identical archives."""
+"""Require equivalent builds to produce byte-identical release files.
+
+The wheel and the source archive are built from two clean source trees. With
+``--standalone`` the already built executable is built again as an account with
+another umask would do it, and compared.
+"""
 
 from __future__ import annotations
 
@@ -14,8 +19,10 @@ import tempfile
 from pathlib import Path
 
 if __package__:
+    from . import build_standalone
     from .build_distributions import BuildError, build
 else:
+    import build_standalone
     from build_distributions import BuildError, build
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -72,24 +79,67 @@ def verify(*, root: Path, python: Path, epoch: int) -> dict[str, str]:
         }
 
 
+def verify_standalone(
+    *, root: Path, artifact: Path, wheels: tuple[Path, ...], epoch: int
+) -> dict[str, str]:
+    """Build the executable once more and compare it with the existing one."""
+    architecture = build_standalone.standalone_architecture()
+    record = root / ".artifacts" / f"standalone-provenance-{architecture}.json"
+    provenance = record.read_bytes()
+    first = artifact.read_bytes()
+    umask = os.umask(0)
+    os.umask(0o077 if umask & 0o077 != 0o077 else 0o022)
+    try:
+        repeated, _record = build_standalone.build(
+            root=root,
+            output=Path(".artifacts/standalone-repeated"),
+            epoch=epoch,
+            wheels=wheels,
+        )
+        second = repeated.read_bytes()
+        repeated.unlink()
+    finally:
+        os.umask(umask)
+        # The record belongs to the first executable.
+        record.write_bytes(provenance)
+    if first != second:
+        raise ReproducibilityError(f"equivalent builds differ: {artifact.name}")
+    return {artifact.name: hashlib.sha256(first).hexdigest()}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=ROOT)
-    parser.add_argument("--python", type=Path, required=True)
+    selected = parser.add_mutually_exclusive_group(required=True)
+    selected.add_argument("--python", type=Path)
+    selected.add_argument("--standalone", type=Path)
+    parser.add_argument("--wheels", type=Path, action="append", default=[])
     parser.add_argument("--epoch", type=int, required=True)
     arguments = parser.parse_args()
+    root = arguments.root.resolve()
     try:
-        digests = verify(
-            root=arguments.root.resolve(),
-            python=arguments.python.absolute(),
-            epoch=arguments.epoch,
-        )
-    except (BuildError, OSError, ReproducibilityError) as error:
+        if arguments.standalone is not None:
+            digests = verify_standalone(
+                root=root,
+                artifact=arguments.standalone.resolve(),
+                wheels=tuple(arguments.wheels),
+                epoch=arguments.epoch,
+            )
+        else:
+            digests = verify(
+                root=root, python=arguments.python.absolute(), epoch=arguments.epoch
+            )
+    except (
+        BuildError,
+        OSError,
+        ReproducibilityError,
+        build_standalone.StandaloneBuildError,
+    ) as error:
         print(f"reproducibility check failed: {error}", file=sys.stderr)
         return 1
     for name, digest in digests.items():
         print(f"{digest}  {name}")
-    print("Equivalent clean source trees produced byte-identical distributions")
+    print("Equivalent builds produced byte-identical files")
     return 0
 
 

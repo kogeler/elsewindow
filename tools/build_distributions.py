@@ -21,6 +21,7 @@ else:
     from normalize_wheel import normalize as normalize_wheel
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
+STANDALONE_PREFIX = "elsewindow-linux-"
 VERSION_PATTERN = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 
 
@@ -63,9 +64,14 @@ def build(*, root: Path, python: Path, output: Path, epoch: int) -> tuple[Path, 
     if VERSION_PATTERN.fullmatch(version) is None:
         raise BuildError(".version must contain one stable X.Y.Z value")
 
-    for path in (output, root / "build", root / "elsewindow.egg-info"):
+    for path in (root / "build", root / "elsewindow.egg-info"):
         _remove_owned(path, root=root)
-    output.mkdir(parents=True, mode=0o755)
+    if output.is_dir():
+        # The executable of `make standalone` stays: bin/elsewindow starts it.
+        for path in output.iterdir():
+            if not path.name.startswith(STANDALONE_PREFIX):
+                _remove_owned(path, root=root)
+    output.mkdir(parents=True, mode=0o755, exist_ok=True)
     environment = os.environ.copy()
     environment.update(
         {
@@ -98,7 +104,11 @@ def build(*, root: Path, python: Path, output: Path, epoch: int) -> tuple[Path, 
         )
     wheel = output / f"elsewindow-{version}-py3-none-any.whl"
     sdist = output / f"elsewindow-{version}.tar.gz"
-    actual = {path for path in output.iterdir() if path.is_file()}
+    actual = {
+        path
+        for path in output.iterdir()
+        if path.is_file() and not path.name.startswith(STANDALONE_PREFIX)
+    }
     if actual != {wheel, sdist}:
         raise BuildError(
             "unexpected distribution inventory: "

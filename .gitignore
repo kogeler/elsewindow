@@ -4,11 +4,6 @@
 venv-quality/
 venv-test/
 venv-package/
-venv-standalone/
-venv-runtime/
-venv-xpra/
-.venv-xpra.lock
-.venv-xpra-*/
 venv-docs/
 .pytest_cache/
 .ruff_cache/
@@ -24,6 +19,3 @@ dist/
 .artifacts/
 /site/
 /tmp/
-# Exported from uv.lock by make xpra-requirements; never maintained by hand.
-/elsewindow/requirements-xpra.txt
-/elsewindow/requirements-xpra-build.txt

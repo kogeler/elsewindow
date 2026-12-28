@@ -6,6 +6,84 @@ All notable changes to Elsewindow are documented here.
 
 ## Unreleased
 
+## [0.4.0] - 2026-12-28
+
+### Added
+
+- Give every `elsewindow` option an `ELSEWINDOW_*` environment alias, named
+  after the long option in upper case with dashes as underscores. An explicit
+  option wins over its alias, and the alias wins over the built-in default.
+  Options and aliases are validated while the command line is parsed, and an
+  invalid alias is reported with its name and the reason. `ELSEWINDOW_ENV`
+  takes one `--env` entry per line, and `ELSEWINDOW_QUIC_BIND` a comma-separated
+  list. Naming the remote host on the command line with `--ssh-alias` or
+  `--host` ignores the aliases of the user, port, QUIC host and QUIC addresses
+  too. `--diagnose` does not read the aliases of the remote host or
+  `ELSEWINDOW_ENV`.
+  Elsewindow still reads no configuration file.
+- Add `--no-persistent` to override `ELSEWINDOW_PERSISTENT` on the command
+  line.
+- Add the opt-in `--transport=quic`, which carries the Xpra data stream over a
+  QUIC listener of the remote server instead of the SSH master. SSH stays the
+  default and still authenticates, supervises and controls every session; a
+  QUIC failure is an error, never a silent fallback.
+  - Each listener takes the first free UDP port of `--quic-ports` (default
+    `14600-14615`) and retries the next one only when another socket took its
+    port. It listens on every IPv4 and IPv6 address unless `--quic-bind`
+    restricts it; addresses the remote host cannot use, or that a wildcard
+    already covers, are refused before the server starts.
+  - The client connects to `--quic-host`, or to the `HostName` that OpenSSH
+    resolves for the SSH target, and refuses targets behind `ProxyJump` or
+    `ProxyCommand`.
+  - The client trusts only the listener's self-signed certificate, received
+    over SSH, and authenticates with a one-time secret per attach that a newer
+    attach replaces and only its own attach removes. Xpra's HTTP info scripts
+    are disabled.
+  - The remote host needs `openssl` 3.4 or newer, which the Xpra installer
+    installs on both supported distributions.
+  - Persistent sessions keep the transport they were started with; a
+    QUIC-started session can also be resumed over SSH, with a warning that its
+    listener stays open.
+  - Use it with the fork's Xpra `8.0-r44374-6` or newer on both hosts. Earlier
+    releases mishandle WebTransport requests from unauthenticated peers and let
+    unsent window updates pile up on a slow network.
+
+### Changed
+
+- **Breaking:** use the maintained fork's standalone Xpra instead of its DEB
+  packages. One file at `~/.local/bin/xpra` on each host holds Python, Xpra, and
+  every Python package, including PyOpenGL and aioquic. Elsewindow runs exactly
+  that file on both hosts and never searches `PATH` for Xpra. Exit applications
+  of persistent sessions, then run the new installer once on both hosts, as the
+  account that uses Xpra. Xpra unpacks about 270 MB into `~/.cache/xpra/` at its
+  first start. The old `~/.local/share/elsewindow/` can be deleted.
+- The Xpra installer now installs that executable for the calling account. It
+  uses `sudo` only for APT, refuses to run under `sudo`, and offers to purge
+  earlier Xpra system packages. It refuses any APT plan that removes another
+  package and an answer that does not come from a terminal. `--release NAME`
+  selects a standalone release by its version or exact tag.
+- The Xpra installer supports arm64 besides amd64. The fork's arm64 builds have
+  no hardware video: a requested H.264 profile falls back to RGB there, with a
+  warning that names this reason.
+- The standalone executables now unpack once into
+  `~/.cache/elsewindow/` instead of at every start, and their build is
+  reproducible. They are built with `scie-jump` and python-build-standalone instead
+  of PyInstaller.
+- `bin/elsewindow` in a checkout starts the executable that `make standalone`
+  builds, and refuses a stale build.
+- Check daily that the fork still keeps the Xpra release pinned for the tests, and
+  resolve it with the job token in the live CI job. A deleted release used to
+  fail every pull request, including those of Dependabot.
+- `--diagnose` starts the installed Xpra once and reports its version.
+- Persistent services record a QUIC listener in record schema 2; services
+  without one keep schema 1, which earlier releases can still resume.
+
+### Removed
+
+- Remove `--prepare-xpra`, `ELSEWINDOW_XPRA_VENV`, the local Xpra Python
+  environment, `make runtime-venv`, `make xpra-venv`, and
+  `make xpra-opengl-check`. Run `~/.local/bin/xpra opengl` for the OpenGL check.
+
 ## [0.3.0] - 2026-12-13
 
 ### Added

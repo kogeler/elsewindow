@@ -40,7 +40,7 @@ def environment_key() -> str:
 
 
 def repository_venv_root() -> Path:
-    """Return the same relative root for Make and the repository launcher."""
+    """Return the same relative root for Make and the isolated maintainer environments."""
     return Path(".venvs") / environment_key()
 
 

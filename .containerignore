@@ -3,8 +3,6 @@
 venv-quality/
 venv-test/
 venv-package/
-venv-standalone/
-venv-runtime/
 venv-docs/
 .artifacts/
 **/__pycache__/

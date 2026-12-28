@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from elsewindow import machine
+from tools import machine
 
 
 def test_environment_namespace_is_stable_private_and_scoped(

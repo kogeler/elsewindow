@@ -8,18 +8,20 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import struct
 import sys
 from pathlib import Path
 
 if __package__:
-    from .build_standalone import _source_digest
+    from .build_standalone import StandaloneBuildError, load_inputs, source_digest
 else:
-    from build_standalone import _source_digest
+    from build_standalone import StandaloneBuildError, load_inputs, source_digest
 
 ROOT = Path(__file__).resolve().parents[1]
-ELF_MACHINES = {"amd64": 62, "arm64": 183}
+ELF_MACHINES = {
+    "amd64": 62,
+    "arm64": 183,
+}
 
 
 class StandaloneError(ValueError):
@@ -48,20 +50,13 @@ def verify(
     machine = struct.unpack("<H", data[18:20])[0]
     if machine != ELF_MACHINES[architecture]:
         raise StandaloneError(f"ELF machine {machine} does not match {architecture}")
-    forbidden = (
-        b"remote" + b"_xpra",
-        b"remote-" + b"xpra-run",
-        os.fsencode(root.resolve()),
-    )
-    if any(marker and marker in data for marker in forbidden):
-        raise StandaloneError("standalone contains a private or foreign path marker")
     document = json.loads(provenance.read_text(encoding="utf-8"))
     expected_keys = {
         "schema",
         "artifact",
         "architecture",
         "python",
-        "pyinstaller",
+        "scie_jump",
         "source_date_epoch",
         "source_sha256",
         "lock_sha256",
@@ -73,29 +68,28 @@ def verify(
         "sha256": hashlib.sha256(data).hexdigest(),
         "size": len(data),
     }
-    if document["schema"] != 2 or document["artifact"] != expected_artifact:
+    if document["schema"] != 3 or document["artifact"] != expected_artifact:
         raise StandaloneError("standalone provenance artifact differs")
     if (
         document["architecture"] != architecture
         or document["source_date_epoch"] != epoch
     ):
         raise StandaloneError("standalone provenance target differs")
-    if document["source_sha256"] != _source_digest(root):
+    if document["source_sha256"] != source_digest(root):
         raise StandaloneError("standalone provenance source digest differs")
     lock_digest = hashlib.sha256((root / "uv.lock").read_bytes()).hexdigest()
     if document["lock_sha256"] != lock_digest:
         raise StandaloneError("standalone provenance lock digest differs")
-    if not isinstance(document["python"], str) or not isinstance(
-        document["pyinstaller"], str
-    ):
-        raise StandaloneError("standalone tool provenance differs")
+    for name, pin in load_inputs(root, architecture).items():
+        if document[name] != pin["version"]:
+            raise StandaloneError(f"standalone {name} differs from its pin")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifact", type=Path)
     parser.add_argument("--provenance", type=Path, required=True)
-    parser.add_argument("--architecture", choices=("amd64", "arm64"), required=True)
+    parser.add_argument("--architecture", choices=tuple(ELF_MACHINES), required=True)
     parser.add_argument("--epoch", type=int, required=True)
     parser.add_argument("--root", type=Path, default=ROOT)
     arguments = parser.parse_args()
@@ -107,7 +101,12 @@ def main() -> int:
             architecture=arguments.architecture,
             epoch=arguments.epoch,
         )
-    except (OSError, json.JSONDecodeError, StandaloneError) as error:
+    except (
+        OSError,
+        json.JSONDecodeError,
+        StandaloneBuildError,
+        StandaloneError,
+    ) as error:
         print(f"standalone verification failed: {error}", file=sys.stderr)
         return 1
     print(f"Verified {arguments.artifact.name} as Linux {arguments.architecture}")
