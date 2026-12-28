@@ -44,12 +44,11 @@ release instead of the newest, append `--release NAME` (its version or exact
 tag) after `/usr/bin/python3 -`. Run the helper again to update.
 
 The first start of each release unpacks about 270 MB into `~/.cache/xpra/`. A
-running session keeps its version; an unused one is removed at a later start.
+running session keeps its version; a later start removes one that nobody has
+started for three days.
 If the home directory is mounted `noexec`, set `SCIE_BASE` to another directory
 in the account's environment, on the remote host also for its SSH commands. The
-standalone Elsewindow honours the same variable. In such a shared directory the
-current Xpra release removes Elsewindow's unpacked copy while Elsewindow is not
-running; the next start only unpacks it again.
+standalone Elsewindow honours the same variable, and both can share the directory.
 
 Earlier Elsewindow releases used Xpra system packages and a local Python
 environment. The helper offers to purge the packages; exit applications of

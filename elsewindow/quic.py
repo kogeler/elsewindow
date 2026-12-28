@@ -106,6 +106,8 @@ CLIENT_OPTION_NAMES = (
 # The environment of every Xpra process drops these: the reviewed transport is
 # one reliable stream with Xpra's defaults.
 XPRA_QUIC_VARIABLES = ("XPRA_QUIC_", "XPRA_MAX_DATAGRAM_FRAME_SIZE")
+# The Xpra client's exit status when its connection ends without a disconnect.
+CLIENT_CONNECTION_LOST = 1
 # Xpra client exit statuses that end an attach before it is confirmed.
 CLIENT_FAILURES = {
     3: "quic_authentication_failed",

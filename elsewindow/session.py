@@ -1466,8 +1466,9 @@ class XpraSession:
                     # a poll sees the client. An ordinary server starts the
                     # application only for an attached client, so its status 0
                     # proves the attach. The client may still miss the
-                    # disconnect: the server does not wait to resend a lost
-                    # UDP packet. A lost master also ends the server and
+                    # disconnect, because an ended server does not resend a
+                    # lost UDP packet: it then reports a lost connection, or
+                    # still waits. A lost master also ends the server and
                     # stays an error.
                     with contextlib.suppress(TimeoutError):
                         await asyncio.wait_for(
@@ -1476,9 +1477,10 @@ class XpraSession:
                     if self._master_lost():
                         raise SSHError("connection_lost", "SSH master was lost")
                     if client.returncode == 0 or (
-                        client.returncode is None and self._ended_normally()
+                        client.returncode in {None, quic.CLIENT_CONNECTION_LOST}
+                        and self._ended_normally()
                     ):
-                        if self.persistent is not None and client.returncode is None:
+                        if self.persistent is not None and client.returncode != 0:
                             # Its application may also have ended unseen.
                             self.journal.emit(
                                 PRIORITIES["warning"],

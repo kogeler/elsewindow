@@ -473,7 +473,7 @@ async def test_attach_confirmation_consumes_the_secret_on_every_outcome(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("server_exit", "client_exit"), ((0, 1), (1, None), (1, 1)))
+@pytest.mark.parametrize(("server_exit", "client_exit"), ((0, 7), (1, None), (1, 1)))
 async def test_attach_confirmation_stops_when_the_server_exits(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -525,7 +525,7 @@ async def test_master_loss_during_attach_is_never_a_normal_end(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("client_exit", (0, None))
+@pytest.mark.parametrize("client_exit", (0, None, quic.CLIENT_CONNECTION_LOST))
 async def test_an_application_that_exits_at_once_ends_the_attach_normally(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -537,7 +537,7 @@ async def test_an_application_that_exits_at_once_ends_the_attach_normally(
     session = _attach_session(tmp_path, monkeypatch, remote)
     await session._prepare_quic_attach()
     # The server ended before any poll saw the client, which Xpra then
-    # disconnected normally or left running without a word.
+    # disconnected normally, or which missed the disconnect.
     session.client = Client(None, client_exit)  # type: ignore[assignment]
     session.remote = Client(0)  # type: ignore[assignment]
     await session._confirm_quic_attach()

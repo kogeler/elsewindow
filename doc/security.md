@@ -154,21 +154,11 @@ HTTP/3 and WebTransport to the network. Elsewindow reduces that surface and bind
   application's whole lifetime, also while no client is attached and when it
   is resumed over SSH. Only the pending secret protects it in between.
 
-**Known limitation: WebTransport.** Xpra's QUIC listener also accepts
-WebTransport requests, and the maintained fork handles them incorrectly. A
-WebTransport request that is not the connection's first stream fails an
-internal assertion; the half-open connection then writes data on a stream
-whose headers were never sent, and closing it calls aioquic outside its event
-loop thread. An unauthenticated peer can therefore make the server raise
-errors, and once a live test saw the server end with heap corruption after
-such a request. There is no Xpra option to disable WebTransport. Until the
-fork fixes this, reach the QUIC port only from trusted networks: restrict it
-with `--quic-bind` and the host firewall, or keep the default SSH transport.
-
-**Known limitation: unbounded send buffer.** Xpra's QUIC writes never wait for
-the network. A client that reads slowly makes the remote server keep unsent
-pictures in memory without a limit. Only an authenticated client receives
-pictures, so this is not open to other peers.
+Xpra's listener also accepts sessions over WebTransport, and no Xpra option
+disables that. They need the same one-time secret as every other QUIC session. In Xpra
+releases of the fork before `8.0-r44374-6` such a request from an unauthenticated
+peer could raise errors in the server, and once a live test saw the server
+crash after one; do not open a QUIC listener with them.
 
 A QUIC failure, including an unreachable port, a certificate mismatch or a
 rejected secret, is an error. Elsewindow never falls back to SSH silently.

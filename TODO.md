@@ -1,30 +1,5 @@
 # TODO
 
-## QUIC WebTransport and threading defects in the maintained fork
-
-Xpra's QUIC listener accepts WebTransport requests from unauthenticated peers.
-`ServerWebTransportConnection.send_accept` asserts that the request is the
-connection's first stream, so a later request leaves a half-open connection;
-its Xpra protocol then writes DATA without HEADERS (`FrameUnexpected`), and its
-close path calls aioquic (`quic.close`, `send_headers`) outside the event loop
-thread. A live run saw the server end with heap corruption after such a
-request. Fix it in the maintained fork: handle WebTransport on any stream or
-refuse it, and run every aioquic call on the loop thread. Then send the
-WebTransport request again from `tests/live_support/quic_probe.py` and remove
-the limitation from `doc/cli.md` and `doc/security.md`.
-
-## QUIC send backpressure in the maintained fork
-
-`XpraQuicConnection.stream_write` in `xpra/net/quic/connection.py` hands data
-to aioquic and returns at once, and aioquic buffers a stream's unsent data
-without a limit. Over SSH a full TCP socket blocks the writer and slows the
-server's encoder; over QUIC only the encoder's own rate control does. With
-`8.0-r43272-3` the live `detach@quic` case ran out of memory. `8.0-r44374-4`
-removed aioquic's unused event trace, which grew by about 5 MiB each second, and
-the complete GUI exercise passes. A bound is still missing: block the writing
-thread while the stream's unsent data exceeds it, in the maintained fork or
-through an upstream fix, then remove the limitation from `doc/cli.md`.
-
 ## QUIC video datagrams for software encoders
 
 The QUIC transport carries every Xpra packet on one reliable stream, and the

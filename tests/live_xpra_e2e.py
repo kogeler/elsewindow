@@ -849,15 +849,20 @@ async def refuse_quic_resume(config: XpraConfig) -> list[str]:
     return [initial_id] if session.session_id != initial_id else []
 
 
-async def raw_attach(session: XpraSession, certificate: Path, secret: Path) -> int:
+async def raw_attach(
+    session: XpraSession, certificate: Path, secret: Path, scheme: str = "quic"
+) -> int:
     """Attach like an outsider with chosen trust and secret; return its status."""
     if session.quic_host is None or session.quic_port is None:
         raise RuntimeError("the QUIC listener is unknown")
+    _quic, separator, address = quic.uri(
+        session.quic_host, session.quic_port
+    ).partition("://")
     status, _stdout, _stderr = await session._run_local(
         [
             str(session.config.xpra_path),
             "attach",
-            quic.uri(session.quic_host, session.quic_port),
+            f"{scheme}{separator}{address}",
             *static_cli_options("client", "base"),
             *production_transport_options("client", DEFAULT_ENCODING_PROFILE),
             *quic.client_options(certificate, secret),
@@ -1086,10 +1091,16 @@ async def run_quic_case(arguments: argparse.Namespace) -> dict[str, object]:
         refusals["foreign-certificate"] = status
         pinned = session.quic_local / quic.CERTIFICATE_NAME
         refusals["used-secret"] = await raw_attach(session, pinned, used)
+        # WebTransport sessions of the same listener need the same secret.
+        refusals["used-secret-webtransport"] = await raw_attach(
+            session, pinned, used, "wt"
+        )
         if (
             quic.CLIENT_FAILURES.get(refusals["foreign-certificate"])  # type: ignore[arg-type]
             != "quic_certificate_rejected"
             or quic.CLIENT_FAILURES.get(refusals["used-secret"])  # type: ignore[arg-type]
+            != "quic_authentication_failed"
+            or quic.CLIENT_FAILURES.get(refusals["used-secret-webtransport"])  # type: ignore[arg-type]
             != "quic_authentication_failed"
         ):
             raise RuntimeError(f"an outsider QUIC attach was not refused: {refusals}")
@@ -1125,6 +1136,14 @@ async def run_quic_case(arguments: argparse.Namespace) -> dict[str, object]:
         ):
             raise RuntimeError(
                 f"the QUIC listener served an anonymous request: {surface}"
+            )
+        if surface.get("webtransport") != {
+            "statuses": ["200", "200", "503"],
+            "ended": True,
+            "again": "200",
+        } or surface.get("unanswered"):
+            raise RuntimeError(
+                f"the QUIC listener mishandled a WebTransport request: {surface}"
             )
         # Outlast aioquic's idle timeout with keepalive pings only, once
         # GTK's cursor blinking has stopped.

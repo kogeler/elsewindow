@@ -353,20 +353,14 @@ firewall and NAT between the hosts. If the client cannot complete the QUIC
 handshake, the session fails with `quic_unreachable`, naming the host and
 port: open the port or use `--transport=ssh`.
 
-**Known limitation: no send backpressure.** Xpra's QUIC writes never
-wait for the network: data the connection cannot send yet stays in the remote
-server's memory. Over SSH, a full TCP socket slows the server's
-encoder down instead. The current fork release no longer keeps a record of every
-sent packet, which was the main growth, and ordinary windows and dialogs work
-over QUIC with the `rgb` profile. An application that repaints large areas
-without a pause over a slow link can still build up delay and memory; use
-`--transport=ssh` for such workloads.
+Over a link slower than the application draws, Xpra skips outdated window
+updates and sends the newest one, so the picture catches up when drawing
+stops.
 
-**Known limitation: WebTransport requests.** The listener also accepts
-WebTransport requests, which the maintained fork handles incorrectly: such a
-request from an unauthenticated peer raises errors in the server and has been
-seen to crash it. See the [security model](security.md#quic-transport) and
-restrict who can reach the port.
+Install the fork's Xpra `8.0-r44374-6` or newer on both hosts before using QUIC.
+In earlier releases a request from an unauthenticated peer could disturb the
+server, and unsent updates piled up in its memory. The installer always takes the
+newest release.
 
 `--quic-ports`, `--quic-bind`, and `--quic-host` are validated with
 `--transport=ssh` too, but are not used then, so globally exported aliases do

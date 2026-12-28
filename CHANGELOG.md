@@ -42,11 +42,9 @@ All notable changes to Elsewindow are documented here.
   - Persistent sessions keep the transport they were started with; a
     QUIC-started session can also be resumed over SSH, with a warning that its
     listener stays open.
-  - Known limitations of the Xpra QUIC code in the maintained fork: its writes
-    do not wait for a slow network, so continuous large repaints can build up
-    delay and memory on the remote server; and it mishandles WebTransport
-    requests from unauthenticated peers, which can crash the server. Use SSH for
-    such workloads and restrict who can reach the port.
+  - Use it with the fork's Xpra `8.0-r44374-6` or newer on both hosts. Earlier
+    releases mishandle WebTransport requests from unauthenticated peers and let
+    unsent window updates pile up on a slow network.
 
 ### Changed
 

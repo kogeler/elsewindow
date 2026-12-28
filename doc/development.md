@@ -151,8 +151,8 @@ The pin only stabilizes the gates. The standalone installer and the documented
 user installation still install the newest release by default, so a newer fork
 release can work for users while the gates still test the pinned one.
 
-The fork keeps only its three newest standalone releases and deletes older ones
-with their tags. Move the pin before the third newer release appears: once the
+The fork keeps its ten newest standalone releases and deletes older ones
+with their tags. Move the pin before the tenth newer release appears: once the
 pinned release is gone, every gate that needs it fails with `no canonical Xpra
 standalone fork release is named`.
 
@@ -236,9 +236,12 @@ target's address and two explicit `--quic-bind` addresses:
   stays attached;
 - an HTTP/3 probe (`tests/live_support/quic_probe.py`) gets Xpra's `404 Path
   not found` for the HTML client's pages and for every info and menu script name,
-  so none of them answers; it
-  sends no WebTransport request, which hits the
-  [known fork defect](security.md#quic-transport);
+  so none of them answers;
+- the same probe then asks for WebTransport sessions on later streams of that
+  connection and on twenty more connections: each request gets an answer, ending one
+  session leaves the connection usable, and the attached client stays;
+- a WebTransport client with the pinned certificate and the consumed secret is
+  refused like the QUIC one;
 - the server's own disconnect ends the client with status 0 when the
   application exits, before Elsewindow stops it;
 - after the GUI settles, the session survives 70 idle seconds, beyond

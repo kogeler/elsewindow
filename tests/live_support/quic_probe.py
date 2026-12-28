@@ -8,8 +8,9 @@ Run with the interpreter of the client's unpacked Xpra, which has aioquic:
 certificate, requests every Xpra HTTP page and info script over HTTP/3, and prints one
 JSON object with each answer's status and the start of its body.
 
-It sends no WebTransport request: the maintained fork's WebTransport handling
-fails on such requests from unauthenticated peers, a documented limitation.
+Then it asks for WebTransport sessions, which Xpra accepts before the login: on
+later streams of the same connection, after the end of one of them, and on
+further connections. It never logs in.
 """
 
 from __future__ import annotations
@@ -41,15 +42,19 @@ PATHS = (
     "/DesktopMenuIcon",
 )
 TIMEOUT = 5.0
+# One connection may hold two sessions; a further request needs an answer too.
+SESSIONS = 3
+CONNECTIONS = 20
 BODY_PREFIX = 64
 
 
 class Probe(QuicConnectionProtocol):
     def __init__(self, *arguments: Any, **options: Any) -> None:
         super().__init__(*arguments, **options)
-        self.http = H3Connection(self._quic)
+        self.http = H3Connection(self._quic, enable_webtransport=True)
         self.answers: dict[int, dict[str, Any]] = {}
         self.waiters: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self.sessions: set[int] = set()
         self.closed: int | None = None
 
     def _finish(self, stream_id: int) -> None:
@@ -81,15 +86,23 @@ class Probe(QuicConnectionProtocol):
                 answer["body"] = body[:BODY_PREFIX]
             else:
                 continue
-            if http_event.stream_ended:
+            # The answer to a session request leaves its stream open.
+            if http_event.stream_ended or http_event.stream_id in self.sessions:
                 self._finish(http_event.stream_id)
+
+    async def _answer(self, stream_id: int) -> dict[str, Any]:
+        waiter = asyncio.get_running_loop().create_future()
+        self.waiters[stream_id] = waiter
+        self.transmit()
+        try:
+            return dict(await asyncio.wait_for(waiter, TIMEOUT))
+        except TimeoutError:
+            return {"timeout": True, **self.answers.get(stream_id, {})}
 
     async def get(self, authority: bytes, path: str) -> dict[str, Any]:
         if self.closed is not None:
             return {"closed": self.closed}
         stream_id = self._quic.get_next_available_stream_id()
-        waiter = asyncio.get_running_loop().create_future()
-        self.waiters[stream_id] = waiter
         self.http.send_headers(
             stream_id,
             [
@@ -100,16 +113,55 @@ class Probe(QuicConnectionProtocol):
             ],
             end_stream=True,
         )
-        self.transmit()
-        try:
-            return dict(await asyncio.wait_for(waiter, TIMEOUT))
-        except TimeoutError:
-            return {"timeout": True, **self.answers.get(stream_id, {})}
+        return await self._answer(stream_id)
+
+    async def open_session(self, authority: bytes) -> tuple[int, str]:
+        """Request one WebTransport session; return its stream and status."""
+        if self.closed is not None:
+            return -1, "closed"
+        stream_id = self._quic.get_next_available_stream_id()
+        self.sessions.add(stream_id)
+        self.http.send_headers(
+            stream_id,
+            [
+                (b":method", b"CONNECT"),
+                (b":protocol", b"webtransport"),
+                (b":scheme", b"https"),
+                (b":authority", authority),
+                (b":path", b"/"),
+            ],
+        )
+        answer = await self._answer(stream_id)
+        return stream_id, str(answer.get("status", "none"))
+
+    async def end_session(self, stream_id: int) -> bool:
+        """End one session; report whether the server ended its stream too."""
+        if self.closed is not None:
+            return False
+        self.sessions.discard(stream_id)
+        self.http.send_data(stream_id, b"", end_stream=True)
+        answer = await self._answer(stream_id)
+        return "timeout" not in answer and "closed" not in answer
+
+
+async def webtransport(probe: Probe, authority: bytes) -> dict[str, Any]:
+    opened = [await probe.open_session(authority) for _ in range(SESSIONS)]
+    ended = await probe.end_session(opened[0][0])
+    _stream, again = await probe.open_session(authority)
+    return {
+        "statuses": [status for _stream, status in opened],
+        "ended": ended,
+        "again": again,
+    }
 
 
 async def main(host: str, port: int, cafile: str, server_name: str) -> dict[str, Any]:
     configuration = QuicConfiguration(
-        alpn_protocols=H3_ALPN, is_client=True, server_name=server_name
+        alpn_protocols=H3_ALPN,
+        is_client=True,
+        server_name=server_name,
+        # HTTP/3 datagrams are a condition of WebTransport.
+        max_datagram_frame_size=65536,
     )
     configuration.load_verify_locations(cafile)
     authority = f"{server_name}:{port}".encode()
@@ -122,6 +174,18 @@ async def main(host: str, port: int, cafile: str, server_name: str) -> dict[str,
         report["connected"] = True
         for path in PATHS:
             report[path] = await probe.get(authority, path)
+        report["webtransport"] = await webtransport(probe, authority)
+    unanswered = 0
+    for _ in range(CONNECTIONS):
+        async with connect(
+            host, port, configuration=configuration, create_protocol=Probe
+        ) as probe:
+            assert isinstance(probe, Probe)
+            await probe.get(authority, "/")
+            stream_id, status = await probe.open_session(authority)
+            if status != "200" or not await probe.end_session(stream_id):
+                unanswered += 1
+    report["unanswered"] = unanswered
     return report
 
 
