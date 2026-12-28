@@ -6,6 +6,8 @@ All notable changes to Elsewindow are documented here.
 
 ## Unreleased
 
+## [0.4.0] - 2026-12-28
+
 ### Added
 
 - Give every `elsewindow` option an `ELSEWINDOW_*` environment alias, named
