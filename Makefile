@@ -96,7 +96,7 @@ include $(MAKEFILE_DIR)make/github.mk
 	governance-image compatibility-image validator-image-actionlint \
 	validate-actions compatibility-python test-network-block confinement-test \
 	doctor image-key image-save-governance image-load-governance \
-	xpra-release-status xpra-images xpra-installer-test live-preflight live-test \
+	xpra-release-status xpra-pin-check xpra-images xpra-installer-test live-preflight live-test \
 	clean-containers check ci clean
 
 help:
@@ -117,6 +117,7 @@ help:
 		'make audit              Enforce reviewed vulnerability exceptions' \
 		'                        (AUDIT_BASELINE=DIR: only findings absent there fail)' \
 		'make standalone-outdated Name older inputs of the standalone executable' \
+		'make xpra-pin-check     Fail before the fork deletes the pinned Xpra' \
 		'make release-notes      Render the current changelog section' \
 		'make github-...         GitHub workflow adapters (make/github.mk)' \
 		'make live-test          Run the automatic Xpra lifecycle matrix' \
@@ -416,6 +417,10 @@ xpra-release-status:
 	fi; \
 	$(SYSTEM_PYTHON) tools/install_xpra_release.py resolve \
 		$${release:+--release "$$release"}
+
+# Uses the network; the scheduled audit runs it every day.
+xpra-pin-check:
+	@$(SYSTEM_PYTHON) tools/xpra_test_release.py --check-retention
 
 xpra-images:
 	@PODMAN='$(PODMAN)' $(SYSTEM_PYTHON) tools/prepare_xpra_images.py prepare

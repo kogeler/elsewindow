@@ -274,6 +274,8 @@ jobs:
         with:
           python-version: "3.14"
       - name: Run the packaged-product lifecycle matrix
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: make live-test SYSTEM_PYTHON=python
 
   # The only job the main ruleset requires: every new job joins this list.

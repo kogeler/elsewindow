@@ -38,7 +38,8 @@ application's source tree.
   images by immutable ID.
 - `XPRA_TEST_RELEASE` is the single pin of the `kogeler/xpra` standalone release
   used by `make xpra-images`, the live tests, and `make xpra-installer-test`;
-  `tools/xpra_test_release.py` reads it. It never changes the installer's
+  `tools/xpra_test_release.py` reads it, and the daily `make xpra-pin-check` fails
+  before the fork's retention deletes it. It never changes the installer's
   newest-release default for users. Move it only by the procedure in
   `doc/development.md#pinned-xpra-test-release`.
 - `tools/container_payload.py` owns every project container file transfer.

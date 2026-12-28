@@ -10,8 +10,8 @@ unit tests run it on fixture workflows. Rules:
 - no workflow uses pull_request_target, actions/github-script, a multi-line
   run block, a working-directory, or a parent path;
 - every run step is exactly one make invocation;
-- only a step that runs a GitHub adapter or the installer acceptance receives
-  the job token;
+- only a step that calls the GitHub API receives the job token: a GitHub
+  adapter or a target that resolves the Xpra fork's release;
 - a pull_request trigger has no paths or branches filter, because a filtered
   required check never reports; only a workflow that just writes pull-request
   metadata, which is never required, may filter;
@@ -36,7 +36,9 @@ USES = re.compile(r"^\s*(?:-\s+)?uses:\s*(\S+)")
 RUN = re.compile(r"^(\s*)(?:-\s+)?run:\s*(.*)$")
 MAKE_RUN = re.compile(r"make(?: [A-Za-z0-9._=/-]+)+")
 TOKEN = "GITHUB_TOKEN: ${{ github.token }}"
-TOKEN_RUN = re.compile(r"make (?:github-[a-z-]+|xpra-installer-test)(?: .*)?")
+TOKEN_RUN = re.compile(
+    r"make (?:github-[a-z-]+|xpra-installer-test|xpra-pin-check|live-test)(?: .*)?"
+)
 FILTER = re.compile(
     r"^ {4}(paths|paths-ignore|branches|branches-ignore):", re.MULTILINE
 )
@@ -129,7 +131,7 @@ def workflow_violations(name: str, content: str) -> list[str]:
             if command is None or TOKEN_RUN.fullmatch(command.group(1).strip()) is None:
                 found.append(
                     f"{name}: {job_name} gives the job token to a step that is not "
-                    "a GitHub adapter"
+                    "known to call the GitHub API"
                 )
     pull_request = trigger_block(content, "pull_request")
     metadata_only = "pull-requests: write" in content

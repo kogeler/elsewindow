@@ -26,6 +26,7 @@ follow a redirect with credentials, and refuse any repository other than
 | CI version | `make github-version-check` | `github_workflows.py version-gate` |
 | CI installer | `make xpra-installer-test` | `tests/xpra_installer_acceptance.py` |
 | CI live | `make live-test` | `tests/live_harness.py` |
+| Scheduled Xpra pin check | `make xpra-pin-check` | `tools/xpra_test_release.py` |
 | CI gate | `make github-ci-result` | `github_workflows.py ci-result` |
 | Release state | `make github-release-state` | `github_workflows.py release-state` |
 | GitHub release | `make github-release-publish` | `github_workflows.py release-publish` |
@@ -55,7 +56,9 @@ follow a redirect with credentials, and refuse any repository other than
   maintained-fork standalone release pinned in `XPRA_TEST_RELEASE` and the job-scoped
   read token for rate-isolated API access inside its disposable guests;
 - one release-backed SSH/Xpra lifecycle gate using the standalone
-  executable, over both transports, on a runner of each architecture.
+  executable, over both transports, on a runner of each architecture. It resolves
+  the same pinned release with the job token, because runners share the anonymous
+  API limit of their addresses.
 
 Each architecture job builds its executable natively; no cross-labeled
 or foreign-platform artifact is accepted. Their labels come from the public
@@ -97,6 +100,13 @@ strict audit daily against the default branch, so a new advisory is reported
 without waiting for a push. A red scheduled run or `main` audit means the
 findings need a dependency update before the next release.
 
+The same workflow checks that the fork still keeps the release pinned in
+`XPRA_TEST_RELEASE`. Once that release is deleted, the installer and live gates
+fail on every pull request, whatever it changes, so the check already fails when
+five newer releases exist. [Move the pin](../development.md#pinned-xpra-test-release)
+then; open Dependabot pull requests need `@dependabot rebase` afterwards if they
+failed.
+
 ### Required status checks
 
 The `main` ruleset requires one status check, `CI gate`, plus the ruleset's
@@ -122,7 +132,7 @@ Run `make validate-actions` after workflow changes. This locally checks syntax
 and pinned actions in a checksum-bound actionlint container. `make check` also
 runs [`workflow_policy.py`](../../.github/scripts/workflow_policy.py), which
 requires SHA-pinned actions, single make invocations as the only `run` steps,
-the job token only for GitHub adapter steps, unfiltered required triggers, and
+the job token only for steps that call the GitHub API, unfiltered required triggers, and
 a CI gate that always reports and needs every other job; its own tests use
 fixture workflows. The documentation audit validates generated routes, links,
 anchors, canonical URLs, sitemap forms, `robots.txt`, and `llms.txt`.

@@ -154,7 +154,8 @@ release can work for users while the gates still test the pinned one.
 The fork keeps its ten newest standalone releases and deletes older ones
 with their tags. Move the pin before the tenth newer release appears: once the
 pinned release is gone, every gate that needs it fails with `no canonical Xpra
-standalone fork release is named`.
+standalone fork release is named`. The daily `make xpra-pin-check` fails as soon
+as five newer releases exist.
 
 To move the pin:
 

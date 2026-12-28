@@ -71,6 +71,9 @@ All notable changes to Elsewindow are documented here.
   of PyInstaller.
 - `bin/elsewindow` in a checkout starts the executable that `make standalone`
   builds, and refuses a stale build.
+- Check daily that the fork still keeps the Xpra release pinned for the tests, and
+  resolve it with the job token in the live CI job. A deleted release used to
+  fail every pull request, including those of Dependabot.
 - `--diagnose` starts the installed Xpra once and reports its version.
 - Persistent services record a QUIC listener in record schema 2; services
   without one keep schema 1, which earlier releases can still resume.
