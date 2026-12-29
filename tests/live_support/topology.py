@@ -125,7 +125,7 @@ def verify_target_confinement(
         target,
         purpose="inspecting target process limit",
     )
-    if privileged != "false" or pids_limit != "512":
+    if privileged != "false" or pids_limit != "4096":
         raise LiveFailure("target confinement does not match the declared policy")
     published = run_process(
         [resources.podman, "port", target, f"{ssh_port}/tcp"],

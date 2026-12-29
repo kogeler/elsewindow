@@ -446,12 +446,14 @@ LIVE_CLIENT_CONFINE = --pull=never --userns=auto:size=2048 \
 	--mount=type=tmpfs,destination=/home/box,tmpfs-size=2147483648,tmpfs-mode=0700,chown=true \
 	--env=HOME=/home/box --env=LANG=C.UTF-8 --env=LC_ALL=C.UTF-8 \
 	--env=TZ=UTC --env=PATH=/usr/local/bin:/usr/bin:/bin
+# systemd grants one service 15% of these processes, and a persistent session is
+# one service: Xpra, its bus, the portals, the application and its icon loaders.
 LIVE_TARGET_CONFINE = --pull=never --userns=auto:size=2048 \
 	--cap-drop=ALL --cap-add=AUDIT_WRITE \
 	--cap-add=CHOWN --cap-add=DAC_OVERRIDE --cap-add=FOWNER --cap-add=KILL \
 	--cap-add=NET_ADMIN --cap-add=NET_BIND_SERVICE --cap-add=SETGID \
 	--cap-add=SETUID --cap-add=SETPCAP --cap-add=SYS_CHROOT --ipc=private --pid=private \
-	--uts=private --cgroupns=private --systemd=always --pids-limit=512 \
+	--uts=private --cgroupns=private --systemd=always --pids-limit=4096 \
 	--memory=1g --memory-swap=1g --log-driver=k8s-file \
 	--tmpfs=/tmp:rw,nosuid,nodev,size=512m,mode=1777
 
