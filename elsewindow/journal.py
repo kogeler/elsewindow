@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 import zlib
+from collections.abc import Sequence
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
@@ -38,9 +39,15 @@ JOURNAL_PATIENCE = 2.0
 JOURNAL_MINIMUM_WAIT = 0.1
 # A send that took longer than this had to wait for journald.
 JOURNAL_PROMPT = 0.01
-# The one place of the standalone Xpra executable on both hosts. An SSH command
-# does not get this directory on PATH, so it is never looked up there.
-XPRA_LOCATION = "~/.local/bin/xpra"
+# Where the standalone Xpra is on either host, unless an option names another
+# directory. An SSH command does not get this directory on PATH, so it is never
+# looked up there.
+XPRA_DIRECTORY = "~/.local/bin"
+XPRA_NAME = "xpra"
+XPRA_LOCATION = f"{XPRA_DIRECTORY}/{XPRA_NAME}"
+# The remote shell and Xpra's own SSH command expand the location without quotes.
+XPRA_DIRECTORY_PATTERN = re.compile(r"~?(?:/[A-Za-z0-9._+@-]+)+")
+MAX_XPRA_DIRECTORY = 1024
 # Not a status of Xpra or of a shell, whose 127 names a missing interpreter.
 XPRA_MISSING = 76
 # A stopping Xpra waits this long for the application and its desktop helpers.
@@ -85,20 +92,52 @@ def terminal_lines(label: str, data: bytes) -> list[str]:
     ]
 
 
-def xpra_executable() -> Path:
-    """Return this account's Xpra, or fail when it is not an executable file."""
-    path = Path(os.path.expanduser(XPRA_LOCATION))
-    if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
-        raise FileNotFoundError(f"Xpra is not installed at {XPRA_LOCATION}")
+def xpra_directory(value: str) -> str:
+    """Validate a directory that either host resolves in its own account."""
+    value = value.rstrip("/")
+    if (
+        len(value) > MAX_XPRA_DIRECTORY
+        or XPRA_DIRECTORY_PATTERN.fullmatch(value) is None
+        or {".", ".."} & set(value.split("/"))
+    ):
+        raise ValueError(
+            "must be an absolute path or start with ~/, without spaces, special "
+            "characters or .. components"
+        )
+    return value
+
+
+def xpra_path(location: str) -> Path:
+    """Resolve one location of Xpra in the account of this host."""
+    path = Path(os.path.expanduser(location))
+    if not path.is_absolute() or path.name != XPRA_NAME:
+        raise FileNotFoundError(f"{location} is not a location of Xpra")
     return path
 
 
+def xpra_executable(location: str = XPRA_LOCATION) -> Path:
+    """Return this account's Xpra, or fail when it is not an executable file."""
+    path = xpra_path(location)
+    if not path.is_file() or not os.access(path, os.X_OK):
+        raise FileNotFoundError(f"Xpra is not installed at {location}")
+    return path
+
+
+def xpra_index(argv: Sequence[str]) -> int | None:
+    """Find the location of Xpra behind an optional ``env NAME=VALUE`` prefix."""
+    for index, item in enumerate(argv):
+        if index == 0 and item == "env" or index and argv[0] == "env" and "=" in item:
+            continue
+        return index if item.endswith(f"/{XPRA_NAME}") else None
+    return None
+
+
 def xpra_command(argv: list[str]) -> list[str]:
-    """Replace the location placeholder of one Xpra command on its own host."""
-    if XPRA_LOCATION not in argv:
+    """Resolve the location of Xpra in one command on its own host."""
+    index = xpra_index(argv)
+    if index is None:
         return argv
-    executable = str(xpra_executable())
-    return [executable if item == XPRA_LOCATION else item for item in argv]
+    return [*argv[:index], str(xpra_executable(argv[index])), *argv[index + 1 :]]
 
 
 def xpra_environment(level: str) -> dict[str, str]:

@@ -3,7 +3,8 @@
 ## Requirements
 
 - Linux with OpenSSH and `false` locally;
-- the maintained fork's Xpra at `~/.local/bin/xpra` on both hosts;
+- Debian 13 or Ubuntu 26.04 on both hosts, amd64 or arm64, for which the
+  maintained fork builds Xpra; the two hosts may differ;
 - a system Python 3 on both hosts: it runs Elsewindow's supervisor on the remote
   host and its notification, portal and graphics checks on both;
 - a local graphical session and a remote Linux account capable of running the
@@ -16,32 +17,29 @@ published [`ssh-wrapper`](https://pypi.org/project/ssh-wrapper/) wheel pinned in
 Notifications, portal dialogs, native journal recording, GPU acceleration, and
 persistence have [additional prerequisites](cli.md#optional-desktop-features).
 Elsewindow warns with the relevant host and package names when optional support
-is unavailable and continues with the affected feature disabled. It never
-installs system packages during startup.
+is unavailable and continues with the affected feature disabled.
 
-## Install Xpra
+## Xpra
 
-Run the reviewed [`install_xpra_release.py`](../tools/install_xpra_release.py)
-helper on both hosts, as the account that uses Xpra.
+There is nothing to install by hand. The first session finds out what each host
+lacks and provides it:
+
+1. It names the missing system packages of a host and asks whether to install
+   them with APT, which uses `sudo` on that host. Start it from a terminal, so that
+   it can ask. Without `sudo`, or if you decline, it ends with the complete
+   `apt-get install` command for the administrator.
+2. Each host downloads the newest standalone Xpra of the maintained fork for its
+   own system, about 80 MB, and puts it at `~/.local/bin/xpra`. The remote host
+   needs access to `github.com` for this.
+
+Later sessions change nothing while both hosts have the same release.
+[Xpra on both hosts](cli.md#xpra-on-both-hosts) describes updates, a certain
+release, other directories, and what happens to running sessions.
+
 Generic upstream packages are not a supported substitute. See [why the
-maintained fork is required](xpra.md#why-the-maintained-xpra-fork-is-required)
-and which upstream fixes were accepted, issue-driven, or retained only in the
-fork.
-
-On Debian 13 or Ubuntu 26.04, amd64 or arm64, review the helper before use. The streamed
-route is pending until the first reviewed `main` push:
-
-```bash
-( set -o pipefail; curl --proto '=https' --tlsv1.2 -fsSL 'https://raw.githubusercontent.com/kogeler/elsewindow/main/tools/install_xpra_release.py' | /usr/bin/python3 - )
-```
-
-Do not run the pipeline under `sudo`. The helper confirms the exact installed
-Xpra through `/dev/tty`, verifies the complete release, and invokes
-`/usr/bin/sudo` itself only for APT, which installs the native libraries. The
-executable goes to `~/.local/bin/xpra` of the calling account; Elsewindow looks
-only there, on both hosts, whatever `PATH` says. To install a specific canonical
-release instead of the newest, append `--release NAME` (its version or exact
-tag) after `/usr/bin/python3 -`. Run the helper again to update.
+maintained fork is required](xpra.md#why-the-maintained-xpra-fork-is-required).
+Packages of an earlier Xpra may stay installed: Elsewindow neither uses nor
+changes them.
 
 The first start of each release unpacks about 270 MB into `~/.cache/xpra/`. A
 running session keeps its version; a later start removes one that nobody has
@@ -49,11 +47,6 @@ started for three days.
 If the home directory is mounted `noexec`, set `SCIE_BASE` to another directory
 in the account's environment, on the remote host also for its SSH commands. The
 standalone Elsewindow honours the same variable, and both can share the directory.
-
-Earlier Elsewindow releases used Xpra system packages and a local Python
-environment. The helper offers to purge the packages; exit applications of
-persistent sessions first, because they still run on them. The old environment in
-`~/.local/share/elsewindow/` is no longer used and can be deleted.
 
 ## Install The Python Command
 
@@ -89,7 +82,7 @@ GitHub Releases provide `elsewindow-linux-amd64` and `elsewindow-linux-arm64`;
 `dpkg --print-architecture` names yours. Verify the file against the
 release's `SHA256SUMS.txt` and set mode `0755`. The executable bundles Python,
 Elsewindow, `ssh-wrapper`, and both YAML resources; it still requires system
-OpenSSH, `false`, the maintained Xpra, a graphical session, and GPU/VA-API
+OpenSSH, `false`, a graphical session, and GPU/VA-API
 support where selected. The Xpra builds for arm64 have no hardware video:
 an H.264 request falls back to the RGB profile there, with a warning. The two
 hosts may have different architectures.

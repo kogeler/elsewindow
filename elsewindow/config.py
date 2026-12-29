@@ -16,7 +16,15 @@ from ssh_wrapper.errors import SSHError
 
 from . import live_config, quic
 from .desktop import validate_application_environment
-from .journal import DEFAULT_LOG_LEVEL, LOG_LEVELS, xpra_executable
+from .journal import (
+    DEFAULT_LOG_LEVEL,
+    LOG_LEVELS,
+    XPRA_DIRECTORY,
+    XPRA_NAME,
+    xpra_directory,
+    xpra_path,
+)
+from .xpra_release import LATEST, release_version
 
 DEFAULT_CONNECT_TIMEOUT = 120.0
 DEFAULT_READY_TIMEOUT = 45.0
@@ -46,13 +54,9 @@ def _bounded_float(name: str, value: float, minimum: float = MIN_TIMEOUT) -> flo
     return value
 
 
-def _local_xpra() -> Path:
-    try:
-        return xpra_executable()
-    except FileNotFoundError as error:
-        raise SSHError(
-            "xpra_missing", f"{error}; run the Elsewindow Xpra installer"
-        ) from error
+def parse_upgrade(value: str) -> str:
+    """Accept the newest release or the version of one release."""
+    return value if value == LATEST else release_version(value)
 
 
 def _application_environment(entries: list[str] | None) -> tuple[tuple[str, str], ...]:
@@ -93,6 +97,9 @@ class XpraConfig:
     ssh_path: Path
     false_path: Path
     xpra_path: Path
+    client_xpra_directory: str = XPRA_DIRECTORY
+    server_xpra_directory: str = XPRA_DIRECTORY
+    xpra_upgrade: str | None = None
     log_level: str = DEFAULT_LOG_LEVEL
     persistent: bool = False
     application_environment: tuple[tuple[str, str], ...] = ()
@@ -186,6 +193,15 @@ class XpraConfig:
                 "invalid_configuration",
                 error.message if isinstance(error, SSHError) else str(error),
             ) from error
+        try:
+            client_xpra = xpra_directory(args.client_xpra_dir)
+            server_xpra = xpra_directory(args.server_xpra_dir)
+            xpra_upgrade = (
+                None if args.xpra_upgrade is None else parse_upgrade(args.xpra_upgrade)
+            )
+            local_executable = xpra_path(f"{client_xpra}/{XPRA_NAME}")
+        except (ValueError, OSError) as error:
+            raise SSHError("invalid_configuration", f"Xpra: {error}") from error
         heartbeat_interval = _bounded_float(
             "heartbeat interval", args.heartbeat_interval
         )
@@ -210,7 +226,10 @@ class XpraConfig:
             grace_timeout=_bounded_float("cleanup grace", args.cleanup_grace),
             ssh_path=resolve_program("ssh"),
             false_path=resolve_program("false"),
-            xpra_path=_local_xpra(),
+            xpra_path=local_executable,
+            client_xpra_directory=client_xpra,
+            server_xpra_directory=server_xpra,
+            xpra_upgrade=xpra_upgrade,
             log_level=args.log_level,
             persistent=args.persistent,
             application_environment=application_environment,
@@ -219,6 +238,11 @@ class XpraConfig:
             quic_binds=quic_binds,
             quic_host=quic_host,
         )
+
+    @property
+    def server_xpra(self) -> str:
+        """Return the location that the remote account resolves itself."""
+        return f"{self.server_xpra_directory}/{XPRA_NAME}"
 
     @property
     def authority_uri(self) -> str:

@@ -1,0 +1,31 @@
+# One bare Debian or Ubuntu host for the provisioning acceptance: an SSH server and
+# client, sudo and a user manager, but no Xpra and none of its libraries on purpose.
+# The live target owns the account, SSH and PAM setup that both tests share.
+
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+
+COPY containers/live-target/install-base.sh /usr/local/sbin/install-live-target
+RUN /bin/bash /usr/local/sbin/install-live-target \
+    && rm -f /usr/local/sbin/install-live-target
+
+COPY containers/live-target/sshd.conf /etc/ssh/sshd_config.d/99-elsewindow-e2e.conf
+COPY --chmod=0755 containers/live-target/entrypoint.sh /usr/local/sbin/elsewindow-e2e-entrypoint
+COPY containers/live-target/sshd.service /etc/systemd/system/elsewindow-sshd.service
+
+# Xvfb is only the display of the client; it replaces the operator's desktop.
+RUN chmod 0644 /etc/ssh/sshd_config.d/99-elsewindow-e2e.conf \
+    && systemctl enable elsewindow-sshd.service \
+    && systemctl mask sshd-unix-local.socket \
+    && export DEBIAN_FRONTEND=noninteractive \
+    && apt-get update \
+    && apt-get install --yes --no-install-recommends openssh-client python3 xvfb \
+    && rm -rf /var/lib/apt/lists/* \
+    && printf '%s\n' 'xpra-test ALL=(ALL:ALL) NOPASSWD: ALL' \
+        > /etc/sudoers.d/xpra-test \
+    && chmod 0440 /etc/sudoers.d/xpra-test \
+    && printf '%s\n' 'APT::Sandbox::User "root";' \
+        > /etc/apt/apt.conf.d/99-rootless-container-sandbox
+
+EXPOSE 22
+ENTRYPOINT ["/usr/local/sbin/elsewindow-e2e-entrypoint"]

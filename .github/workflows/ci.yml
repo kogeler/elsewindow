@@ -230,8 +230,8 @@ jobs:
         with:
           category: /language:${{ matrix.language }}
 
-  installer:
-    name: Debian 13 and Ubuntu 26.04 installer acceptance (${{ matrix.architecture }})
+  provision:
+    name: Debian 13 and Ubuntu 26.04 Xpra provisioning (${{ matrix.architecture }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -247,10 +247,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Run both disposable installer guests
+      - name: Set up CPython 3.14
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Let Elsewindow provide Xpra on two bare hosts
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: make xpra-installer-test
+        run: make xpra-provision-test SYSTEM_PYTHON=python
 
   live:
     name: Release-backed SSH lifecycle (${{ matrix.architecture }})
@@ -305,7 +309,7 @@ jobs:
       - audit
       - version
       - codeql
-      - installer
+      - provision
       - live
     runs-on: ubuntu-26.04
     timeout-minutes: 5

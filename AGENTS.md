@@ -20,6 +20,9 @@ application's source tree.
   `quic.py` owns the opt-in QUIC data plane shared by both hosts: listener
   policy, TLS material, the one-time secret and the remote listener checks.
   `desktop.py` owns optional desktop prerequisites and foreground portal helpers.
+  `provision.py`, `xpra_release.py` and `xpra_host.py` put one release of the
+  fork's Xpra on both hosts; `xpra_host.py` runs on either of them, imports only the
+  standard library, and owns the APT package lists.
 - `bin/elsewindow` is the repository launcher. It starts only the standalone
   executable that `make standalone` built from the current sources and refuses a
   missing or stale one. `python -m elsewindow` and the installed console command
@@ -32,22 +35,20 @@ application's source tree.
 - `tools/machine.py` selects the shared machine/user namespace for all
   Make venvs beneath `.venvs/`. They serve development only. Keep its bootstrap standard-library-only, fail closed on
   invalid OS identity, and never reuse or remove another machine's environments.
-- `tools/install_xpra_release.py` installs the fork's verified standalone Xpra
-  for the calling account on amd64 and arm64 Debian 13 and Ubuntu 26.04.
 - `tools/prepare_xpra_images.py` prepares release-backed client and target
   images by immutable ID.
 - `XPRA_TEST_RELEASE` is the single pin of the `kogeler/xpra` standalone release
-  used by `make xpra-images`, the live tests, and `make xpra-installer-test`;
+  used by `make xpra-images`, the live tests, and `make xpra-provision-test`;
   `tools/xpra_test_release.py` reads it, and the daily `make xpra-pin-check` fails
-  before the fork's retention deletes it. It never changes the installer's
+  before the fork's retention deletes it. It never changes the
   newest-release default for users. Move it only by the procedure in
   `doc/development.md#pinned-xpra-test-release`.
 - `tools/container_payload.py` owns every project container file transfer.
 - `tools/project_tree.py` enumerates maintained current-tree files without Git
   metadata and is the sole container-context inventory authority.
 - `containers/` contains only Elsewindow's client, target, governance, and
-  installer images.
-- `tests/` contains unit, policy, package, installer, and the single automatic
+  bare provisioning-host images.
+- `tests/` contains unit, policy, package, provisioning, and the single automatic
   ephemeral-key live topology.
 - `.github/workflows/` contains active root-native CI, documentation, PR
   metadata, scheduled audit, and release automation.
@@ -102,9 +103,9 @@ alias. A variable that Elsewindow sets for its own processes never uses an
 alias name. One exception keeps two hosts apart: an explicit `--ssh-alias` or
 `--host` drops the aliases of every option that describes the remote host.
 `elsewindow/cli.py` `parse_arguments` is the only reader of aliases. Add a
-flag, its alias, its default, and its `doc/cli.md` entry in one change. The
-standalone Xpra installer takes command-line flags only and has no environment
-aliases.
+flag, its alias, its default, and its `doc/cli.md` entry in one change. The only
+other environment input is the standard `GITHUB_TOKEN`, which goes to the GitHub API
+alone.
 
 ## Required runtime contracts
 
@@ -134,8 +135,7 @@ aliases.
   store. Disable service activation and unrelated portal methods, including
   OpenURI; never adopt a host document portal or mount a document filesystem.
 - Missing optional prerequisites produce host-specific package/setup warnings
-  and disable only the affected feature for this session; startup never installs
-  packages. Journald and log observers must not own application lifetime.
+  and disable only the affected feature for this session. Journald and log observers must not own application lifetime.
   Essential SSH, ownership, interpreter and Xpra compatibility failures remain
   fatal. Missing persistence prerequisites may select ordinary lifetime only
   without recorded persistent state, with an explicit disconnect-cleanup warning.
@@ -161,12 +161,17 @@ aliases.
 - Do not duplicate YAML option or numeric values in Python or tests. Route all
   applicable Xpra version, information, and detach commands through the shared
   YAML command assembler.
-- Keep installation separate from startup. Launchers never modify system
-  packages, download, or build anything.
-- Run Xpra only as the fork's standalone executable at exactly
-  `~/.local/bin/xpra` of the local and of the remote account. Never search `PATH`
-  for it, fall back to a system Xpra, or build a Python environment for it. The
-  remote helper resolves the location in its own account. Import nothing from
+- Provide Xpra only at the start of a session, through `provision.py`: equal releases
+  on both hosts stay untouched without any request; otherwise both get the newest
+  release or the one that `--xpra-upgrade` names. Each host downloads and verifies its own
+  build, and no file is replaced before both hosts are ready. Launchers never build
+  anything, and Elsewindow never updates itself.
+- Before the remote Xpra is replaced, stop exactly the account's verified persistent
+  services that run from it, and name their applications.
+- Run Xpra only as the fork's standalone executable, `xpra` in `~/.local/bin` or in
+  the directory of `--client-xpra-dir` and `--server-xpra-dir`. Never search `PATH`
+  for it, fall back to, change or remove a system Xpra, or build a Python environment for
+  it. The remote helper resolves the location in its own account. Import nothing from
   the executable's Python. Never pass `PYTHONHOME` or `PYTHONPATH` to an Xpra
   process that Elsewindow starts, or the launcher's own `SCIE`, `SCIE_ARGV0` and
   `SCIE_BOOT` of Elsewindow's executable to any child. OpenSSH keeps the
@@ -180,25 +185,25 @@ aliases.
   project tests public commands, package provenance, profile assembly, and its
   SSH-owned lifecycle without internal Xpra probes or patch identifiers.
 
-## Installer and container contracts
+## Provisioning and container contracts
 
-- The Xpra installer rejects unsupported operating systems, releases, and
-  architectures before network access. An existing Xpra package inventory or
-  executable requires an exact interactive `y` or `yes`, read from `/dev/tty` when
-  available and otherwise only from standard input that is a terminal.
-- The installer runs as the account that uses Xpra, refuses to run under `sudo`,
-  and calls `/usr/bin/sudo` itself only for APT. It verifies the executable
-  against the GitHub digest, `SHA256SUMS`, and the identity in the build manifest,
-  stages it beside its destination, rechecks the
-  confirmed inventory immediately before the first change, purges only the
-  confirmed Xpra packages, and replaces the executable atomically.
-- `REQUIRED_APT_PACKAGES` is one symmetric list for both roles, distributions
-  and architectures: what the fork's `standalone.md` requires, its optional packages
-  for features Elsewindow uses, the user manager of persistent sessions, and the
-  desktop helpers' packages. Compare it
-  with that document at every pin move. Refuse an APT plan that removes any other
-  package. Never use `dpkg -i`, `autoremove`, or an added APT source.
-- amd64 and arm64 are equal targets: build, installer acceptance and the live
+- Elsewindow provides Xpra on Debian 13 and Ubuntu 26.04, amd64 and arm64. It refuses
+  another system before network access, unless both hosts already have equal builds.
+- The release of a file is the build name in the launcher manifest at its end. Equal
+  systems must also have equal SHA-256 digests. Anything else in the place of Xpra is
+  replaced, never executed.
+- The client alone resolves the release; a host gets the exact address, size and digest
+  of one file. The staged file lies beside its destination and is renamed over it.
+- APT is the only command that runs as root. It needs an interactive `y` or `yes` from
+  the controlling terminal, calls `/usr/bin/sudo`, installs only names of our own list,
+  and uses `--no-remove`. Without `sudo`, a terminal or consent, missing required packages
+  end the session with the complete command. Never use `dpkg -i`, `autoremove`, or an
+  added APT source.
+- The package lists of `elsewindow/xpra_host.py` hold what the fork's `standalone.md`
+  requires for a role, its optional packages for features Elsewindow uses, the user
+  manager of persistent sessions, and the desktop helpers' packages. Compare them
+  with that document at every pin move.
+- amd64 and arm64 are equal targets: build, provisioning acceptance and the live
   matrix run natively on each in CI. The fork's arm64 builds have no hardware
   video, so `HARDWARE_VIDEO_PACKAGES` is empty there and an H.264 request falls
   back to RGB without driver advice. Base images are pinned by the digest of
@@ -227,10 +232,12 @@ aliases.
   as a lightweight probe derived from the pinned upstream source, and name
   that version and those code paths in the probe, instead of shipping the
   application into an image.
-- Installer acceptance and image preparation resolve exactly the release
+- Provisioning acceptance and image preparation resolve exactly the release
   pinned in `XPRA_TEST_RELEASE` during each run. Never hard-code a release
-  elsewhere, and never require any other release as a gate input. Advance the
-  pin only after the candidate passes the complete live matrix and installer
+  elsewhere, and never require any other release as a gate input.
+  Provisioning acceptance also installs the newest one, but never judges its
+  sessions. Advance the
+  pin only after the candidate passes the complete live matrix and provisioning
   acceptance.
 
 ## Change and validation workflow
@@ -345,8 +352,8 @@ make live-test
 `make check` includes `make lock-check`, which proves `uv.lock` current
 without rewriting it. `make ci` adds the vulnerability audit and CPython 3.13
 compatibility from the same lock. Run
-`make standalone` before the repository launcher. Run destructive installer
-acceptance only through `make xpra-installer-test`; it uses disposable
+`make standalone` before the repository launcher. Run provisioning
+acceptance only through `make xpra-provision-test`; it uses disposable
 containers and never changes host package inventory.
 
 After changing a dependency in `pyproject.toml`, run `make lock` and review

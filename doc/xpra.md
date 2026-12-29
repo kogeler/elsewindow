@@ -30,16 +30,17 @@ same behavior.
 
 ## Requirements
 
-Both hosts need OpenSSH, `false`, a system Python 3, the maintained fork's
-standalone Xpra at `~/.local/bin/xpra`, and an accessible systemd journal.
+Both hosts need Debian 13 or Ubuntu 26.04, OpenSSH, `false`, a system Python 3, and
+an accessible systemd journal. Elsewindow puts the maintained fork's standalone Xpra
+[on both hosts](cli.md#xpra-on-both-hosts) itself.
 The Xpra executable contains its own Python and every Python package, including
 PyOpenGL with its accelerator and aioquic; it uses GTK, codecs, GL, VA-API and
 the other native libraries of the system. Elsewindow's own notification bus and
 portal helpers run on the system Python and need the distribution's
 `dbus-daemon`, `python3-dbus` and `python3-gi`. The optional
-[QUIC transport](cli.md#data-transport) needs `openssl` 3.4 or newer on the remote host. The
-project installer installs all of these explicitly. The local side needs
-a working graphical session. The `h264` profile
+[QUIC transport](cli.md#data-transport) needs `openssl` 3.4 or newer on the remote host.
+A session offers to install [missing packages](cli.md#system-packages). The local
+side needs a working graphical session. The `h264` profile
 additionally requires amd64, a usable DRM render node and a hardware-specific
 VA-API driver on both systems.
 
@@ -51,12 +52,6 @@ the public check's `error` or `message` field when available. A failed check can
 indicate an Xpra regression even when OpenGL and the driver are installed;
 the maintained fork owns fixes to the check itself. RGB fallback can increase
 bandwidth use and reduce responsiveness.
-
-This repository consumes the checksum-bound standalone releases of
-`kogeler/xpra`. `tools/install_xpra_release.py` can install the newest owned
-release, or a named one with `--release NAME`, on Debian 13 or Ubuntu
-26.04, amd64 or arm64; see [Development](development.md#standalone-system-installer). The
-launcher itself never installs or changes packages.
 
 ## Usage
 
@@ -225,7 +220,7 @@ the next connection subscribes to new records without replaying history.
 Journald must be available on both hosts before startup. Delivery failures
 during a session are reported without changing application lifetime. Journal
 access, rate limits, retention and persistence across reboot remain host policy;
-Elsewindow does not change them or install packages. Individual records and
+Elsewindow does not change them. Individual records and
 partial lines are bounded. Unstructured stdout defaults to info and stderr to
 warning; traceback continuations inherit the preceding Xpra severity.
 
@@ -238,8 +233,9 @@ consent, and lifetime limits.
 
 One invocation:
 
-1. validates authority, timeouts, application argv, and local Xpra options;
-2. opens one deliberate foreground OpenSSH ControlMaster;
+1. validates authority, timeouts, directories, and application argv;
+2. opens one deliberate foreground OpenSSH ControlMaster, makes sure that both hosts
+   have [the same Xpra](cli.md#xpra-on-both-hosts), and validates its local options;
 3. validates the remote public `seamless` command and required options through
    that master's mux socket;
 4. starts a foreground Wayland Xpra server in one heartbeat-supervised remote
@@ -265,7 +261,8 @@ group and removes its sockets and private runtime state. It never searches by
 executable name or modifies an unrelated Xpra session.
 
 In persistent mode, those local disconnect paths leave the remote service
-alone. Only the foreground application's exit ends the normal remote lifetime.
+alone. Only the foreground application's exit ends the normal remote lifetime, and so does
+[replacing the remote Xpra](cli.md#releases-and-updates).
 See [timeouts and intervals](cli.md#timeouts-and-intervals) for the timing
 controls that apply to each mode.
 
@@ -278,6 +275,16 @@ boundary. Use an application option that creates a fresh foreground instance.
 Stable failures include `missing_dependency`, `xpra_missing`, `connection_start_failed`,
 `connection_lost`, `xpra_probe_timeout`, `xpra_ready_timeout`,
 `xpra_identity_mismatch`, `xpra_client_failed`, and `xpra_server_exited`.
+
+Providing [Xpra on both hosts](cli.md#xpra-on-both-hosts) adds:
+
+| Code | Meaning |
+|---|---|
+| `xpra_packages_missing` | A host lacks required system packages and they were not installed; the message holds the command. |
+| `xpra_unsupported_system` | A host has no usable Xpra, and the fork has no build for its system. |
+| `xpra_release_unavailable` | GitHub cannot be reached, or the release does not exist or is not canonical. |
+| `xpra_setup_failed` | A host could not download, verify, or replace its Xpra; the message names the host and the reason. |
+| `persistent_stop_failed` | A persistent session on the Xpra to replace could not be stopped; nothing was replaced. |
 
 The [QUIC transport](cli.md#quic-listener) adds:
 
@@ -309,9 +316,7 @@ distribution builds, and prepares matching Ubuntu 26.04 target and Debian 13
 client images. They hold the release's executable and its native libraries, and
 no Xpra system package. Build inputs and connection
 material are streamed through validated archives; no host path is bind-mounted
-and `podman cp` is not used. Consumers execute the images by immutable image ID
-and can require the same release ID, commit, version, and asset
-provenance on both sides.
+and `podman cp` is not used. Consumers execute the images by immutable image ID.
 
 `make live-test` first builds the standalone Elsewindow. Its client
 payload excludes the source package, installs that one executable into the

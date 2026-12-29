@@ -11,7 +11,7 @@ import pytest
 
 from elsewindow import cli
 from elsewindow.config import DEFAULT_NETWORK_PROFILE, SUPPORTED_NETWORK_PROFILES
-from tests.session_fixtures import install_programs
+from tests.session_fixtures import install_programs, supported_host, write_build
 from tools.runtime_dependency import runtime_version
 
 
@@ -53,6 +53,7 @@ def test_optional_diagnostics_warn_without_failing(
     import subprocess
 
     install_programs(tmp_path, monkeypatch)
+    supported_host(monkeypatch)
     monkeypatch.setattr(
         cli.subprocess,
         "run",
@@ -81,12 +82,32 @@ def test_diagnose_fails_when_xpra_does_not_report_a_version(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     xpra = install_programs(tmp_path, monkeypatch)
-    xpra.write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
+    supported_host(monkeypatch)
+    write_build(xpra, script=script)
     assert cli.main(["--diagnose"]) == 1
     assert "xpra_failed" in capsys.readouterr().err
-    xpra.write_text("#!/bin/sh\necho xpra v9.9\n", encoding="utf-8")
-    assert cli._diagnose_xpra() is True
-    assert "xpra-version: xpra v9.9" in capsys.readouterr().out
+    write_build(xpra, script="echo xpra v9.9")
+    assert cli._diagnose_xpra("~/.local/bin") is True
+    output = capsys.readouterr().out
+    assert "xpra-release: 8.0-r1-1" in output
+    assert "xpra-version: xpra v9.9" in output
+
+
+def test_diagnose_names_missing_packages_and_changes_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    xpra = install_programs(tmp_path, monkeypatch)
+    supported_host(monkeypatch)
+    xpra.unlink()
+    # The next session installs Xpra, so its absence is no failure.
+    assert cli._diagnose_xpra("~/.local/bin") is True
+    assert "the next session installs it" in capsys.readouterr().out
+    supported_host(monkeypatch, missing=("libgl1",))
+    assert cli._diagnose_xpra("~/.local/bin") is False
+    assert "libgl1" in capsys.readouterr().err
+    assert not xpra.exists()
 
 
 def test_diagnose_reports_versions_resources_and_missing_commands(
@@ -96,6 +117,7 @@ def test_diagnose_reports_versions_resources_and_missing_commands(
 ) -> None:
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
+    supported_host(monkeypatch)
 
     assert cli.main(["--diagnose"]) == 1
 
@@ -107,10 +129,6 @@ def test_diagnose_reports_versions_resources_and_missing_commands(
     assert captured.err.splitlines() == [
         "elsewindow: missing_dependency: required command not found on PATH: ssh",
         "elsewindow: missing_dependency: required command not found on PATH: false",
-        (
-            "elsewindow: missing_dependency: Xpra is not installed at "
-            "~/.local/bin/xpra; run the Elsewindow Xpra installer"
-        ),
     ]
 
 

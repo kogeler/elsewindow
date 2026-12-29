@@ -37,10 +37,14 @@ PACKAGE_FILES = {
     "log_transport.py",
     "persistent.py",
     "profiles.yml",
+    "provision.py",
     "py.typed",
     "quic.py",
     "session.py",
     "session_bus.py",
+    "terminal.py",
+    "xpra_host.py",
+    "xpra_release.py",
 }
 STANDALONE_PREFIX = "elsewindow-linux-"
 PROJECT_URLS = {

@@ -247,7 +247,7 @@ def test_diagnosis_ignores_aliased_session_inputs_but_refuses_their_flags(
 ) -> None:
     runs: list[None] = []
 
-    def diagnose() -> int:
+    def diagnose(_directory: str) -> int:
         runs.append(None)
         return 0
 
@@ -258,11 +258,19 @@ def test_diagnosis_ignores_aliased_session_inputs_but_refuses_their_flags(
         ("ELSEWINDOW_PORT", "not-a-port"),
         ("ELSEWINDOW_ENV", "BAD NAME"),
         ("ELSEWINDOW_QUIC_HOST", "user@host"),
+        ("ELSEWINDOW_SERVER_XPRA_DIR", "relative"),
+        ("ELSEWINDOW_XPRA_UPGRADE", "newest"),
     ):
         monkeypatch.setenv(name, value)
     assert cli.main(["--diagnose"]) == 0
     assert len(runs) == 1
-    for flag in ("--port=22", "--env=LANG", "--host=direct.example"):
+    for flag in (
+        "--port=22",
+        "--env=LANG",
+        "--host=direct.example",
+        "--server-xpra-dir=/opt/xpra",
+        "--xpra-upgrade",
+    ):
         with pytest.raises(SystemExit) as raised:
             cli.main(["--diagnose", flag])
         assert raised.value.code == 2

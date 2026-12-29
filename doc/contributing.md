@@ -13,10 +13,10 @@ make check
 Packaging changes also require `make package reproducibility smoke`.
 Documentation changes require `make docs-audit`. Workflow changes require
 `make validate-actions`. Lifecycle or image changes require
-`make live-preflight` and `make live-test`; installer changes require `make
-xpra-installer-test`.
+`make live-preflight` and `make live-test`; changes to the
+provisioning of Xpra require `make xpra-provision-test`.
 
-Changes to package installation or image preparation also require the relevant
+Changes to its package lists or to image preparation also require the relevant
 container acceptance target from [Development](development.md). Changes to
 Xpra arguments require a fresh comparison with both canonical fork YAML files
 and tests of the complete assembled argv.

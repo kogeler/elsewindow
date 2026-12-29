@@ -17,7 +17,7 @@ where applicable, bounded resources, and no host filesystem channel. The
 governance and live ranges use 2,048 IDs. The target image assigns OpenSSH's
 privilege-separation account to its dedicated low-ID `_ssh` group, so the
 range covers the highest consumed application UID/GID without allocating the
-host's complete subordinate-ID pool. Installer guests use 4,096 IDs.
+host's complete subordinate-ID pool. Provisioning hosts use 4,096 IDs.
 
 `make test-network-block` proves the offline governance boundary, while
 `make confinement-test` verifies effective UID, capabilities, NoNewPrivs,

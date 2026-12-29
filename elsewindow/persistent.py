@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import shlex
 from collections.abc import Awaitable, Callable
 from importlib.resources import files
@@ -18,6 +17,7 @@ from ssh_wrapper.errors import SSHError
 from . import _persistent_agent as agent
 from . import quic
 from .journal import DEFAULT_LOG_LEVEL, PRIORITIES, Journal, remote_source
+from .terminal import confirm
 
 MuxCommand = Callable[[str, float], Awaitable[tuple[int, bytes, bytes]]]
 InteractiveCommand = Callable[[str], Awaitable[None]]
@@ -34,6 +34,7 @@ ERRORS = {
     "persistent_environment_mismatch": "the existing session uses different application environment values; reconnect with its original --env values or exit the application first",
     "journal_unavailable": "the remote system journal is unavailable",
     "persistent_busy": "the persistent service is still starting or stopping; retry shortly",
+    "persistent_stop_failed": "could not stop the persistent sessions that use the Xpra to replace; exit their applications first",
     "persistent_start_failed": "could not start the persistent user service; retry to inspect its state",
     "invalid_application": "the remote application is not a valid executable or its arguments exceed the limits",
     "invalid_application_environment": "the application environment has invalid or reserved names, invalid values, or exceeds the limits",
@@ -68,48 +69,16 @@ def _valid_listener(result: dict[str, Any]) -> bool:
     )
 
 
-def open_terminal() -> int:
-    try:
-        return os.open("/dev/tty", os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
-    except OSError as error:
+async def confirm_linger() -> None:
+    """Require explicit terminal consent."""
+    answer = await confirm(LINGER_PROMPT)
+    if answer is None:
         raise SSHError(
             "persistent_linger_consent_required",
             "remote linger is disabled; run --persistent from a terminal to approve enabling it, or ask the remote administrator",
-        ) from error
-
-
-async def confirm_linger() -> None:
-    """Read explicit terminal consent without blocking cancellation or stdin."""
-    descriptor = open_terminal()
-    loop = asyncio.get_running_loop()
-    answer: asyncio.Future[bytes] = loop.create_future()
-    pending = bytearray()
-
-    def readable() -> None:
-        try:
-            chunk = os.read(descriptor, 128)
-        except BlockingIOError:
-            return
-        except OSError:
-            chunk = b""
-        pending.extend(chunk)
-        if not chunk or b"\n" in pending or len(pending) >= 128:
-            loop.remove_reader(descriptor)
-            if not answer.done():
-                answer.set_result(bytes(pending))
-
-    try:
-        os.write(descriptor, LINGER_PROMPT.encode())
-        loop.add_reader(descriptor, readable)
-        response = (await answer).strip()
-        if response not in {b"y", b"yes"}:
-            raise SSHError(
-                "persistent_linger_declined",
-                "remote linger was not enabled",
-            )
-    finally:
-        loop.remove_reader(descriptor)
-        os.close(descriptor)
+        )
+    if not answer:
+        raise SSHError("persistent_linger_declined", "remote linger was not enabled")
 
 
 class PersistentSession:
@@ -198,6 +167,18 @@ class PersistentSession:
                 )
         self.identity = {name: result[name] for name in ("key", "log_session")}
         return self.identity["log_session"]
+
+    async def stop_all(self, xpra: str) -> tuple[str, ...]:
+        """Stop the account's sessions on one Xpra; return their applications."""
+        result = await self.call("stop-all", {"xpra": xpra})
+        stopped = result.get("stopped")
+        if not isinstance(stopped, list) or any(
+            not isinstance(name, str) or not name.isprintable() for name in stopped
+        ):
+            raise SSHError(
+                "persistent_operation_failed", "invalid reply about stopped sessions"
+            )
+        return tuple(stopped)
 
     async def _probe_prerequisites(self) -> dict[str, Any]:
         probe = await self.call("probe", {})

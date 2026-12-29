@@ -98,7 +98,7 @@ include $(MAKEFILE_DIR)make/github.mk
 	governance-image compatibility-image validator-image-actionlint \
 	validate-actions compatibility-python test-network-block confinement-test \
 	doctor image-key image-save-governance image-load-governance \
-	xpra-release-status xpra-pin-check xpra-images xpra-installer-test live-preflight live-test live-repeat \
+	xpra-release-status xpra-pin-check xpra-images xpra-provision-test live-preflight live-test live-repeat \
 	clean-containers check ci clean
 
 help:
@@ -120,6 +120,7 @@ help:
 		'                        (AUDIT_BASELINE=DIR: only findings absent there fail)' \
 		'make standalone-outdated Name older inputs of the standalone executable' \
 		'make xpra-pin-check     Fail before the fork deletes the pinned Xpra' \
+		'make xpra-provision-test Let Elsewindow set up two bare hosts' \
 		'make release-notes      Render the current changelog section' \
 		'make github-...         GitHub workflow adapters (make/github.mk)' \
 		'make live-test          Run the automatic Xpra lifecycle matrix' \
@@ -409,17 +410,12 @@ image-load-governance:
 	@$(PODMAN) load --quiet < '$(ARTIFACTS)/images/governance.tar' >/dev/null
 	@$(PODMAN) image exists '$(CONFINEMENT_TAG)'
 
-# Defaults to the XPRA_TEST_RELEASE pin used by xpra-images and
-# xpra-installer-test; XPRA_RELEASE=NAME selects another, XPRA_RELEASE= the newest.
+# Defaults to the XPRA_TEST_RELEASE pin of every test gate; XPRA_RELEASE=VERSION
+# selects another release, XPRA_RELEASE=latest the newest.
 XPRA_RELEASE = pinned
 
 xpra-release-status:
-	@release='$(XPRA_RELEASE)'; \
-	if [[ "$$release" == pinned ]]; then \
-		release=$$($(SYSTEM_PYTHON) tools/xpra_test_release.py); \
-	fi; \
-	$(SYSTEM_PYTHON) tools/install_xpra_release.py resolve \
-		$${release:+--release "$$release"}
+	@$(SYSTEM_PYTHON) tools/xpra_test_release.py --show '$(XPRA_RELEASE)'
 
 # Uses the network; the scheduled audit runs it every day.
 xpra-pin-check:
@@ -428,8 +424,10 @@ xpra-pin-check:
 xpra-images:
 	@PODMAN='$(PODMAN)' $(SYSTEM_PYTHON) tools/prepare_xpra_images.py prepare
 
-xpra-installer-test:
-	@$(SYSTEM_PYTHON) tests/xpra_installer_acceptance.py
+# Fresh Debian and Ubuntu hosts, on which Elsewindow itself provides everything.
+xpra-provision-test: standalone
+	@PODMAN='$(PODMAN)' $(SYSTEM_PYTHON) tests/xpra_provision_acceptance.py \
+		--standalone '$(LIVE_EXECUTABLE)'
 
 LIVE_HARNESS := tests/live_harness.py
 LIVE_EXECUTABLE = dist/$(shell $(SYSTEM_PYTHON) -c \

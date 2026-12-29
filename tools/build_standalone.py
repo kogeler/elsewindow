@@ -31,7 +31,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from tools.install_xpra_release import retry_transient
+from elsewindow.xpra_host import retry_transient
 from tools.runtime_dependency import runtime_version
 
 INPUTS = Path("tools/standalone/inputs.toml")

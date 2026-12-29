@@ -244,6 +244,53 @@ def test_local_xpra_is_only_the_owned_executable(executable_path: Path) -> None:
     assert XpraConfig.from_namespace(args).xpra_path == xpra
     # Another Xpra on PATH, such as an old system package, is never used.
     xpra.rename(executable_path / "xpra")
-    with pytest.raises(SSHError) as raised:
-        XpraConfig.from_namespace(args)
-    assert raised.value.code == "xpra_missing"
+    assert XpraConfig.from_namespace(args).xpra_path == xpra
+
+
+def test_each_host_has_its_own_xpra_directory_and_one_release(
+    executable_path: Path,
+) -> None:
+    parser = build_parser()
+    base = ["--ssh-alias", "workstation"]
+    config = XpraConfig.from_namespace(
+        parser.parse_args(
+            [
+                *base,
+                "--client-xpra-dir=~/tools/",
+                "--server-xpra-dir=/srv/xpra",
+                "--xpra-upgrade=standalone-8.0-r44374-7",
+                "--",
+                "xterm",
+            ]
+        )
+    )
+    assert config.xpra_path == executable_path / "tools/xpra"
+    assert config.server_xpra == "/srv/xpra/xpra"
+    assert config.xpra_upgrade == "8.0-r44374-7"
+    # The option ends at the application separator and then means the newest.
+    config = XpraConfig.from_namespace(
+        parser.parse_args([*base, "--xpra-upgrade", "--", "xterm"])
+    )
+    assert (config.xpra_upgrade, config.application) == ("latest", ("xterm",))
+    assert config.server_xpra == "~/.local/bin/xpra"
+
+
+@pytest.mark.parametrize(
+    "option",
+    (
+        "--client-xpra-dir=bin",
+        "--client-xpra-dir=",
+        "--client-xpra-dir=/",
+        "--server-xpra-dir=~root/bin",
+        "--server-xpra-dir=~/a b",
+        "--server-xpra-dir=~/$(id)",
+        "--server-xpra-dir=/opt/../etc",
+        "--server-xpra-dir=/" + "a" * 2000,
+        "--xpra-upgrade=newest",
+        "--xpra-upgrade=8.0",
+        "--xpra-upgrade=",
+    ),
+)
+def test_unsafe_xpra_locations_and_releases_are_rejected(option: str) -> None:
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["--ssh-alias", "workstation", option, "--", "x"])

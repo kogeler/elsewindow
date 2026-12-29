@@ -43,6 +43,8 @@ from elsewindow.journal import (
     source_label,
     xpra_command,
     xpra_environment,
+    xpra_index,
+    xpra_path,
 )
 from elsewindow.log_transport import LOG_PROTOCOL
 from elsewindow.session_bus import OwnedSessionBus, SessionBusError
@@ -677,6 +679,37 @@ def status(request: dict[str, Any]) -> dict[str, Any]:
         return public_record(record) | {"ended": False}
 
 
+def stop_all(request: dict[str, Any]) -> dict[str, list[str]]:
+    """Stop every owned service that runs the Xpra whose file is replaced."""
+    executable = xpra_path(request["xpra"])
+    try:
+        root = secure_directory(runtime_directory() / "elsewindow-persistent")
+    except FileNotFoundError:
+        return {"stopped": []}
+    units: list[str] = []
+    applications: list[str] = []
+    for path in sorted(root.glob("*.json")):
+        key = path.stem
+        if IDENTITY.fullmatch(key) is None:
+            continue
+        with locked(root, key):
+            record = read_record(root, key)
+            state = unit_state(key) if record is not None else {}
+            if record is None or not state:
+                continue
+            verify_unit(record, state)
+            index = xpra_index(record["server"])
+            if index is not None and xpra_path(record["server"][index]) == executable:
+                units.append(unit_name(key))
+                applications.append(Path(record["application"][0]).name)
+    # The service takes its own lock to remove its record while it stops.
+    if units and run("/usr/bin/systemctl", "--user", "stop", *units).returncode:
+        raise AgentError(
+            "persistent_stop_failed", "could not stop the persistent sessions"
+        )
+    return {"stopped": applications}
+
+
 def serve(request: dict[str, Any]) -> None:
     """The user manager owns this process and its entire application cgroup."""
     root = state_root()
@@ -894,6 +927,7 @@ def main(arguments: list[str]) -> int:
             "enable-linger",
             "ensure",
             "status",
+            "stop-all",
             "serve",
         }:
             journal = Journal(
@@ -925,6 +959,8 @@ def main(arguments: list[str]) -> int:
                 journal.emit(PRIORITIES["info"], "persistent session selected")
         elif action == "status":
             result = status(request)
+        elif action == "stop-all":
+            result = stop_all(request)
         elif action == "serve":
             serve(request)
             return 0

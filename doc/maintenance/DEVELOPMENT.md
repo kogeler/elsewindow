@@ -60,7 +60,7 @@ The release-backed gates remain separate because they use real Podman images:
 ```bash
 make live-preflight
 make live-test
-make xpra-installer-test
+make xpra-provision-test
 ```
 
 The live payload excludes the package source and installs the standalone

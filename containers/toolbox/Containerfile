@@ -31,12 +31,12 @@ COPY --chmod=0644 containers/toolbox/journald.conf /etc/systemd/journald.conf.d/
 COPY containers/toolbox/entrypoint.sh /usr/local/sbin/toolbox-entrypoint
 COPY --chmod=0700 \
     containers/xpra/install-release.py \
-    tools/install_xpra_release.py \
+    elsewindow/xpra_host.py \
     /usr/local/libexec/
-COPY --chmod=0600 xpra-release/ /tmp/xpra-release/
+COPY --chmod=0700 xpra-release/ /tmp/xpra-release/
 RUN chmod 0755 /usr/local/libexec/container-payload \
         /usr/local/sbin/toolbox-entrypoint \
-    && /usr/bin/python3 /usr/local/libexec/install-release.py \
+    && /usr/bin/python3 /usr/local/libexec/install-release.py client \
     && rm -f /usr/local/libexec/install-release.py
 
 USER box

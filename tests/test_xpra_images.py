@@ -5,57 +5,29 @@ from pathlib import Path
 
 import pytest
 
-from tools import install_xpra_release as installer
+from elsewindow import xpra_release
+from tests.test_xpra_release import release_value
 from tools import prepare_xpra_images as images
 
 
-def release() -> installer.ForkRelease:
-    return installer.ForkRelease(
-        7,
-        "standalone-7.0-r1-1",
-        "7.0-r1-1",
-        "a" * 40,
-        "2026-08-29T00:00:00Z",
-        "9",
-        tuple(
-            installer.ReleaseAsset(
-                index,
-                name,
-                100,
-                "b" * 64,
-                f"https://github.com/kogeler/xpra/releases/download/tag/{name}",
-            )
-            for index, name in enumerate(sorted(installer.asset_names("7.0-r1-1")), 1)
-        ),
-    )
+def test_image_input_binds_role_files_and_executable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(images, "ROOT", tmp_path)
+    source = tmp_path / "input"
+    source.write_text("first", encoding="utf-8")
+    asset = xpra_release.parse_release(release_value()).executable("debian-13", "arm64")
+    spec = images.ImageSpec("client", "client", "debian-13", "x", source, (source,))
 
-
-def test_image_input_binds_role_files_release_and_asset() -> None:
-    selected = release()
-    spec = images.SPECS[0]
-    asset = selected.executable(spec.distro, "arm64")
-
-    first = images.image_input_digest(spec, selected, asset)
-    repeated = images.image_input_digest(spec, release(), asset)
-    changed = images.image_input_digest(
-        spec, dataclasses.replace(selected, commit="c" * 40), asset
-    )
-
-    assert first == repeated
-    assert first != changed
-    assert len(first) == 64
-
-
-def test_image_labels_bind_release_input_and_role() -> None:
-    selected = release()
-    spec = images.SPECS[1]
-    asset = selected.executable(spec.distro, "arm64")
-
-    labels = images.expected_labels(spec, selected, asset, "d" * 64, "arm64")
-
-    installer.verify_image_release_labels(labels, selected, asset, spec.distro, "arm64")
-    assert labels[images.IMAGE_LABEL_INPUT] == "d" * 64
-    assert labels[images.IMAGE_LABEL_ROLE] == spec.role
+    first = images.image_input_digest(spec, asset)
+    assert first == images.image_input_digest(spec, asset)
+    others = [
+        images.image_input_digest(spec, dataclasses.replace(asset, sha256="c" * 64)),
+        images.image_input_digest(dataclasses.replace(spec, role="server"), asset),
+    ]
+    source.write_text("second", encoding="utf-8")
+    others.append(images.image_input_digest(spec, asset))
+    assert len({first, *others}) == 4
 
 
 @pytest.mark.parametrize("value", ("", "a" * 63, "A" * 64, "z" * 64))
@@ -74,8 +46,7 @@ def test_private_descriptor_is_atomic_and_role_addressable(
             "target": {"image_id": "a" * 64},
             "client": {"image_id": "b" * 64},
         },
-        "release": release().descriptor(),
-        "schema": 1,
+        "version": "8.0-r1-1",
     }
 
     images.publish(value)

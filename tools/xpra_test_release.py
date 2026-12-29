@@ -5,7 +5,8 @@
 
 """Read the Xpra fork release pinned for every Elsewindow test gate.
 
-With ``--check-retention``, fail while there is still time to move the pin: the
+With ``--show``, print what the fork published for the pin, for another version or
+for ``latest``. With ``--check-retention``, fail while there is still time to move the pin: the
 fork deletes old releases, and once the pinned one is gone every pull request
 fails, whatever it changes.
 """
@@ -13,6 +14,8 @@ fails, whatever it changes.
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import json
 import os
 import sys
 from collections.abc import Iterable, Sequence
@@ -22,7 +25,7 @@ from typing import Any, Final
 ROOT: Final = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from tools import install_xpra_release as installer
+from elsewindow import xpra_release
 
 PIN_FILE: Final = ROOT / "XPRA_TEST_RELEASE"
 MAX_PIN_BYTES: Final = 4096
@@ -35,23 +38,26 @@ def pinned_release_name(path: Path = PIN_FILE) -> str:
     try:
         data = path.read_bytes()
     except OSError as error:
-        raise installer.ReleaseError(f"cannot read {path.name}") from error
+        raise xpra_release.ReleaseError(f"cannot read {path.name}") from error
     if len(data) > MAX_PIN_BYTES:
-        raise installer.ReleaseError(f"{path.name} is too large")
+        raise xpra_release.ReleaseError(f"{path.name} is too large")
     try:
         text = data.decode("utf-8", errors="strict")
     except UnicodeDecodeError as error:
-        raise installer.ReleaseError(f"{path.name} is not UTF-8") from error
+        raise xpra_release.ReleaseError(f"{path.name} is not UTF-8") from error
     values = [
         line.strip()
         for line in text.splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]
     if len(values) != 1:
-        raise installer.ReleaseError(
+        raise xpra_release.ReleaseError(
             f"{path.name} must contain exactly one release name or tag"
         )
-    return installer.release_selector(values[0])
+    try:
+        return xpra_release.release_version(values[0])
+    except ValueError as error:
+        raise xpra_release.ReleaseError(f"{path.name}: {error}") from error
 
 
 def newer_releases(values: Iterable[Any], name: str) -> int:
@@ -59,13 +65,11 @@ def newer_releases(values: Iterable[Any], name: str) -> int:
     published = {
         str(value["tag_name"]): str(value["published_at"])
         for value in values
-        if value.get("draft") is False
-        and value.get("prerelease") is False
-        and installer.MARKER_PREFIX in (value.get("body") or "")
+        if xpra_release.is_standalone(value)
     }
-    pinned = published.get(name) or published.get(f"{installer.TAG_PREFIX}{name}")
+    pinned = published.get(f"{xpra_release.TAG_PREFIX}{name}")
     if pinned is None:
-        raise installer.ReleaseError(
+        raise xpra_release.ReleaseError(
             f"the pinned release {name} no longer exists; every pull request fails "
             "until the pin moves"
         )
@@ -73,11 +77,11 @@ def newer_releases(values: Iterable[Any], name: str) -> int:
     return sum(date > pinned for date in published.values())
 
 
-def check_retention(api: installer.GitHubApi, name: str) -> str:
+def check_retention(api: xpra_release.GitHubApi, name: str) -> str:
     """Refuse a pin that the fork's retention will soon reach."""
     newer = newer_releases(api.releases(), name)
     if newer >= MAX_NEWER_RELEASES:
-        raise installer.ReleaseError(
+        raise xpra_release.ReleaseError(
             f"{newer} releases are newer than the pinned {name}; move the pin "
             "before the fork deletes it"
         )
@@ -86,16 +90,22 @@ def check_retention(api: installer.GitHubApi, name: str) -> str:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check-retention", action="store_true")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--check-retention", action="store_true")
+    action.add_argument("--show", metavar="VERSION", help="pinned, latest or a version")
     arguments = parser.parse_args(argv)
     try:
         name = pinned_release_name()
+        api = xpra_release.GitHubApi(token=os.environ.get("GITHUB_TOKEN") or None)
         if arguments.check_retention:
-            api = installer.GitHubApi(token=os.environ.get("GITHUB_TOKEN") or None)
             print(check_retention(api, name))
+        elif arguments.show is not None:
+            selector = name if arguments.show == "pinned" else arguments.show
+            release = xpra_release.resolve_release(api, selector)
+            print(json.dumps(dataclasses.asdict(release), indent=2))
         else:
             print(name)
-    except installer.ReleaseError as error:
+    except xpra_release.ReleaseError as error:
         print(f"xpra test release: {error}", file=sys.stderr)
         return 2
     return 0
