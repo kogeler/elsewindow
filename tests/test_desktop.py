@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import signal
 import subprocess
 import time
 import zlib
@@ -212,6 +213,43 @@ def test_environment_overrides_reach_only_the_application_without_shell_expansio
     assert json.loads(result.stdout) == overrides
     assert os.environ["APP_MODE"] == "inherited"
     assert not (tmp_path / "ignored").exists()
+
+
+def test_services_that_end_with_the_stopping_application_are_no_fault(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = zlib.decompress(base64.b64decode(desktop.source_payload()))
+    source += (
+        b"\ndef start_fixture(self, notifications):\n"
+        b"    self.processes.append(subprocess.Popen(['/bin/sleep', '60']))\n"
+        b"DesktopServices.start = start_fixture\n"
+    )
+    monkeypatch.setattr(
+        desktop,
+        "source_payload",
+        lambda: base64.b64encode(zlib.compress(source)).decode(),
+    )
+    program = (
+        "import signal,sys,time\n"
+        "def stop(*_): time.sleep(0.5); sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, stop)\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    application = (desktop.SYSTEM_PYTHON, "-I", "-c", program)
+    with subprocess.Popen(
+        desktop.application_argv(application),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as process:
+        assert process.stdout is not None and process.stderr is not None
+        assert process.stdout.readline() == "ready\n"
+        # Xpra ends the whole group of its command: the service goes at once.
+        os.killpg(process.pid, signal.SIGTERM)
+        assert process.wait(timeout=10) == 0
+        assert process.stderr.read() == ""
 
 
 @pytest.mark.parametrize(

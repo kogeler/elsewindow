@@ -10,6 +10,7 @@ import os
 import sys
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from elsewindow.quic import TRANSPORTS
@@ -21,8 +22,11 @@ from .process import (
     CLIENT_ELSEWINDOW_PYTHON,
     CLIENT_HOME,
     CLIENT_XPRA,
+    FAILURE_INFO,
+    FAILURE_SCREEN,
     LIVE_DRIVER,
     LIVE_EVIDENCE_PREFIX,
+    PROJECT_ROOT,
     QUIC_BUSY_PORTS,
     TARGET_ALIAS,
     LiveFailure,
@@ -36,11 +40,13 @@ from .xpra_target import (
     AGENT_CASE,
     AGENT_MARKER,
     FIXTURE_HOME,
+    GUI_CASE,
     OWNED_MARKER,
     PERSISTENT_CONNECTIONS,
     PERSISTENT_MARKER,
     QUIC_CASE,
     QUIC_MARKER,
+    REMOTE_APP,
     TARGET_XPRA,
     install_xpra_fixture,
     owned_state_absent,
@@ -74,6 +80,22 @@ LIFECYCLE_CASES = (
 )
 ABRUPT_REPETITIONS = 4
 LIVE_CASES = (*LINGER_CASES, *(case for case, _marker in LIFECYCLE_CASES))
+# What `make live-repeat` can run: the matrix cases and the bare GUI exercise.
+REPEATABLE_MARKERS = {
+    **{
+        f"{GUI_CASE}@{transport}": transport_marker(OWNED_MARKER, transport)
+        for transport in TRANSPORTS
+    },
+    **dict(LIFECYCLE_CASES),
+}
+REPEATABLE_CASES = tuple(REPEATABLE_MARKERS)
+FAILURE_DIRECTORY = PROJECT_ROOT / ".artifacts/live"
+PORTAL_BACKEND = "/usr/libexec/xdg-desktop-portal-gtk"
+# The Wayland events of the file dialog and of the application.
+TRACES = {
+    "portal": "/run/user/1001/elsewindow-live-portal.log",
+    "app": "/run/user/1001/elsewindow-live-app.log",
+}
 QUIC_SQUATTER = "/tmp/elsewindow-live-quic-squatter"
 CLIENT_DISPLAY = ":99"
 CLIENT_RUNTIME = "/tmp/elsewindow-client-runtime"
@@ -241,6 +263,7 @@ def run_driver(resources: LiveResources, client: str, case: str) -> dict[str, ob
     if split_case(case)[0] in {"linger", "linger-declined"}:
         command[2:2] = ["--interactive", "--tty"]
         answer = "yes\n" if split_case(case)[0] == "linger" else "no\n"
+    started = time.time()
     completed = run_process(
         command,
         env=environment,
@@ -290,6 +313,7 @@ def run_driver(resources: LiveResources, client: str, case: str) -> dict[str, ob
         ) from error
     if not isinstance(evidence, dict):
         raise LiveFailure(f"the {case} Xpra driver returned non-object evidence")
+    evidence["started"] = started
     assert resources.target_name is not None
     verify_journals(
         resources,
@@ -518,13 +542,8 @@ def resumed_cases(from_case: str | None) -> tuple[str, ...]:
     return LIVE_CASES[LIVE_CASES.index(from_case) :]
 
 
-def run_xpra_matrix(
-    resources: LiveResources,
-    target: str,
-    client: str,
-    from_case: str | None = None,
-) -> None:
-    """Prove SSH-owned attach, detach, master loss, and selective cleanup."""
+def prepare_hosts(resources: LiveResources, target: str, client: str) -> dict[str, Any]:
+    """Check both releases, install the fixtures and start the client's desktop."""
     if not LIVE_DRIVER.is_file():
         raise LiveFailure("the Xpra live driver is missing")
     target_release = _verify_xpra_install(resources, target, "target", "ubuntu-26.04")
@@ -558,6 +577,207 @@ def run_xpra_matrix(
         "live: standalone Xpra client reports matched PyOpenGL and zerocopy=True",
         file=sys.stderr,
     )
+    return target_release
+
+
+def enable_fixture_linger(resources: LiveResources, target: str, client: str) -> None:
+    """Leave the state that a skipped consent case establishes.
+
+    It goes through the same logind session and sudo rule as the product's consent.
+    """
+    podman_exec(
+        resources,
+        client,
+        "ssh",
+        TARGET_ALIAS,
+        "/usr/bin/sudo -n /usr/bin/loginctl enable-linger 1001",
+        purpose="enabling fixture linger without the consent case",
+    )
+    podman_exec(
+        resources,
+        target,
+        "test",
+        "-e",
+        "/var/lib/systemd/linger/xpra-test",
+        purpose="checking fixture linger",
+    )
+
+
+def run_lifecycle_case(
+    resources: LiveResources, target: str, client: str, case: str, marker: str
+) -> dict[str, object]:
+    """Run one case and prove that it left nothing behind on either host."""
+    if case == QUIC_CASE:
+        start_port_squatter(resources, target)
+    try:
+        evidence = run_authenticated_driver(resources, target, client, case)
+    except BaseException:
+        if case == QUIC_CASE:
+            # Never let cleanup hide the case's own failure.
+            try:
+                stop_port_squatter(resources, target)
+            except LiveFailure as error:
+                print(f"live: QUIC case cleanup also failed: {error}", file=sys.stderr)
+        raise
+    if case == QUIC_CASE:
+        stop_port_squatter(resources, target)
+    verify_case_cleanup(resources, target, evidence, marker)
+    verify_client_cleanup(resources, client)
+    verify_unrelated(resources, target)
+    if case == QUIC_CASE:
+        print(
+            "live: QUIC refusals "
+            f"{json.dumps(evidence.get('refusals'), sort_keys=True)}",
+            file=sys.stderr,
+        )
+    if split_case(case)[0] == AGENT_CASE:
+        print(
+            "live: agent notification windows "
+            f"{json.dumps(evidence.get('notifications'), sort_keys=True)}",
+            file=sys.stderr,
+        )
+    if split_case(case)[0] in {"persistent", AGENT_CASE}:
+        podman_exec(
+            resources,
+            target,
+            "sh",
+            "-ceu",
+            "test -z \"$(find /run/user/1001/elsewindow-persistent -name '*.json' -print)\"; "
+            "test -z \"$(runuser -u xpra-test -- env XDG_RUNTIME_DIR=/run/user/1001 systemctl --user --no-legend list-units 'elsewindow-*.service')\"",
+            purpose="verifying persistent registry and unit cleanup",
+        )
+    return evidence
+
+
+def save_failure(
+    resources: LiveResources, client: str, name: str, started: float
+) -> None:
+    """Keep the logs of a failed case and what its driver recorded of the screen."""
+    # Taken away, so that a later failure never shows the state of this one.
+    take = 'cat "$1" && rm -f "$1"'
+    for path in (FAILURE_SCREEN, FAILURE_INFO):
+        recorded = run_process(
+            [
+                *(resources.podman, "exec", client),
+                *("sh", "-ceu", take, "live-failure", path),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        if recorded.returncode == 0 and recorded.stdout:
+            keep_evidence(name + Path(path).suffix, recorded.stdout)
+    # The client's journal holds the records of both hosts in one order.
+    journal = run_process(
+        [
+            *(resources.podman, "exec", "--user", "0", client, "journalctl"),
+            *("--no-pager", "--all", "--output=short-iso-precise"),
+            f"--since=@{started:.6f}",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if journal.returncode == 0:
+        keep_evidence(f"{name}.journal", journal.stdout)
+
+
+def keep_evidence(name: str, data: bytes) -> None:
+    FAILURE_DIRECTORY.mkdir(parents=True, exist_ok=True)
+    path = FAILURE_DIRECTORY / name
+    path.write_bytes(data)
+    print(f"live: kept {path.relative_to(PROJECT_ROOT)}", file=sys.stderr)
+
+
+def trace_wayland(resources: LiveResources, target: str) -> None:
+    """Record the Wayland events of the application and of its file dialog.
+
+    The traces name every key, click, focus change and popup that reached them.
+    They stay outside the directory that the dialog lists.
+    """
+    for name, program in (("portal", PORTAL_BACKEND), ("app", REMOTE_APP)):
+        podman_exec(
+            resources,
+            target,
+            "sh",
+            "-ceu",
+            'mv "$1" "$1.real"; cat > "$1"; chmod 0755 "$1"',
+            "elsewindow-wayland-trace",
+            program,
+            purpose=f"tracing the Wayland events of the {name}",
+            input_data=(
+                "#!/bin/sh\n"
+                f'WAYLAND_DEBUG=client exec {program}.real "$@" 2>{TRACES[name]}\n'
+            ).encode(),
+        )
+
+
+def save_traces(resources: LiveResources, target: str, attempt: str) -> None:
+    for name, path in TRACES.items():
+        trace = run_process(
+            [resources.podman, "exec", target, "cat", path],
+            capture_output=True,
+            check=False,
+        )
+        if trace.returncode == 0:
+            keep_evidence(f"{attempt}.{name}.log", trace.stdout)
+
+
+def repeat_case(
+    resources: LiveResources, target: str, client: str, case: str, count: int
+) -> None:
+    """Measure one case; a failure is recorded and does not stop the series."""
+    prepare_hosts(resources, target, client)
+    enable_fixture_linger(resources, target, client)
+    start_unrelated_resources(resources, target)
+    wait_until(
+        "the unrelated Xpra fixtures", lambda: unrelated_ready(resources, target)
+    )
+    trace_wayland(resources, target)
+    failures = 0
+    for attempt in range(1, count + 1):
+        started = time.time()
+        result = "passed"
+        # Repeated runs, also simultaneous ones, keep their evidence apart.
+        name = f"{case}-{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}-{attempt}"
+        try:
+            run_lifecycle_case(
+                resources, target, client, case, REPEATABLE_MARKERS[case]
+            )
+        except LiveFailure as error:
+            failures += 1
+            result = f"failed: {error}"
+            save_failure(resources, client, name, started)
+            save_traces(resources, target, name)
+            # The next attempt starts its own application, not this one.
+            podman_exec(
+                resources,
+                target,
+                *("runuser", "-u", "xpra-test", "--", "env"),
+                "XDG_RUNTIME_DIR=/run/user/1001",
+                *("systemctl", "--user", "stop", "elsewindow-*.service"),
+                purpose="stopping what a failed attempt left behind",
+            )
+        else:
+            if attempt == 1:
+                # A good attempt to compare the failed ones with.
+                save_traces(resources, target, f"{name}-passed")
+        print(
+            f"live: {case} attempt {attempt}/{count} {result} "
+            f"({time.time() - started:.0f} s)",
+            file=sys.stderr,
+        )
+    print(f"live: {case} failed {failures} of {count} attempts", file=sys.stderr)
+    if failures:
+        raise LiveFailure(f"{case} is unstable: {failures} of {count} attempts failed")
+
+
+def run_xpra_matrix(
+    resources: LiveResources,
+    target: str,
+    client: str,
+    from_case: str | None = None,
+) -> None:
+    """Prove SSH-owned attach, detach, master loss, and selective cleanup."""
+    release = prepare_hosts(resources, target, client)
     cases = resumed_cases(from_case)
     if from_case is not None:
         print(
@@ -599,24 +819,7 @@ def run_xpra_matrix(
         )
         print(f"live: {case} lifecycle and journals verified", file=sys.stderr)
     if LINGER_CASES[-1] not in cases:
-        # Leave the state the skipped consent case establishes, through the same
-        # logind session and sudo rule that the product's consent uses.
-        podman_exec(
-            resources,
-            client,
-            "ssh",
-            TARGET_ALIAS,
-            "/usr/bin/sudo -n /usr/bin/loginctl enable-linger 1001",
-            purpose="enabling fixture linger for a resumed matrix",
-        )
-        podman_exec(
-            resources,
-            target,
-            "test",
-            "-e",
-            "/var/lib/systemd/linger/xpra-test",
-            purpose="checking resumed fixture linger",
-        )
+        enable_fixture_linger(resources, target, client)
     start_unrelated_resources(resources, target)
     try:
         wait_until(
@@ -637,50 +840,14 @@ def run_xpra_matrix(
         )
     ):
         print(f"live: checking {case} lifecycle", file=sys.stderr)
-        if case == QUIC_CASE:
-            start_port_squatter(resources, target)
+        started = time.time()
         try:
-            evidence = run_authenticated_driver(resources, target, client, case)
-        except BaseException:
-            if case == QUIC_CASE:
-                # Never let cleanup hide the case's own failure.
-                try:
-                    stop_port_squatter(resources, target)
-                except LiveFailure as error:
-                    print(
-                        f"live: QUIC case cleanup also failed: {error}", file=sys.stderr
-                    )
+            run_lifecycle_case(resources, target, client, case, marker)
+        except LiveFailure:
+            save_failure(resources, client, case, started)
             raise
-        if case == QUIC_CASE:
-            stop_port_squatter(resources, target)
-        verify_case_cleanup(resources, target, evidence, marker)
-        verify_client_cleanup(resources, client)
-        verify_unrelated(resources, target)
-        if case == QUIC_CASE:
-            print(
-                "live: QUIC refusals "
-                f"{json.dumps(evidence.get('refusals'), sort_keys=True)}",
-                file=sys.stderr,
-            )
-        if split_case(case)[0] == AGENT_CASE:
-            print(
-                "live: agent notification windows "
-                f"{json.dumps(evidence.get('notifications'), sort_keys=True)}",
-                file=sys.stderr,
-            )
-        if split_case(case)[0] in {"persistent", AGENT_CASE}:
-            podman_exec(
-                resources,
-                target,
-                "sh",
-                "-ceu",
-                "test -z \"$(find /run/user/1001/elsewindow-persistent -name '*.json' -print)\"; "
-                "test -z \"$(runuser -u xpra-test -- env XDG_RUNTIME_DIR=/run/user/1001 systemctl --user --no-legend list-units 'elsewindow-*.service')\"",
-                purpose="verifying persistent registry and unit cleanup",
-            )
         print(f"live: {case} lifecycle and journals verified", file=sys.stderr)
 
-    release = target_release
     scope = (
         "matrix"
         if from_case is None

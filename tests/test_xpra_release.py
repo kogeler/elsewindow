@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import http.client
 import io
 import itertools
 import json
 import os
+import ssl
 import subprocess
 import urllib.error
 import urllib.request
@@ -260,11 +262,14 @@ def test_a_release_without_arm64_still_serves_amd64() -> None:
     ("status", "reason"),
     ((401, "GITHUB_TOKEN"), (403, "limit"), (429, "limit"), (500, "status 500")),
 )
-def test_api_failures_name_their_reason(status: int, reason: str) -> None:
+def test_api_failures_name_their_reason(
+    status: int, reason: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     class Failing:
         def open(self, request: Any, *, timeout: float) -> Any:
             raise urllib.error.HTTPError(request.full_url, status, "x", Message(), None)
 
+    monkeypatch.setattr(releases.time, "sleep", lambda _seconds: None)
     api = releases.GitHubApi(opener=Failing())  # type: ignore[arg-type]
     with pytest.raises(releases.ReleaseError, match=reason):
         api.releases()
@@ -516,6 +521,93 @@ def test_download_failure_removes_partial_file(tmp_path: Path) -> None:
         )
 
     assert not destination.exists()
+
+
+def http_error(status: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("https://github.com/x", status, "x", Message(), None)
+
+
+class Unsteady(Opener):
+    """Fail with each given error, or cut the answer short, before succeeding."""
+
+    def __init__(self, failures: list[Exception | int]) -> None:
+        super().__init__(
+            b"release-asset", "https://release-assets.githubusercontent.com/asset"
+        )
+        self.failures = failures
+        self.requests = 0
+
+    def open(self, _request: object, *, timeout: float) -> Response:
+        self.requests += 1
+        response = super().open(_request, timeout=timeout)
+        if self.failures:
+            failure = self.failures.pop(0)
+            if isinstance(failure, Exception):
+                raise failure
+            response.truncate(failure)
+        return response
+
+
+def fetch(opener: Opener, destination: Path, *, sha256: str | None = None) -> None:
+    asset = releases.ReleaseAsset(
+        1,
+        releases.CHECKSUMS,
+        len(opener.value),
+        sha256 or hashlib.sha256(opener.value).hexdigest(),
+        "https://github.com/kogeler/xpra/releases/download/tag/asset",
+    )
+    releases.download_asset(asset, destination, opener=opener)  # type: ignore[arg-type]
+
+
+def test_a_download_survives_a_failing_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pauses: list[float] = []
+    monkeypatch.setattr(releases.time, "sleep", pauses.append)
+    opener = Unsteady(
+        [urllib.error.URLError(ConnectionResetError("reset")), http_error(503), 5]
+    )
+
+    fetch(opener, tmp_path / "asset")
+
+    assert (tmp_path / "asset").read_bytes() == opener.value
+    assert opener.requests == 4
+    assert pauses == sorted(pauses) and len(pauses) == 3
+
+
+@pytest.mark.parametrize(
+    ("failure", "requests"),
+    (
+        (TimeoutError("timed out"), releases.HTTP_ATTEMPTS),
+        (http.client.IncompleteRead(b""), releases.HTTP_ATTEMPTS),
+        (http_error(404), 1),
+        (OSError(28, "No space left on device"), 1),
+        (urllib.error.URLError(ssl.SSLCertVerificationError("untrusted")), 1),
+    ),
+)
+def test_only_network_failures_are_repeated_and_all_are_named(
+    failure: Exception,
+    requests: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(releases.time, "sleep", lambda _seconds: None)
+    opener = Unsteady([failure] * 10)
+
+    with pytest.raises(releases.ReleaseError) as raised:
+        fetch(opener, tmp_path / "asset")
+
+    assert str(failure) in str(raised.value)
+    assert opener.requests == requests
+    assert not (tmp_path / "asset").exists()
+
+
+def test_wrong_content_is_refused_at_once(tmp_path: Path) -> None:
+    opener = Unsteady([])
+    with pytest.raises(releases.ReleaseError, match="does not match"):
+        fetch(opener, tmp_path / "asset", sha256="0" * 64)
+    assert opener.requests == 1
+    assert not (tmp_path / "asset").exists()
 
 
 def test_verify_file_rejects_hard_link(tmp_path: Path) -> None:

@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -28,6 +29,7 @@ import pytest
 from elsewindow import _persistent_agent as agent
 from elsewindow import journal
 from elsewindow import log_transport as transport
+from elsewindow.config import DEFAULT_GRACE_TIMEOUT
 from tests.live_support import journal as live_journal
 from tests.live_support.journal import select_records
 from tests.live_support.process import LiveFailure
@@ -191,6 +193,12 @@ def test_public_environment_keeps_level_selection_out_of_xpra_internals(
     assert environment["XPRA_ALL_DEBUG"] == str(int(level == "debug"))
     assert environment["XPRA_CLIPBOARD_DEBUG"] == str(int(level == "debug-clipboard"))
     assert environment["XPRA_LOG_TO_FILE"] == "0"
+
+
+def test_xpra_waits_for_its_application_within_the_cleanup_grace() -> None:
+    environment = journal.xpra_environment("warning")
+    patience = int(environment["XPRA_TERMINATE_DELAY"]) / 1000
+    assert 1 < patience < DEFAULT_GRACE_TIMEOUT
 
 
 def test_client_terminal_uses_the_identical_filter_and_severity_stream(
@@ -538,6 +546,71 @@ def test_journal_loss_does_not_raise_or_repeat_delivery_notice(
     sink.close()
 
 
+def fill(receiver: socket.socket) -> int:
+    """Leave no room in the queue of a journald that reads nothing."""
+    queued = 0
+    while True:
+        # Each sender has a bounded buffer of its own, often the smaller one.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
+            channel.connect(receiver.getsockname())
+            channel.setblocking(False)
+            sent = 0
+            try:
+                while True:
+                    channel.send(b"filler")
+                    sent += 1
+            except BlockingIOError:
+                queued += sent
+        if not sent:
+            return queued
+
+
+def test_a_busy_journal_loses_no_record(
+    receiver: socket.socket, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sink = journal.Journal("warning", "client")
+    queued = fill(receiver)
+
+    def drain() -> None:
+        time.sleep(journal.JOURNAL_MINIMUM_WAIT * 4)
+        for _ in range(queued):
+            receiver.recv(65536)
+
+    reader = threading.Thread(target=drain)
+    reader.start()
+    sink.emit(journal.PRIORITIES["warning"], "late")
+    reader.join()
+
+    assert message(receiver)[1] == b"late"
+    assert "journal" not in capsys.readouterr().err
+    assert sink.patience < journal.JOURNAL_PATIENCE
+    sink.emit(journal.PRIORITIES["warning"], "prompt")
+    assert sink.patience == journal.JOURNAL_PATIENCE
+    sink.close()
+
+
+def test_a_stuck_journal_holds_the_session_up_only_once(
+    receiver: socket.socket,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(journal, "JOURNAL_PATIENCE", 0.5)
+    monkeypatch.setattr(journal, "JOURNAL_MINIMUM_WAIT", 0.01)
+    sink = journal.Journal("warning", "client")
+    fill(receiver)
+
+    started = time.monotonic()
+    for _ in range(20):
+        sink.emit(journal.PRIORITIES["warning"], "unread")
+    assert 0.5 <= time.monotonic() - started < 2
+
+    output = capsys.readouterr().err
+    assert output.count("journal is too busy") == 1
+    assert output.count("unread") == 20
+    assert "systemd" not in output
+    sink.close()
+
+
 def test_optional_journal_start_keeps_terminal_and_remote_publisher(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -872,7 +945,7 @@ def test_live_journal_read_rejects_a_truncated_comparison(
         live_journal.journal_records(
             SimpleNamespace(podman="podman"),
             "fixture",  # type: ignore[arg-type]
-            {"sessions": ["a" * 32], "log_level": "info"},
+            {"sessions": ["a" * 32], "log_level": "info", "started": 0.0},
         )
 
 

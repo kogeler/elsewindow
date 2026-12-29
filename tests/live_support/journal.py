@@ -18,12 +18,13 @@ from elsewindow.log_transport import SESSION
 from elsewindow.persistent import LINGER_PROMPT
 
 from .process import LiveFailure, LiveResources, checked
-from .xpra_target import AGENT_CASE, QUIC_CASE
+from .xpra_target import AGENT_CASE, GUI_CASE, QUIC_CASE
 
 LIVE_LOG_LEVELS = {
     "linger-declined": DEFAULT_LOG_LEVEL,
     "linger": "debug-clipboard",
     "detach": "info",
+    GUI_CASE: "info",
     "abrupt": DEFAULT_LOG_LEVEL,
     "persistent": "info",
     # The operator's command keeps the default level.
@@ -85,6 +86,9 @@ def journal_records(
             "--no-pager",
             "--all",
             "--output=json",
+            # A persistent ID is stable, so a repeated case finds the records of
+            # its earlier attempts under it.
+            f"--since=@{evidence['started']:.6f}",
             f"--lines={MAX_JOURNAL_RECORDS}",
             *(
                 f"--identifier={source_label(side, xpra)}"

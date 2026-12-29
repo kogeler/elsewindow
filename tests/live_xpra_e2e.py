@@ -17,6 +17,7 @@ import signal
 import socket
 import sys
 import tempfile
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 
@@ -27,7 +28,11 @@ from ssh_wrapper.connection import ConnectionSpec
 from ssh_wrapper.errors import SSHError
 
 from elsewindow import cli, quic
-from elsewindow.config import DEFAULT_CLIPBOARD_POLICY, XpraConfig
+from elsewindow.config import (
+    DEFAULT_CLIPBOARD_POLICY,
+    DEFAULT_GRACE_TIMEOUT,
+    XpraConfig,
+)
 from elsewindow.journal import XPRA_LOCATION, xpra_executable
 from elsewindow.live_config import (
     DEFAULT_ENCODING_PROFILE,
@@ -44,10 +49,16 @@ from tests.live_support.agent_notification import (
     LocalDesktop,
     verify_agent_notification,
 )
-from tests.live_support.gui import application_state, verify_gui_defaults
+from tests.live_support.gui import (
+    application_state,
+    save_screen,
+    verify_gui_defaults,
+)
 from tests.live_support.journal import LIVE_LOG_LEVELS
 from tests.live_support.process import (
     CLIENT_XPRA_PYTHON,
+    FAILURE_INFO,
+    FAILURE_SCREEN,
     LIVE_EVIDENCE_PREFIX,
     PROXIED_ALIAS,
     QUIC_BUSY_PORTS,
@@ -59,6 +70,7 @@ from tests.live_support.xpra_target import (
     AGENT_MARKER,
     AGENT_PROBE,
     APPLICATION_ENVIRONMENT,
+    GUI_CASE,
     OWNED_MARKER,
     OWNED_TITLE,
     PERSISTENT_DISCONNECTS,
@@ -79,6 +91,8 @@ QUIC_IDLE_SECONDS = 70.0
 QUIC_SETTLE_SECONDS = 15.0
 RAW_ATTACH_TIMEOUT = 40.0
 LIVE_DIAGNOSTIC_CHARACTERS = 8 * 1024
+# The repeated GUI case opens many dialogs in one session.
+GUI_DIALOGS = 10
 # The operator's Zed invocation; the probe replaces only the application argv.
 AGENT_OPERATOR_OPTIONS = (
     "--encoding-profile",
@@ -108,6 +122,7 @@ def parse_arguments() -> argparse.Namespace:
         "--case",
         choices=(
             "detach",
+            GUI_CASE,
             "abrupt",
             "linger-declined",
             "linger",
@@ -142,11 +157,12 @@ def session_config(arguments: argparse.Namespace) -> XpraConfig:
         poll_interval=1,
         heartbeat_interval=2,
         lease_timeout=8,
-        grace_timeout=3,
+        # Never tighter than the product: Xpra needs it to remove its files.
+        grace_timeout=DEFAULT_GRACE_TIMEOUT,
         ssh_path=arguments.ssh_path,
         false_path=arguments.false_path,
         xpra_path=xpra_executable(),
-        persistent=arguments.case not in {"detach", "abrupt", QUIC_CASE},
+        persistent=arguments.case not in {"detach", GUI_CASE, "abrupt", QUIC_CASE},
         log_level=LIVE_LOG_LEVELS[arguments.case],
         transport=arguments.transport,
     )
@@ -196,7 +212,7 @@ def case_marker(case: str, transport: str) -> str:
     elif case == AGENT_CASE:
         marker = AGENT_MARKER
     else:
-        marker = OWNED_MARKER if case == "detach" else PERSISTENT_MARKER
+        marker = OWNED_MARKER if case in {"detach", GUI_CASE} else PERSISTENT_MARKER
     return transport_marker(marker, transport)
 
 
@@ -704,6 +720,8 @@ async def run_case(
         if arguments.case == "persistent"
         else ("exit-zero",)
         if arguments.case in {"linger", "linger-declined"}
+        else ("detach",)
+        if arguments.case == GUI_CASE
         else (arguments.case,)
     )
     identity: dict[str, object] | None = None
@@ -746,11 +764,16 @@ async def run_case(
             bus = (await application_state(session, marker))["bus"]
             if bus not in buses:
                 buses.append(bus)
-            if arguments.case == "detach" or (
+            if arguments.case in {"detach", GUI_CASE} or (
                 arguments.case == "persistent"
                 and mode in {PERSISTENT_DISCONNECTS[0], "exit-zero", "exit-error"}
             ):
-                await verify_gui_defaults(session, marker, notifications)
+                await verify_gui_defaults(
+                    session,
+                    marker,
+                    notifications,
+                    dialogs=GUI_DIALOGS if arguments.case == GUI_CASE else 1,
+                )
             if arguments.case == "detach":
                 (
                     other_id,
@@ -819,6 +842,7 @@ async def run_case(
             ):
                 provisional_sessions.extend(await refuse_quic_resume(config))
         except Exception as error:
+            await save_failure(session)
             print_session_diagnostics(session)
             raise RuntimeError(f"{arguments.case}/{mode}: {error}") from error
         finally:
@@ -884,6 +908,13 @@ def damage_packets(output: bytes) -> int:
         if separator and key.endswith(".damage.packets_sent") and value.isdigit():
             total += int(value)
     return total
+
+
+async def save_failure(session: XpraSession) -> None:
+    """Keep the screen and the server's state; never hide the real failure."""
+    save_screen(FAILURE_SCREEN)
+    with suppress(OSError, RuntimeError, SSHError, TimeoutError):
+        Path(FAILURE_INFO).write_bytes(await server_info(session))
 
 
 async def server_info(session: XpraSession) -> bytes:

@@ -264,6 +264,11 @@ matrix reaches its end. Then run one complete `make live-test` without
 the same resume procedure from the failed case and finish with another
 complete run.
 
+Never dismiss an intermittent live failure with a rerun. Reproduce it with
+`make live-repeat LIVE_CASE=<case> LIVE_COUNT=<n>`, under a CPU limit when it
+needs load, and explain it from the evidence it keeps in `.artifacts/live/`. A
+defect of the Xpra fork becomes a task for the fork, never a workaround here.
+
 Workflows are triggers: every step is an external action pinned to one full
 commit SHA or one `make` target, and every decision is tested,
 standard-library-only Python under `.github/scripts/` behind a `make github-*`

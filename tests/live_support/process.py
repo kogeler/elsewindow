@@ -20,6 +20,10 @@ from typing import Any, Literal
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 LIVE_DRIVER = PROJECT_ROOT / "tests/live_xpra_e2e.py"
 LIVE_EVIDENCE_PREFIX = "elsewindow-live-evidence: "
+# The driver leaves the client's screen and the server's public state here when a
+# case fails.
+FAILURE_SCREEN = "/tmp/elsewindow-live-failure.png"
+FAILURE_INFO = "/tmp/elsewindow-live-failure.info"
 TARGET_ALIAS = "elsewindow-podman-e2e"
 # The same target behind a ProxyCommand, which QUIC cannot follow.
 PROXIED_ALIAS = "elsewindow-podman-e2e-proxied"
@@ -92,6 +96,8 @@ class Arguments:
     client_image: str
     preflight_only: bool
     from_case: str | None = None
+    repeat_case: str | None = None
+    repeat_count: int = 1
 
 
 @dataclass(frozen=True, slots=True)
