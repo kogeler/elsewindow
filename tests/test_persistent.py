@@ -1248,3 +1248,32 @@ def test_the_client_accepts_only_a_list_of_stopped_applications() -> None:
             await sessions.running("/opt/xpra/xpra")
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("list_status", "users", "expected"),
+    [
+        (0, "", False),
+        (0, "4242424 someone\n", False),
+        # Known to logind, so the first failure has another reason.
+        (0, f"{os.getuid()} me\n", None),
+        (1, "", None),
+    ],
+)
+def test_an_account_that_never_logged_in_does_not_linger(
+    list_status: int,
+    users: str,
+    expected: bool | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def run(*argv: str) -> subprocess.CompletedProcess[str]:
+        if "list-users" in argv:
+            return subprocess.CompletedProcess(argv, list_status, users, "")
+        return subprocess.CompletedProcess(argv, 1, "", "not logged in or lingering")
+
+    monkeypatch.setattr(agent, "run", run)
+    if expected is None:
+        with pytest.raises(agent.AgentError):
+            agent.linger_enabled()
+    else:
+        assert agent.linger_enabled() is expected

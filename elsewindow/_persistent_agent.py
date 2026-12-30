@@ -133,6 +133,14 @@ def linger_enabled() -> bool:
         "--property=Linger",
         "--value",
     )
+    if result.returncode:
+        # logind does not know an account that has neither logged in nor lingers,
+        # which is the ordinary state inside a container.
+        users = run("/usr/bin/loginctl", "list-users", "--no-legend")
+        if users.returncode == 0 and str(os.getuid()) not in {
+            line.split()[0] for line in users.stdout.splitlines() if line.strip()
+        }:
+            return False
     if result.returncode or result.stdout.strip() not in {"yes", "no"}:
         raise AgentError(
             "persistent_systemd_unavailable",
