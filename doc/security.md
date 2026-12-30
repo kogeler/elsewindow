@@ -184,6 +184,10 @@ installed-file metadata. Elsewindow starts Xpra only from its
 [one directory](cli.md#directories) on each host and never searches `PATH` for it. Native libraries, GPU drivers, GTK, and the desktop
 helpers' system Python remain distribution-owned.
 
+The local Xpra client runs with `--seccomp=default`: Xpra restricts the system calls of
+the threads that parse and decode data from the remote host. This limits the damage of
+a decoder defect, and does not make an untrusted remote host safe.
+
 Maintainer environments beneath `.venvs/` are scoped to the local machine and
 UID. The namespace uses HMAC-SHA-256 with a fixed application-specific key,
 following the

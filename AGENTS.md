@@ -66,6 +66,12 @@ application's source tree.
 - Ordinary pull requests keep the published `.version` and accumulate
   release-worthy entries under `CHANGELOG.md` `## Unreleased`. Only deliberate
   release preparation advances the version and creates its dated section.
+- That section covers every change since the last version published on PyPI and
+  GitHub. Merge the section of a prepared but unpublished version into it.
+- Never tell the operator that a pull request or a release is ready while anything
+  is open: a check still running, a question that affects its content, or a
+  changelog, release note, or document that does not match the code. Compare them with
+  the last published version first. Until then say "not ready" and name what is missing.
 - `uv.lock` is the only universal lock: it binds the runtime pin and the
   `quality`, `test`, `package`, and `docs` groups with hashes. Every Make environment syncs the runtime pin plus one
   maintainer group with `uv sync --locked --no-build --no-install-project`.

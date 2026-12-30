@@ -87,6 +87,34 @@ CONFINEMENT: Final = (
 )
 
 
+# Shows which address of GitHub a host uses and whether it answers. An error of
+# Elsewindow alone does not tell the network of the containers from GitHub's.
+NETWORK_PROBE = """
+import socket, time
+for path in ("/etc/hosts", "/etc/resolv.conf"):
+    with open(path) as lines:
+        for line in lines:
+            if "github" in line or line.startswith("nameserver"):
+                print(f"{path}: {line.strip()}")
+for name in ("api.github.com", "github.com"):
+    try:
+        found = socket.getaddrinfo(name, 443, type=socket.SOCK_STREAM)
+    except OSError as error:
+        print(f"{name}: {error}")
+        continue
+    for family, kind, protocol, _name, address in found:
+        started = time.monotonic()
+        try:
+            with socket.socket(family, kind, protocol) as connection:
+                connection.settimeout(5)
+                connection.connect(address)
+            result = "connected"
+        except OSError as error:
+            result = str(error)
+        print(f"{name}: {address[0]} {result} in {time.monotonic() - started:.3f} s")
+"""
+
+
 def say(message: str) -> None:
     print(f"provision: {message}", file=sys.stderr, flush=True)
 
@@ -423,6 +451,22 @@ class Hosts:
         self.shell(server, f"test -s {RAN}")
         return output
 
+    def report_network(self) -> None:
+        """Print how this machine and both hosts reach GitHub; judge nothing."""
+        probes = {"this machine": [sys.executable, "-I", "-c", NETWORK_PROBE]}
+        for system in self.names:
+            probes[system] = [
+                *self.account(system),
+                "python3",
+                "-I",
+                "-c",
+                NETWORK_PROBE,
+            ]
+        for place, command in probes.items():
+            completed = run_process(command, capture_output=True)
+            text = (completed.stdout + completed.stderr).decode(errors="replace")
+            say(f"network of {place}:\n{text.rstrip()}")
+
     def digest(self, system: str, path: str = XPRA) -> str:
         return self.shell(system, 'sha256sum "$1"', path).decode().split()[0]
 
@@ -653,9 +697,11 @@ def main() -> int:
             )
         hosts = Hosts(resources, arguments.standalone)
         hosts.start(images)
+        hosts.report_network()
         try:
             accept(hosts, pinned, newest, older)
         except Exception:
+            hosts.report_network()
             for system, name in hosts.names.items():
                 journal = run_process(
                     [
