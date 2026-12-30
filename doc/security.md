@@ -127,6 +127,9 @@ from the microphone**, record what other applications play, and change every dev
 volume, for as long as the session is attached. Any process of the remote account can use the
 socket, not only the started application, and so can its root.
 
+This holds for a [container](cli.md#local-containers) as well: with `--audio` its applications can hear
+the microphone, which the container otherwise keeps from them.
+
 One private Unix socket is forwarded from the remote host to this one, only while a client is
 attached. Its remote directory has mode 0700 and belongs to one session. Nothing listens on
 TCP, on either host.
@@ -138,6 +141,10 @@ TCP, on either host.
   can use only the running master.
 - The status of `ssh` is not trusted: the remote host must find a listening socket of its own
   account.
+- A container has no SSH. A helper in it, run as the application's account, owns the socket and carries its
+  connections through one `exec` channel. Elsewindow checks every frame of it: the number of
+  connections and the data on the way are limited, and a violation ends the sound, not the session.
+  The helper can reach nothing here but the sound server.
 - The local end is a relay inside Elsewindow. It adds the credentials of your account to the data,
   as a local application does. The PulseAudio cookie is neither read, copied nor logged.
 - At the end the forwarding is withdrawn and the session's own files are removed. After a lost

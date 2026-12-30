@@ -1,12 +1,14 @@
 # Copyright (c) 2026 kogeler
 # SPDX-License-Identifier: MIT
 
-"""Opt-in sound: the local PulseAudio socket, offered through the owned SSH master.
+"""Opt-in sound: the local PulseAudio socket, offered to the remote application.
 
 The application speaks the PulseAudio protocol to a Unix socket in a private remote
-directory. The master forwards it to a relay of this process, and the relay connects
-to the local sound server. Xpra's own audio stays disabled. The remote host runs
-``main`` of this module from the source it receives with the other helpers.
+directory. The SSH master forwards it to a relay of this process, and the relay
+connects to the local sound server. A container has no SSH: there a helper owns the
+socket and carries its connections through one ``exec`` channel. Xpra's own audio stays
+disabled. The remote host runs ``main`` of this module from the source it receives with
+the other helpers.
 """
 
 from __future__ import annotations
@@ -18,9 +20,10 @@ import re
 import socket
 import stat
 import struct
+import sys
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -41,6 +44,12 @@ CONNECT_TIMEOUT = 5.0
 # A forwarding without a working local end closes a new connection at once.
 REFUSAL_SECONDS = 0.3
 BLOCK = 64 * 1024
+# One frame of the container channel: its kind, the connection, and a size.
+FRAME = struct.Struct(">BII")
+OPEN, DATA, CREDIT, CLOSE = range(4)
+# What one connection may have on the way, so that a stalled one never blocks others.
+WINDOW = 256 * 1024
+MAX_CONNECTIONS = 256
 CLEAR_FORWARDINGS = ("-o", "ClearAllForwardings=yes")
 
 
@@ -74,6 +83,167 @@ def answers(path: Path, patience: float = REFUSAL_SECONDS) -> bool:
             return True  # it waits for the client to speak first
         except OSError:
             return False
+
+
+class _Connection:
+    """One application connection, as either end of the channel sees it."""
+
+    def __init__(self) -> None:
+        self.credit = WINDOW
+        self.ready = asyncio.Event()
+        self.ready.set()
+        self.arrived: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self.unread = 0
+        self.task: asyncio.Task[None] | None = None
+
+
+class Multiplexer:
+    """Carry many socket connections over one pair of binary streams.
+
+    Both ends run this class: the one in the container accepts connections, and the one
+    with ``connect`` opens a local socket for each of them. Every size is checked, since
+    the other end is not trusted to keep the limits.
+    """
+
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        connect: Callable[
+            [], Awaitable[tuple[asyncio.StreamReader, asyncio.StreamWriter]]
+        ]
+        | None = None,
+    ) -> None:
+        self._reader = reader
+        self._writer = writer
+        self._connect = connect
+        self._sending = asyncio.Lock()
+        self._connections: dict[int, _Connection] = {}
+        self._last = 0
+
+    async def _send(self, kind: int, number: int, size: int, data: bytes = b"") -> None:
+        async with self._sending:
+            self._writer.write(FRAME.pack(kind, number, size) + data)
+            await self._writer.drain()
+
+    async def accept(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        """Carry one connection of an application until either side ends it."""
+        if len(self._connections) >= MAX_CONNECTIONS:
+            writer.close()
+            return
+        self._last += 1
+        number, connection = self._last, _Connection()
+        self._connections[number] = connection
+        connection.task = asyncio.current_task()
+        try:
+            await self._send(OPEN, number, 0)
+            await self._pump(number, connection, reader, writer)
+        except (OSError, asyncio.CancelledError):
+            writer.close()  # only the end of the whole channel cancels
+        finally:
+            self._connections.pop(number, None)
+
+    async def _open(self, number: int, connection: _Connection) -> None:
+        assert self._connect is not None
+        try:
+            try:
+                reader, writer = await self._connect()
+            except OSError:
+                await self._send(CLOSE, number, 0)
+                return
+            await self._pump(number, connection, reader, writer)
+        except OSError:
+            pass  # the channel itself is gone, and run() ends
+        finally:
+            self._connections.pop(number, None)
+
+    async def _pump(
+        self,
+        number: int,
+        connection: _Connection,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        async def outward() -> None:
+            while True:
+                await connection.ready.wait()
+                data = await reader.read(min(BLOCK, connection.credit))
+                if not data:
+                    return
+                connection.credit -= len(data)
+                if not connection.credit:
+                    connection.ready.clear()
+                await self._send(DATA, number, len(data), data)
+
+        async def inward() -> None:
+            while (data := await connection.arrived.get()) is not None:
+                writer.write(data)
+                await writer.drain()
+                connection.unread -= len(data)
+                await self._send(CREDIT, number, len(data))
+
+        sending = asyncio.create_task(outward())
+        receiving = asyncio.create_task(inward())
+        try:
+            await asyncio.wait(
+                {sending, receiving}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not receiving.done():
+                await self._send(CLOSE, number, 0)
+        finally:
+            for pump in (sending, receiving):
+                pump.cancel()
+            await asyncio.gather(sending, receiving, return_exceptions=True)
+            writer.close()
+
+    async def run(self) -> None:
+        """Serve the channel until it ends; raise ``ValueError`` on a wrong frame."""
+        try:
+            while True:
+                try:
+                    header = await self._reader.readexactly(FRAME.size)
+                    kind, number, size = FRAME.unpack(header)
+                    if kind == DATA and size > BLOCK:
+                        raise ValueError("an oversized audio frame")
+                    data = await self._reader.readexactly(size) if kind == DATA else b""
+                except asyncio.IncompleteReadError:
+                    return
+                self._receive(kind, number, size, data)
+        except OSError:
+            return
+        finally:
+            tasks = [item.task for item in self._connections.values() if item.task]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _receive(self, kind: int, number: int, size: int, data: bytes) -> None:
+        if kind == OPEN and self._connect is not None and number > self._last:
+            if len(self._connections) >= MAX_CONNECTIONS:
+                raise ValueError("too many audio connections")
+            self._last = number
+            connection = self._connections[number] = _Connection()
+            connection.task = asyncio.create_task(self._open(number, connection))
+            return
+        if kind not in {DATA, CREDIT, CLOSE} or not 0 < number <= self._last:
+            raise ValueError("an invalid audio frame")
+        found = self._connections.get(number)
+        if found is None:
+            return  # it ended here while this frame was on its way
+        if kind == CLOSE:
+            found.arrived.put_nowait(None)
+        elif kind == DATA:
+            found.unread += size
+            if not size or found.unread > WINDOW:
+                raise ValueError("an audio connection exceeds its window")
+            found.arrived.put_nowait(data)
+        else:
+            found.credit += size
+            if not size or found.credit > WINDOW:
+                raise ValueError("an invalid audio credit")
+            found.ready.set()
 
 
 # The local host --------------------------------------------------------------
@@ -331,12 +501,44 @@ def discard(place: Path) -> None:
         pass  # already gone, or somebody else's file keeps the directory
 
 
+async def serve(place: Path, token: str) -> None:
+    """Own the socket of a container's session and carry its connections.
+
+    The channel is this process's standard input and output. It ends with Elsewindow, and
+    then the socket is removed, too.
+    """
+    prepare(place, token)
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader(limit=BLOCK)
+    await loop.connect_read_pipe(
+        lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer
+    )
+    transport, protocol = await loop.connect_write_pipe(
+        lambda: asyncio.StreamReaderProtocol(asyncio.StreamReader()), sys.stdout.buffer
+    )
+    writer = asyncio.StreamWriter(transport, protocol, None, loop)
+    channel = Multiplexer(reader, writer)
+    path = place / SOCKET_NAME
+    listener = await asyncio.start_unix_server(channel.accept, path)
+    try:
+        path.chmod(0o600)
+        writer.write(json.dumps({"directory": str(place)}).encode() + b"\n")
+        await writer.drain()
+        await channel.run()
+    finally:
+        listener.close()
+        release(place, token, everything=False)
+
+
 def main(arguments: list[str]) -> int:
     """Run one remote audio operation and print one JSON reply."""
     try:
         action, session, *values = arguments
         place = directory(runtime_directory(), session)
         result: dict[str, Any] = {}
+        if action == "serve" and len(values) == 1:
+            asyncio.run(serve(place, values[0]))
+            return 0
         if action == "prepare" and len(values) == 1:
             prepare(place, values[0])
             result = {"directory": str(place)}

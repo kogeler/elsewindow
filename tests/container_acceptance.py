@@ -14,6 +14,7 @@ on a private display and has to leave nothing behind.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import os
 import re
 import secrets
@@ -22,15 +23,21 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from shutil import which
 from typing import Final
 
 ROOT: Final = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from elsewindow import xpra_host
+from tests.live_support.audio import (
+    SoundServer,
+    verify_connections,
+    verify_playback,
+)
 from tests.live_support.host_screen import HostScreen
 from tests.live_support.process import LiveFailure, run_process
 from tests.xpra_provision_acceptance import SYSTEMS, base_image, drive, require
@@ -135,6 +142,35 @@ class Box:
             "exec", self.name, *separator, "sh", "-euc", script, check=check
         )
 
+    async def _run_mux(
+        self, remote_program: str, timeout: float = 60.0, data: bytes | None = None
+    ) -> tuple[int, bytes, bytes]:
+        """Run a program as the account, for the shared sound checks."""
+        enter = (
+            ("--interactive", f"--user={ACCOUNT}", self.name)
+            if self.runtime == PODMAN
+            else (
+                self.name,
+                *("--", "setpriv", f"--reuid={ACCOUNT}", f"--regid={ACCOUNT}"),
+                *("--init-groups", "env", f"HOME={HOME}"),
+            )
+        )
+        process = await asyncio.create_subprocess_exec(
+            *(self.runtime, "exec", *enter, "sh", "-c", remote_program),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            output, errors = await asyncio.wait_for(
+                process.communicate(data or b""), timeout
+            )
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+        return process.returncode or 0, output, errors
+
     def processes(self) -> str:
         separator = ("--",) if self.runtime == LXC else ()
         return self.tool(
@@ -227,16 +263,25 @@ class Acceptance:
         require(completed.returncode == 1, f"the start was not refused:\n{output}")
         return output
 
-    def background(self, log: Path, *application: str) -> subprocess.Popen[bytes]:
+    def background(
+        self,
+        log: Path,
+        *application: str,
+        options: Sequence[str] = (),
+        environment: Mapping[str, str] | None = None,
+    ) -> subprocess.Popen[bytes]:
         with log.open("wb") as stream:
             return subprocess.Popen(
                 self.command(
-                    f"--user={ACCOUNT}", "--log-level=info", application=application
+                    f"--user={ACCOUNT}",
+                    "--log-level=info",
+                    *options,
+                    application=application,
                 ),
                 stdin=subprocess.DEVNULL,
                 stdout=stream,
                 stderr=stream,
-                env=self.environment,
+                env=self.environment | dict(environment or {}),
                 start_new_session=True,
             )
 
@@ -311,6 +356,7 @@ class Acceptance:
         self.nothing_left()
 
         self.persistence(user)
+        asyncio.run(self.sound(log))
 
         self.say("a killed client leaves nothing in the container")
         kill(self.window(log))
@@ -327,6 +373,68 @@ class Acceptance:
         require(
             status == 1 and "stopped or closed the session" in tail(log),
             f"the lost container was not reported ({status}):\n{tail(log)}",
+        )
+
+    async def sound(self, log: Path) -> None:
+        """Hear exactly what an application plays, also after a lost client."""
+        self.box.root(
+            "DEBIAN_FRONTEND=noninteractive apt-get install --yes "
+            "--no-install-recommends pulseaudio-utils"
+        )
+        # LXD's containers have a user manager, and their linger is enabled by now.
+        persistent = self.box.runtime == LXC
+        application = (
+            "/bin/sh",
+            "-c",
+            f'echo "$PULSE_SERVER $PULSE_CLIENTCONFIG $$" > {RAN}; exec sleep 3600',
+        )
+        self.say("sound arrives unchanged" + persistent * ", also after a lost client")
+        seen = []
+        for attempt in range(1 + persistent):
+            async with SoundServer("pulseaudio") as server:
+                if not attempt:
+                    self.box.root(f"rm -f {RAN}")
+                process = self.background(
+                    log,
+                    *application,
+                    options=("--audio", *(("--persistent",) if persistent else ())),
+                    environment={"PULSE_SERVER": f"unix:{server.socket}"},
+                )
+                try:
+                    wait(
+                        lambda process=process: (
+                            process.poll() is not None
+                            or "Xpra client attached" in log.read_text(errors="replace")
+                            and bool(self.box.root(f"cat {RAN}", check=False))
+                        ),
+                        "the application with sound",
+                    )
+                    place, config, pid = self.box.root(f"cat {RAN}").split()
+                    seen.append((place, config, pid))
+                    sound = {"PULSE_SERVER": place, "PULSE_CLIENTCONFIG": config}
+                    await verify_playback(self.box, server, sound)
+                    await verify_connections(self.box, sound)
+                    if persistent and not attempt:
+                        kill(process)
+                        socket = place.removeprefix("unix:")
+                        self.box.root(
+                            f"for i in $(seq 50); do test -e {socket} || exit 0; "
+                            "sleep 0.2; done; exit 1"
+                        )
+                        continue
+                    self.box.root(f"kill {pid}")
+                    status = process.wait(STEP_TIMEOUT)
+                    require(status == 0, f"the session failed ({status})")
+                except (LiveFailure, RuntimeError, ValueError, OSError) as error:
+                    raise LiveFailure(f"{error}:\n{tail(log)}") from error
+                finally:
+                    kill(process)
+        require(len(set(seen)) == 1, f"the application or its socket changed: {seen}")
+        self.nothing_left()
+        config = seen[0][1]
+        require(
+            not self.box.root(f"ls -d $(dirname {config}) 2>/dev/null || true"),
+            "the sound directory remained",
         )
 
     def persistence(self, user: str) -> None:
@@ -394,7 +502,8 @@ def main() -> int:
     parser.add_argument("--standalone", type=Path, required=True)
     arguments = parser.parse_args()
     state = xpra_host.state("client", "~/.local/bin")
-    lacking = (*state["missing"], *state["optional"])
+    lacking = [*state["missing"], *state["optional"]]
+    lacking += [name for name in ("Xvfb", "pulseaudio", "pacat") if not which(name)]
     if lacking:
         print(
             "container: this machine is the client and lacks: " + " ".join(lacking),

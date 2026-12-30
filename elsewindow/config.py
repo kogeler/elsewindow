@@ -138,12 +138,6 @@ class XpraConfig:
                     "a container has its own local data path; QUIC needs an SSH host, "
                     "so use --transport=ssh",
                 )
-            if args.audio:
-                raise SSHError(
-                    "invalid_connection",
-                    "--audio travels through SSH and does not support containers; "
-                    "use --no-audio",
-                )
             try:
                 connection = ContainerSpec(*containers[0], args.user)
             except ValueError as error:

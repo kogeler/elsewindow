@@ -30,6 +30,7 @@ from ssh_wrapper.errors import SSHError
 from elsewindow import _persistent_agent as agent
 from elsewindow import audio, cli, desktop
 from elsewindow.config import XpraConfig
+from elsewindow.container import ContainerMaster, ContainerSpec
 from elsewindow.journal import remote_argv
 from elsewindow.session import XpraSession, build_server_argv
 from tests.session_fixtures import install_programs, session_config
@@ -74,7 +75,10 @@ class SoundServer:
                 self.credentials.append(
                     struct.unpack("3i", ancillary[0][2]) if ancillary else None
                 )
-                connection.sendall(data)
+                try:
+                    connection.sendall(data)
+                except OSError:
+                    return  # the client left without reading its echo
 
     def close(self) -> None:
         self.listener.shutdown(socket.SHUT_RDWR)
@@ -136,12 +140,11 @@ def test_an_own_pulse_setting_conflicts_only_with_audio(
 
 
 @pytest.mark.parametrize("runtime", ["podman", "lxc"])
-def test_containers_have_no_audio(
+def test_containers_take_the_flag_too(
     runtime: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     install_programs(tmp_path, monkeypatch)
-    with pytest.raises(SSHError, match="does not support containers"):
-        configure(f"--{runtime}=box", "--audio")
+    assert configure(f"--{runtime}=box", "--audio").audio is True
 
 
 # Commands --------------------------------------------------------------------
@@ -548,6 +551,158 @@ def test_a_lost_master_is_not_used_again(
     asyncio.run(run())
     assert operations[-1] == "check"
     assert audio.RELAY_NAME not in remains(short)
+
+
+# The container channel --------------------------------------------------------
+
+
+@pytest.fixture
+def boxed(
+    tmp_path: Path, short: Path, server: SoundServer, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[XpraSession]:
+    """A container session whose container is this machine."""
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(short))
+    monkeypatch.delenv("PULSE_SERVER", raising=False)
+    created = XpraSession(
+        dataclasses.replace(
+            session_config(tmp_path),
+            audio=True,
+            connection=ContainerSpec("lxc", "box", "app"),
+        )
+    )
+    created.master.runtime_dir = short
+
+    async def ready(_self: ContainerMaster) -> None: ...
+
+    monkeypatch.setattr(ContainerMaster, "ensure_ready", ready)
+    monkeypatch.setattr(
+        ContainerMaster,
+        "command_argv",
+        lambda _self, program: ["/bin/sh", "-c", program],
+    )
+    yield created
+    created.journal.close()
+    assert server.listener
+
+
+def test_a_container_carries_many_connections_exactly(
+    boxed: XpraSession, short: Path, server: SoundServer
+) -> None:
+    async def exchange(path: str, data: bytes) -> None:
+        reader, writer = await asyncio.open_unix_connection(path)
+
+        async def send() -> None:
+            writer.write(data)
+            await writer.drain()
+
+        sending = asyncio.create_task(send())
+        assert await reader.readexactly(len(data)) == data
+        await sending
+        writer.close()
+
+    async def run() -> None:
+        boxed._find_local_audio()
+        try:
+            await boxed._open_audio(boxed.session_id)
+            path = boxed._audio_socket
+            assert path is not None and Path(path).stat().st_mode & 0o777 == 0o600
+            # This one never reads its echo, which must not stop the others.
+            _reader, stalled = await asyncio.open_unix_connection(path, limit=1024)
+            stalled.write(bytes(4 * 1024 * 1024))
+            await asyncio.wait_for(
+                asyncio.gather(
+                    *(exchange(path, os.urandom(1024 * 1024)) for _ in range(8))
+                ),
+                30,
+            )
+            stalled.close()
+        finally:
+            await boxed._close_audio()
+
+    asyncio.run(run())
+    assert remains(short) == []
+    assert set(server.credentials) == {(os.getpid(), os.getuid(), os.getgid())}
+
+
+def test_a_lost_container_channel_removes_its_socket_and_is_reported(
+    boxed: XpraSession, short: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    messages: list[str] = []
+    monkeypatch.setattr(
+        boxed.journal, "emit", lambda _priority, text, **_options: messages.append(text)
+    )
+
+    async def run() -> None:
+        boxed._find_local_audio()
+        await boxed._open_audio(boxed.session_id)
+        assert boxed._audio_channel is not None and boxed._audio_socket is not None
+        assert boxed._audio_channel.stdin is not None
+        boxed._audio_channel.stdin.close()
+        while Path(boxed._audio_socket).exists():
+            await asyncio.sleep(0.02)
+        assert boxed._audio_service is not None
+        await boxed._audio_service
+        await boxed._close_audio()
+
+    asyncio.run(asyncio.wait_for(run(), 20))
+    assert any("continues without sound" in text for text in messages)
+    assert remains(short) == []
+
+
+def test_a_container_that_cannot_serve_sound_is_an_error(
+    boxed: XpraSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        ContainerMaster, "command_argv", lambda _self, _program: ["/bin/false"]
+    )
+
+    async def run() -> None:
+        boxed._find_local_audio()
+        try:
+            await boxed._open_audio(boxed.session_id)
+        finally:
+            await boxed._close_audio()
+
+    with pytest.raises(SSHError, match="cannot prepare the sound socket"):
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "frames",
+    [
+        [(audio.OPEN, 0, b"")],
+        [(9, 1, b"")],
+        [(audio.DATA, 1, b"x")],
+        [(audio.OPEN, 1, b""), (audio.OPEN, 1, b"")],
+        [(audio.OPEN, 1, b""), (audio.DATA, 1, b"")],
+        [(audio.OPEN, 1, b""), (audio.DATA, 1, bytes(audio.BLOCK + 1))],
+        [(audio.OPEN, 1, b""), *[(audio.DATA, 1, bytes(audio.BLOCK))] * 5],
+        [(audio.OPEN, 1, b""), (audio.CREDIT, 1, b"")],
+        [(audio.OPEN, number, b"") for number in range(1, audio.MAX_CONNECTIONS + 2)],
+    ],
+)
+def test_a_container_cannot_exceed_the_limits(
+    frames: list[tuple[int, int, bytes]], short: Path
+) -> None:
+    async def never() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        await asyncio.sleep(60)
+        raise OSError
+
+    async def run() -> None:
+        with listen(short / "sink") as listener:
+            _reader, writer = await asyncio.open_unix_connection(short / "sink")
+            reader = asyncio.StreamReader()
+            for kind, number, data in frames:
+                reader.feed_data(audio.FRAME.pack(kind, number, len(data)) + data)
+            reader.feed_eof()
+            try:
+                with pytest.raises(ValueError):
+                    await audio.Multiplexer(reader, writer, never).run()
+            finally:
+                writer.close()
+            assert listener
+
+    asyncio.run(asyncio.wait_for(run(), 10))
 
 
 # Persistent sessions ---------------------------------------------------------

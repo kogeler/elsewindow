@@ -15,9 +15,7 @@ import tempfile
 from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
-from typing import Self
-
-from elsewindow.session import XpraSession
+from typing import Protocol, Self
 
 RATE = 44100
 SAMPLE = ("--raw", "--format=s24le", f"--rate={RATE}", "--channels=2")
@@ -40,6 +38,14 @@ context.properties = {{
     default.clock.allowed-rates = [ {rate} ]
 }}
 """
+
+
+class Remote(Protocol):
+    """Whatever runs a program beside the application: a session or a test."""
+
+    async def _run_mux(
+        self, remote_program: str, timeout: float = ..., data: bytes | None = ...
+    ) -> tuple[int, bytes, bytes]: ...
 
 
 def recorded_sound() -> bytes:
@@ -182,7 +188,7 @@ class SoundServer:
         self._directory.cleanup()
 
 
-async def application_sound(session: XpraSession, marker: str) -> dict[str, str]:
+async def application_sound(session: Remote, marker: str) -> dict[str, str]:
     """Read the sound variables of the running application itself."""
     program = (
         "import json,sys;pid=open(sys.argv[1]).read().split()[0];"
@@ -200,7 +206,7 @@ async def application_sound(session: XpraSession, marker: str) -> dict[str, str]
     return value
 
 
-async def verify_connections(session: XpraSession, sound: Mapping[str, str]) -> None:
+async def verify_connections(session: Remote, sound: Mapping[str, str]) -> None:
     """Every connection must be let in, however fast its first message arrives."""
     count = (
         f"seq {CONNECTIONS} | xargs -P {PARALLEL} -I_ sh -c "
@@ -215,7 +221,7 @@ async def verify_connections(session: XpraSession, sound: Mapping[str, str]) -> 
 
 
 async def verify_playback(
-    session: XpraSession, server: SoundServer, sound: Mapping[str, str]
+    session: Remote, server: SoundServer, sound: Mapping[str, str]
 ) -> None:
     """Play from the target and find exactly the same bytes in the local sink."""
     pcm = recorded_sound()

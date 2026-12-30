@@ -108,12 +108,13 @@ make container-test CONTAINER_RUNTIME=lxc
 This starts one bare Debian 13 and one bare Ubuntu 26.04 container and adds only an
 account. The built standalone Elsewindow then provides Python, the libraries and the
 [pinned Xpra](#pinned-xpra-test-release), shows a real window on a private Xvfb, and
-clicks it. Further cases cover refused names and accounts, a killed client, a stopped
+clicks it. Its sound has to arrive in a private PulseAudio byte by byte, for LXD
+also after the client was killed. Further cases cover refused names and accounts, a killed client, a stopped
 container, and persistence: LXD containers run systemd and keep the application, while
 the Podman ones do not and fall back to an ordinary session.
 
 Podman or LXD is a part of the tested path, so unlike the other gates this one uses the
-machine itself as the client. It needs Xvfb, Xpra's client packages and the selected
+machine itself as the client. It needs Xvfb, PulseAudio, Xpra's client packages and the selected
 runtime, names missing packages, and changes nothing outside its own containers and a
 temporary directory. CI runs it for both runtimes on both architectures;
 `make container-test-host` prepares only the disposable runners.

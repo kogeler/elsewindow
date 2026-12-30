@@ -5,7 +5,7 @@
 
 """Turn a disposable GitHub runner into a client for ``make container-test``.
 
-It installs the client packages of Xpra, Xvfb and, for LXD, its snap. It changes
+It installs the client packages of Xpra, Xvfb, PulseAudio and, for LXD, its snap. It changes
 the machine, so it refuses to run anywhere else.
 """
 
@@ -41,6 +41,8 @@ def commands(runtime: str, architecture: str, *, docker: bool) -> list[tuple[str
             "--no-install-recommends",
             *required,
             *optional,
+            "pulseaudio",
+            "pulseaudio-utils",
             "xvfb",
         ),
     ]

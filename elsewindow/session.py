@@ -590,6 +590,8 @@ class XpraSession:
         self._audio_socket: str | None = None
         self._audio_environment: dict[str, str] | None = None
         self._audio_forwarded = False
+        self._audio_channel: asyncio.subprocess.Process | None = None
+        self._audio_service: asyncio.Task[None] | None = None
 
     @property
     def quic(self) -> bool:
@@ -1290,23 +1292,26 @@ class XpraSession:
             )
         self._audio_relay = audio.AudioRelay(server)
 
-    async def _audio_call(self, action: str, *arguments: str) -> dict[str, Any]:
+    def _audio_command(self, action: str, *arguments: str) -> str:
         assert self._audio_session is not None
-        status, stdout, _stderr = await self._run_mux(
-            shlex.join(
-                (
-                    "python3",
-                    "-c",
-                    REMOTE_LOADER,
-                    remote_source(
-                        "from elsewindow.audio import main\n"
-                        "raise SystemExit(main(sys.argv[2:]))"
-                    ),
-                    action,
-                    self._audio_session,
-                    *arguments,
-                )
+        return shlex.join(
+            (
+                "python3",
+                "-c",
+                REMOTE_LOADER,
+                remote_source(
+                    "from elsewindow.audio import main\n"
+                    "raise SystemExit(main(sys.argv[2:]))"
+                ),
+                action,
+                self._audio_session,
+                *arguments,
             )
+        )
+
+    async def _audio_call(self, action: str, *arguments: str) -> dict[str, Any]:
+        status, stdout, _stderr = await self._run_mux(
+            self._audio_command(action, *arguments)
         )
         try:
             result = json.loads(stdout)
@@ -1347,11 +1352,11 @@ class XpraSession:
         assert self.master.runtime_dir is not None
         await relay.start(self.master.runtime_dir)
         self._audio_session = session
+        if self.container is not None:
+            await self._serve_container_audio(relay)
+            return
         place = (await self._audio_call("prepare", self._audio_token)).get("directory")
-        if not isinstance(place, str) or not place.startswith("/"):
-            raise SSHError("audio_failed", "invalid remote audio directory")
-        self._audio_environment = audio.environment(Path(place))
-        self._audio_socket = f"{place}/{audio.SOCKET_NAME}"
+        self._use_audio_directory(place)
         self._audio_forwarded = True
         status = await self._audio_control("forward")
         # ssh can report success without a socket, so only the remote host decides.
@@ -1363,6 +1368,67 @@ class XpraSession:
                 "AllowTcpForwarding, without DisableForwarding",
             )
         self.journal.emit(PRIORITIES["info"], "sound is forwarded through SSH")
+
+    def _use_audio_directory(self, place: Any) -> None:
+        if not isinstance(place, str) or not place.startswith("/"):
+            raise SSHError("audio_failed", "invalid remote audio directory")
+        self._audio_environment = audio.environment(Path(place))
+        self._audio_socket = f"{place}/{audio.SOCKET_NAME}"
+
+    async def _serve_container_audio(self, relay: audio.AudioRelay) -> None:
+        """Carry the container's sound socket through one more exec channel."""
+        await self.master.ensure_ready()
+        process = await asyncio.create_subprocess_exec(
+            *self.master.command_argv(self._audio_command("serve", self._audio_token)),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self._audio_channel = process
+        assert process.stdin is not None and process.stdout is not None
+        try:
+            line = await asyncio.wait_for(process.stdout.readline(), CAPABILITY_TIMEOUT)
+            self._use_audio_directory(json.loads(line)["directory"])
+        except (TimeoutError, ValueError, KeyError, TypeError):
+            raise SSHError(
+                "audio_failed", "the container cannot prepare the sound socket"
+            ) from None
+        path = relay.path
+        assert path is not None
+        channel = audio.Multiplexer(
+            process.stdout, process.stdin, lambda: asyncio.open_unix_connection(path)
+        )
+        self._audio_service = asyncio.create_task(self._watch_audio(channel))
+        if (await self._audio_call("check")).get("listening") is not True:
+            raise SSHError(
+                "audio_failed", "the container's sound socket does not answer"
+            )
+        self.journal.emit(PRIORITIES["info"], "sound is forwarded from the container")
+
+    async def _watch_audio(self, channel: audio.Multiplexer) -> None:
+        """Sound never owns the application's lifetime, but its loss is reported."""
+        try:
+            await channel.run()
+        except ValueError:
+            pass
+        self.journal.emit(
+            PRIORITIES["warning"],
+            "The sound channel of the container ended; the application continues "
+            "without sound.",
+        )
+
+    async def _close_audio_channel(self) -> None:
+        if self._audio_service is not None:
+            self._audio_service.cancel()
+            await asyncio.gather(self._audio_service, return_exceptions=True)
+        process = self._audio_channel
+        if process is not None:
+            if process.stdin is not None:
+                process.stdin.close()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(process.wait(), LOCAL_PROCESS_STOP_TIMEOUT)
+            await _terminate_local(process)
 
     async def _close_audio(self) -> None:
         """Withdraw the forwarding and this connection's own remote files."""
@@ -1388,6 +1454,7 @@ class XpraSession:
                 "without this connection, and the next one replaces it.",
             )
         finally:
+            await self._close_audio_channel()
             await relay.close()
 
     async def _resolve_quic_host(self) -> str:

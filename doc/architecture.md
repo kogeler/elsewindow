@@ -116,6 +116,13 @@ inert source with the other remote helpers.
 5. At the end the client cancels the forwarding and removes its files. The remote relay, or the
    persistent service, removes the directory when the application ends without its client.
 
+In a container `sshd` is missing, so step 3 differs: a helper from the same module owns the remote
+socket, and `Multiplexer` carries its connections as frames through the standard streams of one `exec`
+process to the same relay. Podman could hand over the connections themselves, but LXD could not, and
+one way for both is simpler; sound needs only about 2 Mbit/s. Each connection has a window of
+256 KiB in each direction, so an application that stops reading holds up only itself. If the channel
+ends, the session warns and continues without sound.
+
 The relay exists because of how PulseAudio identifies clients: by the process credentials of the
 first message. Its library attaches them, `ssh` does not, and the kernel supplies them only after the
 server has asked for them, some hundred microseconds after `accept`. Messages that arrive earlier are

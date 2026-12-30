@@ -58,7 +58,7 @@ are checked against the current CLI parser by the test suite.
 | `--quic-ports` | `ELSEWINDOW_QUIC_PORTS` | `14600-14615` | Select the remote UDP ports a new QUIC listener tries in order. |
 | `--quic-bind` | `ELSEWINDOW_QUIC_BIND` | — | Restrict a new QUIC listener to literal remote addresses; repeat as needed. Without it, every IPv4 and IPv6 address. |
 | `--quic-host` | `ELSEWINDOW_QUIC_HOST` | — | Select the host the client reaches over QUIC instead of the SSH host or alias `HostName`. |
-| `--audio`, `--no-audio` | `ELSEWINDOW_AUDIO` | disabled | [Play the application's sound](#sound) here through SSH. Gives the remote account the whole local sound server, including the microphone. |
+| `--audio`, `--no-audio` | `ELSEWINDOW_AUDIO` | disabled | [Play the application's sound](#sound) here. Gives the remote account the whole local sound server, including the microphone. |
 | `--client-xpra-dir` | `ELSEWINDOW_CLIENT_XPRA_DIR` | `~/.local/bin` | [Directory](#directories) of the standalone Xpra on the client. |
 | `--server-xpra-dir` | `ELSEWINDOW_SERVER_XPRA_DIR` | `~/.local/bin` | [Directory](#directories) of the standalone Xpra on the remote host. |
 | `--xpra-upgrade` | `ELSEWINDOW_XPRA_UPGRADE` | — | Put the newest Xpra release, or the one named by the value, [on both hosts](#releases-and-updates). |
@@ -304,7 +304,7 @@ elsewindow --lxc workstation --user app -- xterm
 
 An application that supports both X11 and Wayland may need its own option for Wayland, as
 on every remote host, because the session has no X11 display.
-[`--audio`](#sound) does not support containers and is refused. If the container stops, the session ends with `connection_lost`.
+[`--audio`](#sound) works here as with an SSH host. If the container stops, the session ends with `connection_lost`.
 
 ## Profiles And Clipboard
 
@@ -523,6 +523,7 @@ this desktop. It is off by default:
 
 ```bash
 elsewindow --ssh-alias workstation --audio -- spotify
+elsewindow --podman toolbox --user app --audio -- spotify --ozone-platform=wayland
 ```
 
 **The flag gives the remote account access to the whole local sound server**, as every
@@ -531,9 +532,11 @@ applications play, and change volumes and devices. Use it only with a host and a
 application that you trust with that. See the [security model](security.md#sound).
 
 The application speaks the PulseAudio protocol to a Unix socket in a private directory of
-the remote account, and the owned SSH master carries it here. The samples stay as they
+the remote account. The owned SSH master carries it here, or for a
+[local container](#local-containers) one more `exec` channel. The samples stay as they
 are; there is no codec. Xpra's own audio stays disabled, no TCP port is opened, and
-there is no second SSH connection or authentication.
+there is no second SSH connection or authentication. A container needs no shared socket or
+other preparation.
 
 - **Local server.** `PULSE_SERVER` is used if it names a Unix socket, otherwise
   `$XDG_RUNTIME_DIR/pulse/native`. A server on TCP is not supported: such a value is

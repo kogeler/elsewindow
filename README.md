@@ -68,8 +68,8 @@ elsewindow --podman toolbox --user app -- xterm
 elsewindow --lxc workstation --user app -- xterm
 ```
 
-Add [`--audio`](doc/cli.md#sound) to hear an application of an SSH host. The option gives the
-remote account the whole local sound server, including the microphone:
+Add [`--audio`](doc/cli.md#sound) to hear the application, of an SSH host or a container. The option
+gives the remote account the whole local sound server, including the microphone:
 
 ```bash
 elsewindow --ssh-alias workstation --audio -- spotify

@@ -272,7 +272,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--audio",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="play the application's sound through SSH; gives the remote account the whole local sound server, including the microphone",
+        help="play the application's sound here; gives the remote account the whole local sound server, including the microphone",
     )
     parser.add_argument(
         "--client-xpra-dir",

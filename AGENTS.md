@@ -21,7 +21,7 @@ application's source tree.
   policy, TLS material, the one-time secret and the remote listener checks.
   `container.py` owns local Podman and LXD containers in the place of an SSH host.
   `audio.py` owns the opt-in sound path on both hosts: the relay, the one forwarding
-  request, and the remote directory.
+  request, the container's channel, and the remote directory.
   `desktop.py` owns optional desktop prerequisites and foreground portal helpers.
   `provision.py`, `xpra_release.py` and `xpra_host.py` put one release of the
   fork's Xpra on both hosts; `xpra_host.py` runs on either of them, imports only the
@@ -134,8 +134,9 @@ alone, and `PULSE_SERVER`, which names the local sound server for `--audio`.
 - Forward sound only with `--audio`: one Unix socket through the owned master, never through
   Xpra, TCP or another connection. Only `audio.control_argv` may omit `ClearAllForwardings`,
   and only together with `-F none`, since the operator's configuration can name forwardings of
-  its own. Never trust the status of `ssh -O forward`; never read, copy or log the PulseAudio
-  cookie. Containers have no `--audio`.
+  its own. In a container, one `exec` channel carries the socket instead, with bounded
+  frames. Never trust the status of `ssh -O forward`; never read, copy or log the PulseAudio
+  cookie.
 - Open no other forwarding and no Xpra TCP listener, and open an Xpra UDP listener only
   with `--transport=quic`. `elsewindow/quic.py` owns that listener's policy:
   its port range, bind plan, TLS material, secret lifetime and Xpra options.
