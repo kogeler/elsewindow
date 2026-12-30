@@ -56,6 +56,7 @@ QUIC_SCHEMA = 2
 SCHEMAS = frozenset({SCHEMA, QUIC_SCHEMA})
 MAX_BYTES = 128 * 1024
 COMMAND_TIMEOUT = 15
+RUNTIME_BASE = Path("/run/user")
 LOADER = REMOTE_LOADER
 APP_LOADER = APPLICATION_LOADER
 IDENTITY = re.compile(r"[a-f0-9]{64}")
@@ -119,7 +120,7 @@ def secure_directory(path: Path, *, create: bool = False) -> Path:
 
 
 def runtime_directory() -> Path:
-    runtime = secure_directory(Path("/run/user") / str(os.getuid()))
+    runtime = secure_directory(RUNTIME_BASE / str(os.getuid()))
     os.environ["XDG_RUNTIME_DIR"] = str(runtime)
     os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={runtime}/bus"
     return runtime
@@ -248,16 +249,31 @@ def state_root() -> Path:
     return secure_directory(runtime_directory() / "elsewindow-persistent", create=True)
 
 
+def recorded_root() -> Path | None:
+    """Return where this account's sessions are recorded, or None without any.
+
+    A container can have a runtime directory of another owner, for example because
+    sockets of its host are mounted there. No session was ever recorded in such a
+    place, so it is no reason to refuse an ordinary one.
+    """
+    runtime = RUNTIME_BASE / str(os.getuid())
+    try:
+        if runtime.lstat().st_uid != os.getuid():
+            return None
+        (runtime / "elsewindow-persistent").lstat()
+    except (FileNotFoundError, PermissionError):
+        return None
+    return secure_directory(secure_directory(runtime) / "elsewindow-persistent")
+
+
 def ordinary_fallback(request: dict[str, Any]) -> dict[str, bool]:
     """Never turn a failed resume into a second application instance."""
     application = canonical_application(
         request["application"], request_environment(request)
     )
     key = digest(application)
-    try:
-        runtime = secure_directory(Path("/run/user") / str(os.getuid()))
-        root = secure_directory(runtime / "elsewindow-persistent")
-    except FileNotFoundError:
+    root = recorded_root()
+    if root is None:
         return {"allowed": True}
     with locked(root, key):
         return {"allowed": read_record(root, key) is None}
@@ -723,10 +739,10 @@ def xpra_place(location: str) -> Path:
 def sessions_on(location: str) -> list[tuple[str, str]]:
     """Return the unit and application of each owned service on this Xpra."""
     executable = xpra_place(location)
-    try:
-        root = secure_directory(runtime_directory() / "elsewindow-persistent")
-    except FileNotFoundError:
+    root = recorded_root()
+    if root is None:
         return []
+    runtime_directory()  # for systemctl
     found: list[tuple[str, str]] = []
     for path in sorted(root.glob("*.json")):
         key = path.stem

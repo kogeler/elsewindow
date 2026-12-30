@@ -135,6 +135,8 @@ class Box:
                 "the network of the container",
             )
         self.root(f"useradd --create-home --shell /bin/bash {ACCOUNT}")
+        # As after mounting a socket of the host there: it belongs to root.
+        self.root(f"mkdir -p /run/user/$(id -u {ACCOUNT})")
 
     def root(self, script: str, *, check: bool = True) -> str:
         separator = ("--",) if self.runtime == LXC else ()
