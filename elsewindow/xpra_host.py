@@ -61,7 +61,9 @@ USER_AGENT = "elsewindow-release/1"
 # The interpreter of the standalone Elsewindow brings no certificates of its own.
 SYSTEM_CERTIFICATES = "/etc/ssl/certs/ca-certificates.crt"
 HTTP_TIMEOUT = 60.0
-HTTP_ATTEMPTS = 4
+# Each pause is twice the one before, half a minute in all: GitHub can refuse
+# connections for longer than a few seconds.
+HTTP_ATTEMPTS = 5
 HTTP_RETRY_SECONDS = 2.0
 TRANSIENT_STATUSES = frozenset({500, 502, 503, 504})
 LOCK_SECONDS = 1800.0
@@ -381,7 +383,7 @@ def retry_transient(operation: Callable[[], Result]) -> Result:  # noqa: UP047
         except (OSError, http.client.HTTPException) as error:
             if not is_transient(error):
                 raise
-        time.sleep(HTTP_RETRY_SECONDS * attempt)
+        time.sleep(HTTP_RETRY_SECONDS * 2 ** (attempt - 1))
     return operation()
 
 

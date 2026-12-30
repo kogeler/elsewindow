@@ -182,7 +182,7 @@ The client asks the GitHub API once for the release. Each host then downloads it
 build, about 80 MB, from `github.com` and compares its size and SHA-256 digest with
 the release. Only when both hosts are ready are the files replaced, each in one step;
 a failed download changes neither host. A download that fails because of the
-network is repeated up to three times. If the anonymous request limit of the GitHub
+network is repeated up to four times within half a minute, and so is a request to the API. If the anonymous request limit of the GitHub
 API is used up, set `GITHUB_TOKEN`: the client sends it to `api.github.com` only.
 
 Replacing the remote file **stops the account's running
