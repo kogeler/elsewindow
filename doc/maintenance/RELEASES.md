@@ -54,8 +54,14 @@ publishes the immutable `vX.Y.Z` release.
 
 A release run that awaits the `pypi` approval stays open, and release runs of
 `main` never overlap: the run of a later push waits until the open one is approved,
-rejected or cancelled. To skip a prepared version, cancel its waiting run before the
-next version is merged. The skipped version then stays only in the changelog.
+rejected or cancelled. To skip a prepared version, cancel its waiting run, and move its
+changelog section into that of the next version before that one is merged. The release
+notes hold only the section of the released version, so a section left behind would
+never be published. Describe the changes since the last published version, without
+steps that exist only in the skipped one.
+
+Never edit the notes of a published release on GitHub: the state job compares them with
+the tagged `CHANGELOG.md`, and every later `main` push would fail.
 
 The repository settings that publication relies on are:
 
