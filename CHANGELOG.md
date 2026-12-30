@@ -49,6 +49,9 @@ All notable changes to Elsewindow are documented here.
   account without that right got the question too, and the installation failed after your
   consent. Now Elsewindow finds that out first and names the command for the administrator.
 - Do not report the portal file dialogs as disabled when a session is just ending.
+- Windows of Chromium, Electron, Qt, and other applications that leave their frame to the
+  desktop have a title bar and can be closed with it. This needs the fork's Xpra
+  `8.0-r44876-7` or newer on the remote host, which `--xpra-upgrade` brings to both hosts.
 
 ## [0.5.0] - 2026-12-30
 

@@ -598,6 +598,9 @@ need its own option for Wayland, such as `--ozone-platform=wayland` for many Chr
 Electron applications. If an application fails within ten seconds of its start, Elsewindow
 reminds you of that.
 
+If such an application has no title bar or cannot be closed with it, the remote Xpra is older
+than `8.0-r44876-7`. Update both hosts with `--xpra-upgrade`.
+
 ### Optional Desktop Features
 
 `--diagnose` reports local optional support once the essential local setup is
