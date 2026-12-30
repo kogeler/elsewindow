@@ -50,7 +50,9 @@ FRAME = struct.Struct(">BII")
 OPEN, DATA, CREDIT, CLOSE = range(4)
 # What one connection may have on the way, so that a stalled one never blocks others.
 WINDOW = 256 * 1024
-MAX_CONNECTIONS = 256
+MAX_CONNECTIONS = 128
+# The local end may still be closing connections that the other one has forgotten.
+MAX_LOCAL_CONNECTIONS = 2 * MAX_CONNECTIONS
 CLEAR_FORWARDINGS = ("-o", "ClearAllForwardings=yes")
 
 
@@ -220,7 +222,8 @@ class Multiplexer:
             await asyncio.wait(
                 {sending, receiving}, return_when=asyncio.FIRST_COMPLETED
             )
-            if not receiving.done():
+            # Only the other end's own CLOSE finishes the receiving side without an error.
+            if not receiving.done() or receiving.exception() is not None:
                 await self._send(CLOSE, number, 0)
         finally:
             for pump in (sending, receiving):
@@ -251,7 +254,7 @@ class Multiplexer:
 
     def _receive(self, kind: int, number: int, size: int, data: bytes) -> None:
         if kind == OPEN and self._connect is not None and number > self._last:
-            if len(self._connections) >= MAX_CONNECTIONS:
+            if len(self._connections) >= MAX_LOCAL_CONNECTIONS:
                 raise ValueError("too many audio connections")
             self._last = number
             connection = self._connections[number] = _Connection()
@@ -281,10 +284,14 @@ class Multiplexer:
 
 def local_server(variables: Mapping[str, str]) -> tuple[Path, bool]:
     """Find the local sound server; the flag tells of a server that is no socket."""
-    named = re.sub(r"^\{[^{}]*\}", "", variables.get("PULSE_SERVER", "").strip())
-    named = named.removeprefix("unix:")
-    ignored = bool(named) and not named.startswith("/")
-    if named.startswith("/"):
+    # It can list several servers, each with the machine that it is meant for.
+    listed = [
+        re.sub(r"^\{[^{}]*\}", "", item).removeprefix("unix:")
+        for item in variables.get("PULSE_SERVER", "").split()
+    ]
+    named = next((item for item in listed if item.startswith("/")), None)
+    ignored = bool(listed) and named is None
+    if named is not None:
         path = Path(named)
     else:
         runtime = variables.get("XDG_RUNTIME_DIR", "")
@@ -359,6 +366,8 @@ class AudioRelay:
     def __init__(self, server: Path) -> None:
         self.server = server
         self.path: Path | None = None
+        # Set once a connection has come all the way to the sound server.
+        self.reached = asyncio.Event()
         self._listener: asyncio.Server | None = None
         self._connections: set[asyncio.Task[None]] = set()
 
@@ -372,6 +381,9 @@ class AudioRelay:
     async def _accept(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        if len(self._connections) >= MAX_LOCAL_CONNECTIONS:
+            writer.close()
+            return
         task = asyncio.current_task()
         assert task is not None
         self._connections.add(task)
@@ -390,6 +402,7 @@ class AudioRelay:
     ) -> None:
         loop = asyncio.get_running_loop()
         with await connect(self.server) as server:
+            self.reached.set()
 
             async def outward() -> None:
                 while data := await reader.read(BLOCK):
@@ -425,7 +438,7 @@ class AudioRelay:
 async def send_with_credentials(connection: socket.socket, data: bytes) -> None:
     """Send everything, naming this process as the sender like libpulse does."""
     loop = asyncio.get_running_loop()
-    credentials = struct.pack("3i", os.getpid(), os.getuid(), os.getgid())
+    credentials = struct.pack("iII", os.getpid(), os.getuid(), os.getgid())
     ancillary = [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, credentials)]
     view = memoryview(data)
     while view:

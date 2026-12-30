@@ -561,7 +561,9 @@ def ensure(request: dict[str, Any], source: str) -> dict[str, Any]:
     if level not in LOG_LEVELS:
         raise AgentError("invalid_configuration", "invalid logging policy")
     root = state_root()
-    if type(request.get("audio", False)) is not bool:
+    if any(
+        type(request.get(name, False)) is not bool for name in ("audio", "existing")
+    ):
         raise AgentError("invalid_configuration", "invalid persistent audio policy")
     with_audio = request.get("audio", False)
     place = audio.directory(str(root.parent), session)
@@ -632,6 +634,8 @@ def ensure(request: dict[str, Any], source: str) -> dict[str, Any]:
                 "persistent_busy",
                 "the previous persistent service is still stopping; retry shortly",
             )
+        if request.get("existing"):
+            return {"absent": True}
         if with_audio and not audio.listening(place):
             # An ending service of this session has just removed the directory.
             raise AgentError(

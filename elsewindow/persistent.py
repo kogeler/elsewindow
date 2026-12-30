@@ -270,29 +270,36 @@ class PersistentSession:
         server_features: dict[str, Any] | None = None,
         quic_listener: dict[str, Any] | None = None,
         audio: bool = False,
-    ) -> None:
-        """Create or select the service; a new one gets any requested listener."""
+        existing: bool = False,
+    ) -> bool:
+        """Create or select the service; a new one gets any requested listener.
+
+        With ``existing`` nothing is created, and False says that none runs.
+        """
         if not self._prepared:
             await self._check_prerequisites()
-        self._record(
-            await self.call(
-                "ensure",
-                {
-                    "application": list(application),
-                    "application_environment": self.application_environment,
-                    "server": _server_template(server),
-                    "requested_server": _server_template(requested_server or server),
-                    "server_features": server_features,
-                    "quic": quic_listener,
-                }
-                | ({"audio": True} if audio else {}),
-            )
+        result = await self.call(
+            "ensure",
+            {
+                "application": list(application),
+                "application_environment": self.application_environment,
+                "server": _server_template(server),
+                "requested_server": _server_template(requested_server or server),
+                "server_features": server_features,
+                "quic": quic_listener,
+            }
+            | ({"audio": True} if audio else {})
+            | ({"existing": True} if existing else {}),
         )
+        if existing and result == {"absent": True}:
+            return False
+        self._record(result)
         state = "started" if self.record["created"] else "resuming"
         self.journal.emit(
             PRIORITIES["info"],
             f"{state} persistent session; disconnecting will leave it running",
         )
+        return True
 
     def _record(self, result: dict[str, Any]) -> None:
         for name, pattern in (

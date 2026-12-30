@@ -85,6 +85,22 @@ def test_triggers_of_pinned_actions_and_make_targets_pass(tmp_path: Path) -> Non
 
 
 @pytest.mark.parametrize(
+    ("target", "allowed"),
+    [
+        ("container-test SYSTEM_PYTHON=python", True),
+        ("container-test-host SYSTEM_PYTHON=python", False),
+        ("container-tests", False),
+    ],
+)
+def test_only_targets_that_ask_github_get_the_token(
+    target: str, allowed: bool, tmp_path: Path
+) -> None:
+    changed = CI.replace("make github-version-check", f"make {target}")
+    root = _workflows(tmp_path, {"ci.yml": changed})
+    assert any("job token" in item for item in policy.violations(root)) is not allowed
+
+
+@pytest.mark.parametrize(
     ("old", "new", "problem"),
     (
         (PIN, "actions/checkout@v1", "not pinned"),

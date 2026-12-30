@@ -25,6 +25,9 @@ LIVE_EVIDENCE_PREFIX = "elsewindow-live-evidence: "
 FAILURE_SCREEN = "/tmp/elsewindow-live-failure.png"
 FAILURE_INFO = "/tmp/elsewindow-live-failure.info"
 TARGET_ALIAS = "elsewindow-podman-e2e"
+# The same target through the port whose sshd allows the forwarding of sound.
+FORWARDING_ALIAS = "elsewindow-podman-e2e-forwarding"
+FORWARDING_PORT = 2222
 # The same target behind a ProxyCommand, which QUIC cannot follow.
 PROXIED_ALIAS = "elsewindow-podman-e2e-proxied"
 # Held by an unrelated account during the QUIC case to exhaust a port range.

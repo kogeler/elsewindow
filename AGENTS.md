@@ -219,7 +219,8 @@ alone, and `PULSE_SERVER`, which names the local sound server for `--audio`.
   of one file. The staged file lies beside its destination and is renamed over it.
 - On a host, APT is the only command that runs as root. It needs an interactive `y` or `yes` from
   the controlling terminal, calls `/usr/bin/sudo`, installs only names of our own list,
-  and uses `--no-remove`. Without `sudo`, a terminal or consent, missing required packages
+  and uses `--no-remove`. Never ask an account that may not use `sudo`: find that out first.
+  Without that right, a terminal or consent, missing required packages
   end the session with the complete command. Never use `dpkg -i`, `autoremove`, or an
   added APT source.
 - The package lists of `elsewindow/xpra_host.py` hold what the fork's `standalone.md`
@@ -258,7 +259,8 @@ alone, and `PULSE_SERVER`, which names the local sound server for `--audio`.
 - `make container-test` is the one gate whose client is the machine itself, because its
   Podman or LXD is a part of the tested path. It names missing packages and never
   installs them; `make container-test-host` does, and only on a GitHub runner. LXD is
-  tested only in CI, on both architectures like Podman.
+  tested only in CI, on both architectures like Podman. Its snap and images follow
+  channels: the image server keeps only the latest builds, so a pinned one would soon be gone.
 - Provisioning acceptance and image preparation resolve exactly the release
   pinned in `XPRA_TEST_RELEASE` during each run. Never hard-code a release
   elsewhere, and never require any other release as a gate input.

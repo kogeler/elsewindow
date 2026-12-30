@@ -9,6 +9,7 @@ import asyncio
 import dataclasses
 import os
 import subprocess
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from ssh_wrapper.errors import SSHError
 from elsewindow import cli, provision
 from elsewindow.config import XpraConfig
 from elsewindow.container import (
+    ENTERED,
     GREETING,
     LXC,
     NO_ACCOUNT,
@@ -277,6 +279,21 @@ def test_a_missing_permission_for_lxd_names_its_group() -> None:
     assert "--groups lxd" not in master._failure(b"Error: not found").message
 
 
+def test_a_failure_inside_is_not_a_failure_to_enter() -> None:
+    master = ContainerMaster(ContainerSpec(LXC, "box"), connect_timeout=1)
+    failure = master._failure(f"{ENTERED}\nmkdir: Permission denied\n".encode())
+    assert failure.code == "container_failed"
+    assert "cannot prepare the session: mkdir: Permission denied" in failure.message
+    assert "--groups lxd" not in failure.message and ENTERED not in failure.message
+
+
+def test_an_image_user_without_an_entry_gets_a_usable_command() -> None:
+    master = ContainerMaster(ContainerSpec(PODMAN, "box"), connect_timeout=1)
+    advice = master._advice("1001")
+    assert "--user app" in advice
+    assert "useradd --create-home --uid 1001 app" in advice
+
+
 def test_a_missing_runtime_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PATH", "/nonexistent")
     with pytest.raises(SSHError, match="not found on PATH: lxc"):
@@ -472,6 +489,9 @@ class Ended:
         (Ended(1, 0.0), Ended(137, 0.05), Ended(137, 0.1), "connection_lost"),
         (Ended(1, 0.0), Ended(0, 60), Ended(0, 60), "xpra_client_failed"),
         (Ended(0, 0.0), Ended(0, 60), Ended(0, 60), None),
+        # A server that simply ended keeps nobody waiting.
+        (Ended(0, 0.05), Ended(0, 0.0), Ended(0, 60), None),
+        (Ended(1, 0.05), Ended(0, 0.0), Ended(137, 0.1), "connection_lost"),
     ],
 )
 def test_a_stopped_container_is_named_as_the_reason(
@@ -492,7 +512,9 @@ def test_a_stopped_container_is_named_as_the_reason(
     session.master.process = master  # type: ignore[assignment]
     try:
         if code is None:
+            started = time.monotonic()
             assert asyncio.run(session._wait_lifecycle()) == 0
+            assert time.monotonic() - started < 0.25
         else:
             with pytest.raises(SSHError) as caught:
                 asyncio.run(session._wait_lifecycle())

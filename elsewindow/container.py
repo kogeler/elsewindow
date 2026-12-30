@@ -38,12 +38,14 @@ MAX_GREETING = 8 * 1024
 NO_ACCOUNT = 67
 ROOT_ACCOUNT = 68
 GREETING = "elsewindow-container"
+ENTERED = f"{GREETING}-entered"
 # Runs as the container's root while the session lasts. It ends with its standard
 # input, and with the container, as an SSH master ends with its connection. The
 # directory is not /run/user/UID, which logind removes at the account's last logout.
 # Xpra treats a server of root as a system service with other rules, so root is refused.
 KEEPER = f"""\
 set -eu
+echo {ENTERED} >&2
 refuse() {{
     getent passwd | while IFS=: read -r name _ uid _; do
         if test "$uid" -ge 1000 && test "$uid" -lt 60000; then
@@ -61,6 +63,7 @@ umask 022
 mkdir -p /run/elsewindow
 runtime=/run/elsewindow/$uid
 test -d "$runtime" || mkdir -m 0700 "$runtime"
+chmod 0700 "$runtime"
 chown "$uid:$gid" "$runtime"
 system=$(. /etc/os-release && printf '%s-%s' "${{ID:-}}" "${{VERSION_ID:-}}") || system=unknown
 python=no
@@ -379,7 +382,10 @@ class ContainerMaster:
             if self.spec.runtime == PODMAN
             else f"lxc exec {self.spec.name} --"
         )
-        create = f"{enter} useradd --create-home {shlex.quote(user)}"
+        number = ""
+        if user.isdecimal():  # an image can name a user without any entry
+            number, user = f"--uid {user} ", "app"
+        create = f"{enter} useradd --create-home {number}{shlex.quote(user)}"
         if accounts:
             return (
                 f"select one of its accounts with --user ({', '.join(accounts)}), or "
@@ -389,11 +395,20 @@ class ContainerMaster:
 
     def _failure(self, stderr: bytes) -> SSHError:
         lines = stderr.decode("utf-8", errors="replace").split("\n")
+        entered = ENTERED in lines
+        if entered:
+            lines.remove(ENTERED)
         detail = " ".join(
             "".join(item for item in line if item.isprintable()).strip()
             for line in lines
             if line.strip()
         )[-512:]
+        if entered:
+            return SSHError(
+                "container_failed",
+                f"{self._name()} cannot prepare the session"
+                + (f": {detail}" if detail else ""),
+            )
         if self.spec.runtime == LXC and re.search(
             "permission denied|not accessible", detail, re.IGNORECASE
         ):

@@ -20,6 +20,7 @@ import tempfile
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -65,6 +66,8 @@ from tests.live_support.process import (
     CLIENT_XPRA_PYTHON,
     FAILURE_INFO,
     FAILURE_SCREEN,
+    FORWARDING_ALIAS,
+    FORWARDING_PORT,
     LIVE_EVIDENCE_PREFIX,
     PROXIED_ALIAS,
     QUIC_BUSY_PORTS,
@@ -387,9 +390,11 @@ async def verify_no_remote_tcp_listener(
     if status != 0:
         raise RuntimeError("cannot inspect remote TCP listeners")
     listeners = stdout.decode("utf-8", errors="replace")
-    expected_suffix = f":{target_ssh_port} "
+    expected = tuple(f":{port} " for port in (target_ssh_port, FORWARDING_PORT))
     unexpected = [
-        line for line in listeners.splitlines() if expected_suffix not in f"{line} "
+        line
+        for line in listeners.splitlines()
+        if not any(suffix in f"{line} " for suffix in expected)
     ]
     if unexpected or "15000" in listeners:
         details = repr(unexpected or listeners.splitlines())[:1024]
@@ -721,12 +726,34 @@ async def run_agent_case(arguments: argparse.Namespace) -> dict[str, object]:
     }
 
 
+def overheard(session: XpraSession) -> list[str]:
+    """Collect what a session reports, without keeping it from its journal."""
+    messages: list[str] = []
+    emit = session.journal.emit
+
+    def listen(priority: int, message: str | bytes, **options: Any) -> None:
+        messages.append(str(message))
+        emit(priority, message, **options)
+
+    session.journal.emit = listen  # type: ignore[method-assign]
+    return messages
+
+
 async def run_audio_case(arguments: argparse.Namespace) -> dict[str, object]:
     """Play exact sound in both lifetimes, across a lost connection and without it."""
-    config = session_config(arguments)
+    banned = session_config(arguments)
+    config = replace(banned, connection=ConnectionSpec.from_alias(FORWARDING_ALIAS))
     marker = case_marker(AUDIO_CASE, arguments.transport)
     evidence: dict[str, list] = {
-        name: [] for name in ("sessions", "provisional_sessions", "buses", "displays")
+        name: []
+        for name in (
+            "sessions",
+            "refused_sessions",
+            "shared_sessions",
+            "provisional_sessions",
+            "buses",
+            "displays",
+        )
     }
     ordinary = (("pulseaudio", False, True, "exit"),)
     resumed = (
@@ -741,12 +768,21 @@ async def run_audio_case(arguments: argparse.Namespace) -> dict[str, object]:
         ("pulseaudio", True, True, "refused"),
         ("pulseaudio", True, False, "exit"),
     )
+    async with SoundServer("pulseaudio") as server:
+        # The other port's sshd forbids it, and ssh alone would not say so.
+        os.environ["PULSE_SERVER"] = f"unix:{server.socket}"
+        session = XpraSession(replace(banned, persistent=False, audio=True))
+        evidence["refused_sessions"].append(session.session_id)
+        error = await refused_run(session, config.ready_timeout + 60)
+        if error.code != "audio_failed" or "DisableForwarding" not in error.message:
+            raise error
     place = None
     for kind, persistent, sound, end in (*ordinary, *resumed, *silent):
         async with SoundServer(kind) as server:
             os.environ["PULSE_SERVER"] = f"unix:{server.socket}"
             session = XpraSession(replace(config, persistent=persistent, audio=sound))
             initial_id = session.session_id
+            messages = overheard(session)
             if end == "refused":
                 error = await refused_run(session, config.ready_timeout + 60)
                 if error.code != "persistent_audio_mismatch":
@@ -778,10 +814,27 @@ async def run_audio_case(arguments: argparse.Namespace) -> dict[str, object]:
                         raise RuntimeError("the sound socket moved on reconnect")
                     place = variables
                     await verify_playback(session, server, variables)
+                    if end == "detach":
+                        # A refused client must leave the sound of this one alone.
+                        other = XpraSession(
+                            replace(
+                                config, persistent=True, clipboard="off", audio=True
+                            )
+                        )
+                        evidence["provisional_sessions"].append(other.session_id)
+                        evidence["shared_sessions"].append(session.session_id)
+                        error = await refused_run(other, config.ready_timeout + 60)
+                        if error.code != "persistent_configuration_mismatch":
+                            raise error
+                        await verify_playback(session, server, variables)
                     if not persistent:
                         await verify_connections(session, variables)
                 elif bool(variables) != (kind == "pipewire"):
                     raise RuntimeError(f"unexpected sound variables: {variables}")
+                # Only an application that could play is reported as silent.
+                silenced = any("stays silent" in message for message in messages)
+                if silenced != (not sound and bool(variables)):
+                    raise RuntimeError(f"wrong report about silence: {messages}")
                 if end == "exit":
                     await exit_application(session, task, marker, 0)
                 else:

@@ -317,6 +317,10 @@ def test_failed_service_reaps_only_recorded_processes(
     services = desktop.DesktopServices()
     services.processes = [owned, ended]
     try:
+        # An ending session stops them moments before the application.
+        services.check()
+        assert services.processes and "disabled" not in capsys.readouterr().err
+        monkeypatch.setattr(desktop, "SERVICE_END_GRACE", 0.0)
         services.check()
         assert owned.poll() is not None
         assert unrelated.poll() is None

@@ -264,7 +264,9 @@ for accounts that keep something else there. A link is replaced, not followed.
 Only APT runs as root, and only after `y` or `yes` in the controlling terminal; there
 is no unattended confirmation. Elsewindow calls fixed `/usr/bin/sudo` with a metadata
 update and an installation with `--no-remove`. Package names come from its own fixed
-list: a remote host can only say which of them it lacks. `sudo` reads a password from
+list: a remote host can only say which of them it lacks. Before the question
+`sudo --non-interactive --list` tells whether the account may install them; it runs nothing
+and asks for no password, but `sudo` can log the refusal. `sudo` reads a password from
 the terminal itself, on the remote host through the owned master. Elsewindow adds no
 APT source and never removes a package.
 

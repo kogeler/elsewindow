@@ -110,6 +110,8 @@ class XpraConfig:
     quic_binds: tuple[str, ...] = ()
     quic_host: str | None = None
     audio: bool = False
+    # Whether only the environment asked for it, which is easily forgotten.
+    audio_by_alias: bool = False
 
     @classmethod
     def from_namespace(cls, args: argparse.Namespace) -> XpraConfig:

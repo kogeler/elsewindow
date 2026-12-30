@@ -18,6 +18,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
+from dataclasses import replace
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as distribution_version
 from importlib.resources import files
@@ -619,7 +620,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if all(getattr(args, name) is None for name in AUTHORITY):
         parser.error("provide one of --ssh-alias, --host, --podman or --lxc")
     try:
-        config = XpraConfig.from_namespace(args)
+        config = replace(
+            XpraConfig.from_namespace(args),
+            audio_by_alias=args.audio and "audio" not in explicit,
+        )
     except SSHError as error:
         journal = Journal(args.log_level, "client")
         journal.emit(PRIORITIES["error"], f"{error.code}: {error.message}")

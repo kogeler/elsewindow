@@ -26,7 +26,7 @@ lacks and provides it:
 
 1. It names the missing system packages of a host and asks whether to install
    them with APT, which uses `sudo` on that host. Start it from a terminal, so that
-   it can ask. Without `sudo`, or if you decline, it ends with the complete
+   it can ask. If the account may not use `sudo`, or if you decline, it ends with the complete
    `apt-get install` command for the administrator.
 2. Each host downloads the newest standalone Xpra of the maintained fork for its
    own system, about 80 MB, and puts it at `~/.local/bin/xpra`. The remote host

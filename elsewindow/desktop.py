@@ -38,6 +38,7 @@ NOTIFICATION_PACKAGES = "dbus-daemon python3-dbus python3-gi"
 VIDEO_MACHINES = frozenset({"x86_64"})
 SERVICE_TIMEOUT = 5.0
 EARLY_EXIT_SECONDS = 10.0
+SERVICE_END_GRACE = 3.0
 SERVICE_CPUS = 2
 MAX_APPLICATION_ENVIRONMENT_VARIABLES = 128
 MAX_APPLICATION_ENVIRONMENT_BYTES = 8 * 1024
@@ -270,6 +271,7 @@ class DesktopServices:
     """Own foreground portal processes; never contact another session's bus."""
 
     def __init__(self) -> None:
+        self.ended_at: float | None = None
         self.directory: tempfile.TemporaryDirectory[str] | None = None
         self.processes: list[subprocess.Popen[bytes]] = []
         self.bus: Any = None
@@ -383,6 +385,11 @@ class DesktopServices:
         if self.processes and any(
             process.poll() is not None for process in self.processes
         ):
+            # The end of a session reaches these services before the application.
+            now = time.monotonic()
+            self.ended_at = self.ended_at or now
+            if now - self.ended_at < SERVICE_END_GRACE:
+                return
             self.close()
             notice(
                 "portal file dialogs and portal notifications",

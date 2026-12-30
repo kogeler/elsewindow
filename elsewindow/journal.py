@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import json
+import lzma
 import os
 import re
 import secrets
@@ -18,7 +19,6 @@ import struct
 import subprocess
 import sys
 import time
-import zlib
 from collections.abc import Sequence
 from importlib.resources import files
 from pathlib import Path
@@ -61,8 +61,8 @@ LOG_HEADER = re.compile(
     rb"^ELSEWINDOW_LOG\|(DEBUG|INFO|WARNING|ERROR|CRITICAL)\|([^|]*)\|(.*)$"
 )
 REMOTE_LOADER = (
-    "import base64,json,sys,types,zlib;"
-    "d=json.loads(zlib.decompress(base64.b64decode(sys.argv[1])));"
+    "import base64,json,lzma,sys,types;"
+    "d=json.loads(lzma.decompress(base64.b64decode(sys.argv[1])));"
     "p=types.ModuleType('elsewindow');p.__path__=[];sys.modules[p.__name__]=p;"
     "\nfor n in ('desktop','session_bus','log_transport','quic','audio','journal'):\n"
     " m=types.ModuleType('elsewindow.'+n);m.__source__=d[n];sys.modules[m.__name__]=m;"
@@ -503,7 +503,9 @@ def remote_source(main: str) -> str:
         "audio": files("elsewindow").joinpath("audio.py").read_text(),
         "main": main,
     }
-    return base64.b64encode(zlib.compress(json.dumps(payload).encode())).decode()
+    # One argument has to hold all this and the application's own arguments, and Linux
+    # limits it to 128 KiB. This is an eighth smaller than zlib.
+    return base64.b64encode(lzma.compress(json.dumps(payload).encode())).decode()
 
 
 def remote_argv(

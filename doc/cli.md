@@ -233,12 +233,18 @@ or server, and its architecture:
 - **Required packages are missing.** Elsewindow shows them and asks in the terminal
   whether to install them. After `y` or `yes` it runs `apt-get update` and
   `apt-get install` on that host through `sudo`, which may ask for a password.
-  Without `sudo`, without a terminal, or after another answer the session ends with
+  Without a terminal or after another answer the session ends with
   `xpra_packages_missing` and the complete command.
 - **Only optional packages are missing.** They are offered together with an
   installation or update of Xpra, not at every start; [`--audio`](#sound) alone always asks for
   its own one. Without them the session runs,
   and the [affected features](#optional-desktop-features) are disabled.
+
+Elsewindow asks only when the account can install packages. Without `sudo`, or if the account
+may not use it, you get the complete command for the administrator at once. The `sudo` of
+Ubuntu 26.04 tells whether the account has that right. The one of Debian does not tell before
+it gets a password; there the account has to be in the group `sudo` or `admin`, or
+to have a rule without a password.
 
 APT can only add packages here: an installation that would remove one is refused.
 Elsewindow adds no package sources and removes nothing.
@@ -304,10 +310,16 @@ elsewindow --lxc workstation --user app -- xterm
 - **Transport.** The Xpra data travels through the standard streams of `podman exec` or
   `lxc exec`. `--transport=quic` and `--port` are refused.
 
-An application that supports both X11 and Wayland may need its own option for Wayland, as
-on every remote host, because the session has no X11 display. If an application fails within
-ten seconds after its start, Elsewindow reminds you of that.
-[`--audio`](#sound) works here as with an SSH host. If the container stops, the session ends with `connection_lost`.
+[`--audio`](#sound) works here as with an SSH host. These errors belong to containers alone:
+
+| Code | Meaning |
+|---|---|
+| `container_unavailable` | The container does not exist or run, or your account cannot use its runtime. |
+| `container_account_missing` | The container has no such account. |
+| `container_account_required` | Root was selected, which cannot run applications here. |
+| `container_failed` | The container runs, but did not answer in time or could not prepare the session. |
+
+If the container stops, the session ends with `connection_lost`.
 
 ## Profiles And Clipboard
 
@@ -541,6 +553,8 @@ are; there is no codec. Xpra's own audio stays disabled, no TCP port is opened, 
 there is no second SSH connection or authentication. A container needs no shared socket or
 other preparation.
 
+- **Environment.** If only `ELSEWINDOW_AUDIO` asks for sound, each session warns about this
+  access. The alias applies to every host and container; `--no-audio` overrides it.
 - **Local server.** `PULSE_SERVER` is used if it names a Unix socket, otherwise
   `$XDG_RUNTIME_DIR/pulse/native`. A server on TCP is not supported: such a value is
   ignored with a warning. If nothing answers at the socket, the session ends with
@@ -578,6 +592,11 @@ Elsewindow warns with the `systemd` package and service setup guidance and keeps
 the application, terminal output, and owned remote log relay running. A journald
 that is only busy is waited for, for up to two seconds in all; after that
 Elsewindow warns that records are missing from the journal.
+
+The remote session has a Wayland display and no X11. An application that supports both may
+need its own option for Wayland, such as `--ozone-platform=wayland` for many Chromium and
+Electron applications. If an application fails within ten seconds of its start, Elsewindow
+reminds you of that.
 
 ### Optional Desktop Features
 
@@ -649,7 +668,8 @@ or use RGB without replacing the persistent application.
 An incompatible reconnect is refused without stopping or replacing it; use
 the original settings or exit the application first. The network profile may
 change because it applies only to the attaching client. Services created
-before journal support cannot be adopted.
+before journal support cannot be adopted. An update of Elsewindow that changes its remote
+helper has the same effect: exit the applications of persistent sessions before it.
 
 The remote account must have a working user systemd manager and linger.
 Elsewindow checks this on every invocation. If linger is off, the invoking

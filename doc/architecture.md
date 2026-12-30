@@ -110,9 +110,12 @@ inert source with the other remote helpers.
    operation creates the session's directory with the client settings, records which connection
    owns it, and removes a dead socket: `sshd` leaves one behind and refuses to bind over it.
 3. `ssh -O forward -R` asks the running master for the forwarding. A second remote operation then
-   connects to the new socket, because `ssh` can report success without creating it.
+   connects to the new socket, because `ssh` can report success without creating it. The relay has to
+   see that connection reach the local sound server.
 4. Only then the server or the persistent service starts. The launch helper gives the two variables to
    the application alone.
+   A persistent service that runs already accepts the client before step 2, so that a refused one never
+   takes the socket from another client.
 5. At the end the client cancels the forwarding and removes its files. The remote relay, or the
    persistent service, removes the directory when the application ends without its client.
 

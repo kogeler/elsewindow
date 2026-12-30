@@ -46,6 +46,8 @@ from tools.xpra_test_release import pinned_release_name
 PODMAN: Final = "podman"
 LXC: Final = "lxc"
 ACCOUNT: Final = "app"
+# Free in both images; Podman's container names it as its own user from the start.
+ACCOUNT_ID: Final = "1001"
 HOME: Final = f"/home/{ACCOUNT}"
 RAN: Final = "/tmp/elsewindow-container-ran"
 COLOUR: Final = (18, 171, 156)
@@ -115,6 +117,7 @@ class Box:
                 "--userns=auto:size=4096",
                 "--systemd=false",
                 "--init",
+                f"--user={ACCOUNT_ID}",
                 "--pids-limit=2048",
                 "--memory=2g",
                 base_image(SYSTEMS[self.system], self.system),
@@ -134,15 +137,17 @@ class Box:
                 ),
                 "the network of the container",
             )
-        self.root(f"useradd --create-home --shell /bin/bash {ACCOUNT}")
+        self.root(
+            f"useradd --create-home --shell /bin/bash --uid {ACCOUNT_ID} {ACCOUNT}"
+        )
         # As after mounting a socket of the host there: it belongs to root.
         self.root(f"mkdir -p /run/user/$(id -u {ACCOUNT})")
 
     def root(self, script: str, *, check: bool = True) -> str:
-        separator = ("--",) if self.runtime == LXC else ()
-        return self.tool(
-            "exec", self.name, *separator, "sh", "-euc", script, check=check
-        )
+        return self.tool("exec", *self.as_root(), "sh", "-euc", script, check=check)
+
+    def as_root(self) -> tuple[str, ...]:
+        return (self.name, "--") if self.runtime == LXC else ("--user=0", self.name)
 
     async def _run_mux(
         self, remote_program: str, timeout: float = 60.0, data: bytes | None = None
@@ -174,10 +179,7 @@ class Box:
         return process.returncode or 0, output, errors
 
     def processes(self) -> str:
-        separator = ("--",) if self.runtime == LXC else ()
-        return self.tool(
-            "exec", self.name, *separator, "python3", "-I", "-c", PROCESSES
-        )
+        return self.tool("exec", *self.as_root(), "python3", "-I", "-c", PROCESSES)
 
     def stop(self) -> None:
         # Podman can report an error of its own bookkeeping although it stopped.
@@ -319,13 +321,16 @@ class Acceptance:
         require("container_unavailable" in output, output)
         output = self.refused("--user=nobody-here")
         require("container_account_missing" in output, output)
-        output = self.refused()
+        output = self.refused("--user=root")
         require(
             "container_account_required" in output
             and f"({ACCOUNT}" in output.replace("(ubuntu, ", "(")
             and "useradd" in output,
             output,
         )
+        if self.box.runtime == LXC:
+            output = self.refused()
+            require("container_account_required" in output, output)
 
         self.say("the first start brings everything a bare container lacks")
         python = self.box.root("command -v python3 || true")
@@ -346,6 +351,7 @@ class Acceptance:
             "the application ran in another environment",
         )
         self.nothing_left()
+        self.box.root(f"chmod 0755 /run/elsewindow/{uid}")
 
         self.say("a window appears and takes a click")
         self.box.root(f"rm -f {RAN}")
@@ -361,13 +367,22 @@ class Acceptance:
         require(status == 0, f"the window session failed ({status}):\n{tail(log)}")
         require(self.box.root(f"cat {RAN}") == "clicked", "the click got lost")
         self.nothing_left()
+        require(
+            self.box.root(f"stat --format=%a /run/elsewindow/{uid}") == "700",
+            "the runtime directory did not become private again",
+        )
 
         self.say("an application that gives up at once is explained")
-        _status, output = self.run(user, application=("/bin/sh", "-c", "exit 3"))
+        # Podman's container names its own account, so nobody has to select it.
+        selected = (user,) if self.box.runtime == LXC else ()
+        _status, output = self.run(*selected, application=("/bin/sh", "-c", "exit 3"))
         require("has a Wayland display and no X11" in output, output[-6000:])
 
         self.persistence(user)
-        asyncio.run(self.sound(log))
+        asyncio.run(self.sound(log, persistent=False))
+        if self.box.runtime == LXC:
+            # Its containers have a user manager, and their linger is enabled by now.
+            asyncio.run(self.sound(log, persistent=True))
 
         self.say("a killed client leaves nothing in the container")
         kill(self.window(log))
@@ -386,14 +401,12 @@ class Acceptance:
             f"the lost container was not reported ({status}):\n{tail(log)}",
         )
 
-    async def sound(self, log: Path) -> None:
+    async def sound(self, log: Path, *, persistent: bool) -> None:
         """Hear exactly what an application plays, also after a lost client."""
         self.box.root(
             "DEBIAN_FRONTEND=noninteractive apt-get install --yes "
             "--no-install-recommends pulseaudio-utils"
         )
-        # LXD's containers have a user manager, and their linger is enabled by now.
-        persistent = self.box.runtime == LXC
         application = (
             "/bin/sh",
             "-c",

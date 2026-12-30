@@ -64,10 +64,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", choices=("podman", "lxc"), required=True)
     arguments = parser.parse_args()
-    if os.environ.get("GITHUB_ACTIONS") != "true":
+    # A self-hosted runner is somebody's machine, too.
+    if (
+        os.environ.get("GITHUB_ACTIONS") != "true"
+        or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+    ):
         print(
             "container-test-host: this changes the machine and runs only on a "
-            "GitHub runner",
+            "runner that GitHub hosts",
             file=sys.stderr,
         )
         return 2

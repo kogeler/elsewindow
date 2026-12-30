@@ -31,6 +31,24 @@ All notable changes to Elsewindow are documented here.
   - A persistent application keeps its sound across reconnects with `--audio`. Resuming it
     without the option warns that it stays silent; one that was started without it cannot
     gain sound.
+  - If only `ELSEWINDOW_AUDIO` asks for it, the session warns that the account can use the
+    microphone.
+- Explain an application that fails within ten seconds of its start: the remote session has a
+  Wayland display and no X11, and many applications need their own option for that.
+
+### Changed
+
+- Exit the applications of persistent sessions before this update. The remote helper changed,
+  so a session of 0.5.0 keeps running but is refused with `persistent_configuration_mismatch`.
+- `libpulse0` is now an optional package of the remote host. Like the others, it is offered
+  together with an installation or update of Xpra, and with `--audio` at any start.
+
+### Fixed
+
+- Offer to install system packages only to an account that may use `sudo`. Before, an
+  account without that right got the question too, and the installation failed after your
+  consent. Now Elsewindow finds that out first and names the command for the administrator.
+- Do not report the portal file dialogs as disabled when a session is just ending.
 
 ## [0.5.0] - 2026-12-30
 
