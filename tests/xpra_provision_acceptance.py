@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import argparse
 import errno
+import ipaddress
 import os
 import pty
 import re
 import secrets
 import selectors
+import socket
 import subprocess
 import sys
 import time
@@ -113,6 +115,21 @@ for name in ("api.github.com", "github.com"):
             result = str(error)
         print(f"{name}: {address[0]} {result} in {time.monotonic() - started:.3f} s")
 """
+
+
+def public_resolvers() -> tuple[str, ...]:
+    """Return options that replace a resolver whose answers hold only on this machine.
+
+    Some GitHub runners resolve the API to a proxy on their own loopback address,
+    which means the container itself inside one.
+    """
+    try:
+        found = socket.getaddrinfo("api.github.com", 443, type=socket.SOCK_STREAM)
+    except OSError:
+        return ()
+    if any(ipaddress.ip_address(item[4][0]).is_loopback for item in found):
+        return ("--dns=1.1.1.1", "--dns=8.8.8.8")
+    return ()
 
 
 def say(message: str) -> None:
@@ -266,6 +283,7 @@ class Hosts:
                 f"{RUN_LABEL}={network}",
                 "--label",
                 f"{OWNER_LABEL}=live-network",
+                *public_resolvers(),
                 network,
             ],
             "creating the network",

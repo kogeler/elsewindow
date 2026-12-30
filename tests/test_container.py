@@ -35,6 +35,8 @@ IDENTITY = "a1" * 32
 # Runs the wanted shell here, after writing down how it was called. The keeper
 # needs a root account, so its answer is prepared.
 RUNTIME = f"""#!/bin/sh
+# Like a snap, one program behind links, which finds its task by its name.
+case ${{0##*/}} in podman|lxc) ;; *) echo "called as $0" >&2; exit 99;; esac
 printf '%s\\n' "$@" >> "$FAKE_LOG"
 if test "$1" = container; then
     test "$5" != absent || {{ echo "no such container" >&2; exit 125; }}
@@ -60,9 +62,10 @@ exec "$@"
 def calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], list[str]]:
     programs = tmp_path / "programs"
     programs.mkdir()
+    (tmp_path / "snap").write_text(RUNTIME, encoding="utf-8")
+    (tmp_path / "snap").chmod(0o755)
     for name in (PODMAN, LXC):
-        (programs / name).write_text(RUNTIME, encoding="utf-8")
-        (programs / name).chmod(0o755)
+        (programs / name).symlink_to(tmp_path / "snap")
     log = tmp_path / "calls"
     log.touch()
     monkeypatch.setenv("PATH", f"{programs}:{os.environ['PATH']}")
@@ -232,6 +235,12 @@ def test_a_container_that_cannot_be_entered_is_reported(
     assert caught.value.code == code
     assert text in caught.value.message
     assert calls()
+
+
+def test_a_missing_runtime_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PATH", "/nonexistent")
+    with pytest.raises(SSHError, match="not found on PATH: lxc"):
+        opened(LXC, nothing)
 
 
 def test_a_stopped_container_is_noticed(calls: Callable[[], list[str]]) -> None:

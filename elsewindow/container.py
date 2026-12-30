@@ -21,7 +21,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from ssh_wrapper.connection import resolve_program, validate_ssh_user
+from ssh_wrapper.connection import validate_ssh_user
 from ssh_wrapper.errors import SSHError
 from ssh_wrapper.remote_process import BoundedTail
 
@@ -71,6 +71,16 @@ def validate_container(runtime: str, value: str) -> str:
     if NAMES[runtime].fullmatch(value) is None:
         raise ValueError("must be the name of one local container")
     return value
+
+
+def find_runtime(runtime: str) -> Path:
+    """Find the command, but keep a link to it: a snap acts by the link's name."""
+    found = shutil.which(runtime)
+    if found is None:
+        raise SSHError(
+            "missing_dependency", f"required command not found on PATH: {runtime}"
+        )
+    return Path(found).absolute()
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,7 +281,7 @@ class ContainerMaster:
 
     async def start(self) -> None:
         """Open the container once; it must exist and run already."""
-        self._program = resolve_program(self.spec.runtime)
+        self._program = find_runtime(self.spec.runtime)
         self.runtime_dir = Path(tempfile.mkdtemp(prefix="elsewindow-container-"))
         try:
             async with asyncio.timeout(self.connect_timeout):
