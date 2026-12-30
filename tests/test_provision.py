@@ -35,6 +35,7 @@ class FakeHost:
         self.role = role
         self.label = "local" if role == "client" else "remote"
         self.directory = "~/.local/bin"
+        self.root = False
         self.system = system
         self.architecture: str | None = "amd64"
         self.sha256 = None if version is None else self.digest(version)

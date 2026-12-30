@@ -108,6 +108,15 @@ With a direct host:
 elsewindow --host host.example --user desktop-user -- /usr/bin/xterm
 ```
 
+From a running container on this machine, without SSH:
+
+```bash
+elsewindow --podman toolbox --user app -- xterm
+elsewindow --lxc workstation --user app -- xterm
+```
+
+[Local containers](cli.md#local-containers) describes what the container needs.
+
 Application arguments begin after `--`. To request the reviewed adaptive-alpha
 H.264 profile on the default gigabit LAN network profile while allowing only
 local-to-remote clipboard synchronization:

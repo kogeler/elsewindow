@@ -98,6 +98,26 @@ without Xpra that brings the newest release to both hosts, and other directories
 program in the place of an old system package proves that `PATH` is not used. The test
 never changes the machine it runs on. Later cases reuse the first downloads.
 
+### Local containers
+
+```bash
+make container-test CONTAINER_RUNTIME=podman
+make container-test CONTAINER_RUNTIME=lxc
+```
+
+This starts one bare Debian 13 and one bare Ubuntu 26.04 container and adds only an
+account. The built standalone Elsewindow then provides Python, the libraries and the
+[pinned Xpra](#pinned-xpra-test-release), shows a real window on a private Xvfb, and
+clicks it. Further cases cover refused names and accounts, a killed client, a stopped
+container, and persistence: LXD containers run systemd and keep the application, while
+the Podman ones do not and fall back to an ordinary session.
+
+Podman or LXD is a part of the tested path, so unlike the other gates this one uses the
+machine itself as the client. It needs Xvfb, Xpra's client packages and the selected
+runtime, names missing packages, and changes nothing outside its own containers and a
+temporary directory. CI runs it for both runtimes on both architectures;
+`make container-test-host` prepares only the disposable runners.
+
 ### Xpra packages
 
 `elsewindow/xpra_host.py` owns the APT package lists: what the fork's `standalone.md`

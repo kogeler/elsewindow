@@ -18,7 +18,7 @@ import signal
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from ssh_wrapper.connection import OpenSSHMaster, SSHMasterSettings, validate_ssh_host
 from ssh_wrapper.errors import SSHError
@@ -26,6 +26,7 @@ from ssh_wrapper.remote_process import BoundedTail, OwnedRemoteProcess
 
 from . import quic
 from .config import DEFAULT_ENCODING_PROFILE, SUPPORTED_CLIPBOARD_POLICIES, XpraConfig
+from .container import ContainerMaster, ContainerSpec
 from .desktop import NOTIFICATION_PACKAGES, application_argv, probe_argv, probe_result
 from .journal import (
     PRIORITIES,
@@ -51,9 +52,11 @@ from .live_config import (
 from .log_transport import LogTransportError, RemoteLogChannel
 from .persistent import ERRORS as PERSISTENT_ERRORS
 from .persistent import PersistentSession
-from .provision import LocalHost, MuxHost, Provisioner, terminal
+from .provision import LocalHost, MuxHost, Provisioner, provide_python, terminal
 
 LOCAL_PROCESS_STOP_TIMEOUT = 5.0
+# A stopping container ends all its processes, but not in a fixed order.
+CONTAINER_LOSS_GRACE = 2.0
 SSH_CONFIGURATION_TIMEOUT = 15.0
 QUIC_PACKAGES = "openssl"
 CAPABILITY_TIMEOUT = 15.0
@@ -537,15 +540,23 @@ class XpraSession:
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", executable_name).strip(".-")
         self.application_name = (safe_name[:64] or "application").lower()
         self.session_name = self.application_name
-        self.master = OpenSSHMaster(
-            SSHMasterSettings(
-                ssh_path=config.ssh_path,
-                false_path=config.false_path,
-                connect_timeout=config.connect_timeout,
-                runtime_prefix="elsewindow",
-            ),
-            config.connection,
-        )
+        self.container: ContainerMaster | None = None
+        if isinstance(config.connection, ContainerSpec):
+            self.container = ContainerMaster(
+                config.connection, connect_timeout=config.connect_timeout
+            )
+            # It has every member that a session and its channels use.
+            self.master = cast(OpenSSHMaster, self.container)
+        else:
+            self.master = OpenSSHMaster(
+                SSHMasterSettings(
+                    ssh_path=config.ssh_path,
+                    false_path=config.false_path,
+                    connect_timeout=config.connect_timeout,
+                    runtime_prefix="elsewindow",
+                ),
+                config.connection,
+            )
         self.remote: OwnedRemoteProcess | None = None
         self.persistent: PersistentSession | None = None
         self.persistent_enabled = config.persistent
@@ -681,8 +692,16 @@ class XpraSession:
         data: bytes | None = None,
     ) -> tuple[int, bytes, bytes]:
         await self.master.ensure_ready()
+        return await self._run_argv(
+            self.master.command_argv(remote_program), timeout, data
+        )
+
+    @staticmethod
+    async def _run_argv(
+        argv: list[str], timeout: float, data: bytes | None = None
+    ) -> tuple[int, bytes, bytes]:
         process = await asyncio.create_subprocess_exec(
-            *self.master.command_argv(remote_program),
+            *argv,
             stdin=asyncio.subprocess.DEVNULL
             if data is None
             else asyncio.subprocess.PIPE,
@@ -705,18 +724,25 @@ class XpraSession:
         return process.returncode or 0, stdout, stderr
 
     async def _run_mux_interactive(self, remote_program: str) -> int:
-        """Give remote sudo a terminal on the same no-fallback SSH master."""
+        """Give remote sudo, or the container's root, the operator's terminal."""
         await self.master.ensure_ready()
-        descriptor = terminal()
-        process = None
-        try:
-            os.set_blocking(descriptor, True)
-            process = await asyncio.create_subprocess_exec(
+        if self.container is not None:
+            argv = self.container.root_terminal_argv(remote_program)
+        else:
+            assert not isinstance(self.config.connection, ContainerSpec)
+            argv = [
                 *self.master.mux_transport_argv(),
                 "-tt",
                 "--",
                 self.config.connection.destination,
                 remote_program,
+            ]
+        descriptor = terminal()
+        process = None
+        try:
+            os.set_blocking(descriptor, True)
+            process = await asyncio.create_subprocess_exec(
+                *argv,
                 stdin=descriptor,
                 stdout=descriptor,
                 stderr=descriptor,
@@ -728,6 +754,23 @@ class XpraSession:
             os.close(descriptor)
 
     async def _enable_linger(self, remote_program: str) -> None:
+        if self.container is not None:
+            # Its root needs no sudo. Nobody has logged in there, so the user
+            # manager has to be started, too.
+            assert self.container.account is not None
+            uid = self.container.account.uid
+            await self.container.ensure_ready()
+            status, _stdout, _stderr = await self._run_argv(
+                self.container.root_argv(
+                    f"/usr/bin/loginctl enable-linger {uid} && "
+                    f"/usr/bin/systemctl start user@{uid}.service"
+                ),
+                CAPABILITY_TIMEOUT,
+            )
+            if status != 0:
+                code = "persistent_linger_failed"
+                raise SSHError(code, PERSISTENT_ERRORS[code])
+            return
         if await self._run_mux_interactive(remote_program) != 0:
             code = "persistent_linger_failed"
             raise SSHError(code, PERSISTENT_ERRORS[code])
@@ -775,6 +818,7 @@ class XpraSession:
                 self.config.server_xpra_directory,
                 self._run_mux,
                 self._run_mux_interactive,
+                root=self.container is not None,
             ),
             upgrade=self.config.xpra_upgrade,
             say=self._say,
@@ -1226,6 +1270,7 @@ class XpraSession:
         if self.config.quic_host is not None:
             return self.config.quic_host
         connection = self.config.connection
+        assert not isinstance(connection, ContainerSpec)
         required = (
             "set --quic-host to an address of the remote host that the client "
             "can reach over UDP"
@@ -1616,10 +1661,21 @@ class XpraSession:
             done, _pending = await asyncio.wait(
                 waits, return_when=asyncio.FIRST_COMPLETED
             )
+            if self.container is not None and not (
+                client_wait in done and client_wait.result() == 0
+            ):
+                await asyncio.wait({master_wait}, timeout=CONTAINER_LOSS_GRACE)
+                if master_wait.done():
+                    done = done | {master_wait}
             # Master loss stops the remote server, which a QUIC client
             # observes as an ordinary disconnect; it is never a normal end.
             if master_wait in done:
-                raise SSHError("connection_lost", "SSH master was lost")
+                raise SSHError(
+                    "connection_lost",
+                    "SSH master was lost"
+                    if self.container is None
+                    else self.container.lost_message,
+                )
             if client_wait in done and client_wait.result() == 0:
                 return 0
             if remote_wait in done:
@@ -1659,8 +1715,15 @@ class XpraSession:
                 self.journal.emit(PRIORITIES["warning"], message)
             if self.quic:
                 self.quic_host = await self._resolve_quic_host()
-            self.journal.emit(PRIORITIES["info"], "opening the owned SSH master")
+            self.journal.emit(
+                PRIORITIES["info"],
+                "opening the owned SSH master"
+                if self.container is None
+                else "opening the container",
+            )
             await self.master.start()
+            if self.container is not None and not self.container.python:
+                await provide_python(self.container.system, self._run_mux_interactive)
             self._wrapper = self.master.create_mux_wrapper("xpra-ssh")
             await self._subscribe_logs(self.session_id)
             await self._provide_xpra()
@@ -1680,6 +1743,9 @@ class XpraSession:
                     self.persistent = None
                     self.persistent_enabled = False
                     self.journal.flush()
+                elif self.container is not None:
+                    self.container.use_login_runtime()
+                    self._wrapper = self.container.create_mux_wrapper("xpra-persistent")
             if self.persistent is not None:
                 session_id = await self.persistent.identify(self.config.application)
                 # Finish the provisional observer before releasing startup logs

@@ -63,6 +63,9 @@ OpenSSH alias:
 elsewindow --ssh-alias workstation -- xterm
 ```
 
+An application of a [local Podman or LXD container](cli.md#local-containers) works the
+same way without SSH.
+
 The compositor atomically chooses a free `wayland-N` socket and publishes it
 through `displayfd`. The launcher validates the owner-controlled session
 metadata before attaching. Ordinary session names come from the normalized

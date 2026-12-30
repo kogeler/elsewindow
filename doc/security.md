@@ -12,6 +12,15 @@ and configured local or remote commands are disabled. Xpra TCP, HTML, SSH
 upgrade, audio, webcam, printing, file transfer, URL opening,
 and automatic reconnection are disabled.
 
+For a [local container](cli.md#local-containers) the authority is your existing access to
+Podman or LXD instead of SSH, and Elsewindow adds none. All data stays in pipes, and for
+LXD in its local socket. Elsewindow enters the container as its root for three
+purposes only: to prepare the account's runtime directory, to install packages after your
+consent, and to enable linger after your consent. The application runs as an ordinary
+account, never as root. The container cannot start anything on this machine, but its
+application can use the clipboard and notifications like that of any remote host, so a
+container isolates less while its windows are shown here.
+
 Application notifications and clipboard synchronization are the reviewed
 auxiliary data channels. Notifications are forwarded by default and can expose
 remote application titles, message bodies and icons on the local desktop;

@@ -37,6 +37,8 @@ class Host(Protocol):
     label: str
     role: str
     directory: str
+    # Whether run_in_terminal is root already and needs no sudo.
+    root: bool
 
     async def run(
         self, arguments: tuple[str, ...], timeout: float
@@ -62,6 +64,7 @@ class LocalHost:
 
     label = "local"
     role = "client"
+    root = False
 
     def __init__(self, directory: str) -> None:
         self.directory = directory
@@ -114,7 +117,7 @@ class LocalHost:
 
 
 class MuxHost:
-    """The remote account, through the owned SSH master."""
+    """The remote account, through the owned SSH master or the container."""
 
     label = "remote"
     role = "server"
@@ -124,8 +127,11 @@ class MuxHost:
         directory: str,
         mux: Callable[[str, float], Awaitable[tuple[int, bytes, bytes]]],
         interactive: Callable[[str], Awaitable[int]],
+        *,
+        root: bool = False,
     ) -> None:
         self.directory = directory
+        self.root = root
         self._mux = mux
         self._interactive = interactive
 
@@ -191,6 +197,42 @@ async def call(host: Host, action: str, timeout: float, **request: Any) -> Any:
         detail = "".join(item if item.isprintable() else " " for item in detail)
         raise SSHError("xpra_setup_failed", f"{host.label} host: {detail[:1024]}")
     return reply
+
+
+async def describe_host(host: Host) -> Any:
+    """Return the state of a host, with the way its packages get installed."""
+    state = await call(host, "state", STATE_TIMEOUT, role=host.role)
+    return {**state, "privilege": "root"} if host.root else state
+
+
+async def provide_python(
+    system: str, run_in_terminal: Callable[[str], Awaitable[int]]
+) -> None:
+    """Install the Python of a bare container, which every later step needs."""
+    if system not in xpra_host.SYSTEMS.values():
+        raise SSHError(
+            "xpra_unsupported_system",
+            f"the container has no python3 and is not a supported system: Elsewindow "
+            f"supports only {SUPPORTED}",
+        )
+    commands = " && ".join(
+        map(shlex.join, xpra_host.package_commands(("python3",), root=True))
+    )
+    answer = await confirm(
+        "elsewindow: the container has no python3, which Elsewindow needs there\n"
+        "Install it in the container with APT now? [y/N] "
+    )
+    if not answer:
+        raise SSHError(
+            "missing_dependency",
+            "the container has no python3; install it there as root, or start "
+            "Elsewindow from a terminal and agree: apt-get install "
+            "--no-install-recommends python3",
+        )
+    if await run_in_terminal(commands) != 0:
+        raise SSHError(
+            "missing_dependency", "APT did not install python3 in the container"
+        )
 
 
 def _known_packages(host: Host, state: Mapping[str, Any], name: str) -> tuple[str, ...]:
@@ -289,10 +331,7 @@ class Provisioner:
         self._release: xpra_release.ForkRelease | None = None
 
     async def run(self) -> None:
-        states = [
-            await call(host, "state", STATE_TIMEOUT, role=host.role)
-            for host in self.hosts
-        ]
+        states = [await describe_host(host) for host in self.hosts]
         current = equal_builds(*states) and (
             self.upgrade is None or self.upgrade == states[0]["build"]["version"]
         )
@@ -387,7 +426,7 @@ class Provisioner:
                 )
             )
             # APT's own status says less than what is installed afterwards.
-            after = await call(host, "state", STATE_TIMEOUT, role=host.role)
+            after = await describe_host(host)
             missing = _known_packages(host, after, "missing")
             optional = _known_packages(host, after, "optional")
             if not missing and not optional:

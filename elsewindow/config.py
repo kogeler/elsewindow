@@ -15,6 +15,7 @@ from ssh_wrapper.connection import ConnectionSpec, resolve_program, validate_ssh
 from ssh_wrapper.errors import SSHError
 
 from . import live_config, quic
+from .container import LXC, PODMAN, ContainerSpec
 from .desktop import validate_application_environment
 from .journal import (
     DEFAULT_LOG_LEVEL,
@@ -82,7 +83,7 @@ def _application_environment(entries: list[str] | None) -> tuple[tuple[str, str]
 class XpraConfig:
     """All startup policy for one independently owned GUI session."""
 
-    connection: ConnectionSpec
+    connection: ConnectionSpec | ContainerSpec
     application: tuple[str, ...]
     encoding_profile: str
     network_profile: str
@@ -111,7 +112,35 @@ class XpraConfig:
     @classmethod
     def from_namespace(cls, args: argparse.Namespace) -> XpraConfig:
         """Validate parsed arguments and resolve required local executables."""
-        if args.ssh_alias is not None:
+        connection: ConnectionSpec | ContainerSpec
+        containers = [
+            (runtime, name)
+            for runtime, name in ((PODMAN, args.podman), (LXC, args.lxc))
+            if name is not None
+        ]
+        if containers:
+            if (
+                len(containers) > 1
+                or args.ssh_alias is not None
+                or args.host is not None
+                or args.port != 22
+            ):
+                raise SSHError(
+                    "invalid_connection",
+                    "a container cannot be combined with another container, an SSH "
+                    "host, or a port",
+                )
+            if args.transport == "quic":
+                raise SSHError(
+                    "invalid_connection",
+                    "a container has its own local data path; QUIC needs an SSH host, "
+                    "so use --transport=ssh",
+                )
+            try:
+                connection = ContainerSpec(*containers[0], args.user)
+            except ValueError as error:
+                raise SSHError("invalid_connection", str(error)) from error
+        elif args.ssh_alias is not None:
             if args.host is not None or args.user is not None or args.port != 22:
                 raise SSHError(
                     "invalid_connection",
@@ -122,7 +151,7 @@ class XpraConfig:
             if args.host is None or args.user is None:
                 raise SSHError(
                     "invalid_connection",
-                    "provide either ssh alias or both host and user",
+                    "provide a container, an ssh alias, or both host and user",
                 )
             connection = ConnectionSpec.from_direct(args.host, args.user, args.port)
 
@@ -250,6 +279,9 @@ class XpraConfig:
     def authority_uri(self) -> str:
         """Return the SSH URI prefix consumed by the local Xpra client."""
         connection = self.connection
+        if isinstance(connection, ContainerSpec):
+            # Only a label: the wrapper already knows its container.
+            return f"ssh://{connection.runtime}"
         if connection.ssh_alias is not None:
             authority = connection.ssh_alias
         else:

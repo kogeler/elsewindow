@@ -6,6 +6,22 @@ All notable changes to Elsewindow are documented here.
 
 ## Unreleased
 
+## [0.6.0] - 2026-12-30
+
+### Added
+
+- Add `--podman CONTAINER` and `--lxc CONTAINER`, which run an application of a running
+  Podman or LXD container on the same machine and show its windows, without SSH. The
+  container needs no preparation: no SSH server, port, shared socket, or mount.
+  - The container runs Debian 13 or Ubuntu 26.04, on amd64 or arm64, and gets its Xpra like
+    any remote host. Missing packages, including `python3`, are installed as the
+    container's root after your consent.
+  - `--user` selects the account inside; root is refused, because Xpra does not serve
+    its applications.
+  - `--persistent` works where the container runs a systemd user manager, as LXD
+    containers usually do. Elsewhere the session warns and becomes an ordinary one.
+  - Audio is not forwarded, and `--transport=quic` needs an SSH host.
+
 ## [0.5.0] - 2026-12-30
 
 Version 0.4.0 was prepared but never published. This section covers everything since

@@ -19,6 +19,7 @@ application's source tree.
   `session_bus.py` owns the private foreground remote notification bus.
   `quic.py` owns the opt-in QUIC data plane shared by both hosts: listener
   policy, TLS material, the one-time secret and the remote listener checks.
+  `container.py` owns local Podman and LXD containers in the place of an SSH host.
   `desktop.py` owns optional desktop prerequisites and foreground portal helpers.
   `provision.py`, `xpra_release.py` and `xpra_host.py` put one release of the
   fork's Xpra on both hosts; `xpra_host.py` runs on either of them, imports only the
@@ -108,6 +109,7 @@ and the application argv are not parameters and have no
 alias. A variable that Elsewindow sets for its own processes never uses an
 alias name. One exception keeps two hosts apart: an explicit `--ssh-alias` or
 `--host` drops the aliases of every option that describes the remote host.
+`--podman` and `--lxc` count as such a host.
 `elsewindow/cli.py` `parse_arguments` is the only reader of aliases. Add a
 flag, its alias, its default, and its `doc/cli.md` entry in one change. The only
 other environment input is the standard `GITHUB_TOKEN`, which goes to the GitHub API
@@ -122,6 +124,11 @@ alone.
   travels only through the owned master, and a QUIC failure is an error, never
   a silent fallback to SSH. Control commands, logs, the heartbeat and
   persistent operations stay on the master in both transports.
+- A local container replaces the SSH host only through `ContainerMaster`, one `exec`
+  process for each channel. The container must exist and run. Never create, start, stop or
+  reconfigure it, mount anything, share a socket or open a port. Enter it as root only for the
+  runtime directory, consented packages and consented linger; the application never runs
+  as root. A container without systemd gets ordinary sessions only.
 - Open no forwarding or Xpra TCP listener, and open an Xpra UDP listener only
   with `--transport=quic`. `elsewindow/quic.py` owns that listener's policy:
   its port range, bind plan, TLS material, secret lifetime and Xpra options.
@@ -202,7 +209,7 @@ alone.
   replaced, never executed.
 - The client alone resolves the release; a host gets the exact address, size and digest
   of one file. The staged file lies beside its destination and is renamed over it.
-- APT is the only command that runs as root. It needs an interactive `y` or `yes` from
+- On a host, APT is the only command that runs as root. It needs an interactive `y` or `yes` from
   the controlling terminal, calls `/usr/bin/sudo`, installs only names of our own list,
   and uses `--no-remove`. Without `sudo`, a terminal or consent, missing required packages
   end the session with the complete command. Never use `dpkg -i`, `autoremove`, or an
@@ -240,6 +247,10 @@ alone.
   as a lightweight probe derived from the pinned upstream source, and name
   that version and those code paths in the probe, instead of shipping the
   application into an image.
+- `make container-test` is the one gate whose client is the machine itself, because its
+  Podman or LXD is a part of the tested path. It names missing packages and never
+  installs them; `make container-test-host` does, and only on a GitHub runner. LXD is
+  tested only in CI, on both architectures like Podman.
 - Provisioning acceptance and image preparation resolve exactly the release
   pinned in `XPRA_TEST_RELEASE` during each run. Never hard-code a release
   elsewhere, and never require any other release as a gate input.
@@ -355,6 +366,7 @@ make smoke
 make reproducibility-standalone
 make live-preflight
 make live-test
+make container-test
 ```
 
 `make check` includes `make lock-check`, which proves `uv.lock` current

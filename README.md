@@ -59,6 +59,14 @@ elsewindow \
   -- /opt/application/bin/application
 ```
 
+A running Podman or LXD container on this machine works without SSH, ports, or any
+preparation of its own; see [local containers](doc/cli.md#local-containers):
+
+```bash
+elsewindow --podman toolbox --user app -- xterm
+elsewindow --lxc workstation --user app -- xterm
+```
+
 See the [CLI reference](doc/cli.md) for every option, default, and allowed
 value, including encoding/network profiles, clipboard policy, logging, and
 persistence. Repeat [`--env`](doc/cli.md#application-environment) to set remote

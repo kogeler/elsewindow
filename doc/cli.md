@@ -9,13 +9,17 @@ ownership, and troubleshooting.
 
 ## Invocation
 
-Choose one SSH authority, then put the remote executable and its arguments
-after `--`:
+Choose one SSH host or one [local container](#local-containers), then put the remote
+executable and its arguments after `--`:
 
 ```bash
 elsewindow [OPTIONS] --ssh-alias ALIAS -- APP [ARG ...]
 elsewindow [OPTIONS] --host HOST --user USER [--port PORT] -- APP [ARG ...]
+elsewindow [OPTIONS] --podman CONTAINER [--user USER] -- APP [ARG ...]
+elsewindow [OPTIONS] --lxc CONTAINER [--user USER] -- APP [ARG ...]
 ```
+
+For a container, "remote host" in this reference means the container.
 
 All Elsewindow options go before the application. Values after `--` belong to
 the application, even when they look like Elsewindow flags. Quote arguments
@@ -42,7 +46,9 @@ are checked against the current CLI parser by the test suite.
 | `--diagnose` | — | disabled | Report packaged identities and local prerequisites without connecting. |
 | `--ssh-alias` | `ELSEWINDOW_SSH_ALIAS` | — | Select a trusted OpenSSH host alias. |
 | `--host` | `ELSEWINDOW_HOST` | — | Select a direct remote hostname or IP address; requires `--user`. |
-| `--user` | `ELSEWINDOW_USER` | — | Select the remote login user for `--host`. |
+| `--podman` | `ELSEWINDOW_PODMAN` | — | Select a running [local Podman container](#local-containers) instead of an SSH host. |
+| `--lxc` | `ELSEWINDOW_LXC` | — | Select a running [local LXD container](#local-containers) instead of an SSH host. |
+| `--user` | `ELSEWINDOW_USER` | — | Select the remote login user for `--host`, or the account inside a container. |
 | `--port` | `ELSEWINDOW_PORT` | `22` | Select the direct SSH port; alias ports come from OpenSSH configuration. |
 | `--env` | `ELSEWINDOW_ENV` | — | Set an application variable with `NAME=VALUE`, or copy a named local variable; repeat as needed. |
 | `--encoding-profile` | `ELSEWINDOW_ENCODING_PROFILE` | `rgb` | Select a reviewed pixel transport profile. |
@@ -90,13 +96,13 @@ describes the alias rule.
   the whole alias instead of adding to it.
 - `ELSEWINDOW_QUIC_BIND` holds one or more `--quic-bind` addresses separated
   by commas. Any `--quic-bind` option replaces the whole alias.
-- The remote host is replaced as a whole: if `--ssh-alias` or `--host` is
-  given, the aliases of `--ssh-alias`, `--host`, `--user`, `--port`,
+- The remote host is replaced as a whole: if `--ssh-alias`, `--host`, `--podman` or
+  `--lxc` is given, the aliases of these four, `--user`, `--port`,
   `--quic-host`, `--quic-bind`, and `--server-xpra-dir` are ignored without
   validation, so an exported account, address, or directory for one host never
   applies to another. Any other option of
   this group replaces only its own alias.
-- `--diagnose` does not read the aliases of those seven options,
+- `--diagnose` does not read the aliases of those options,
   `ELSEWINDOW_ENV`, or `ELSEWINDOW_XPRA_UPGRADE`, so an exported session alias, even an invalid one, does not
   block it.
 
@@ -257,6 +263,47 @@ by the owned master; only the opt-in [QUIC transport](#data-transport) carries
 the Xpra data stream outside it. They never reconnect automatically after
 master loss.
 See the [security model](security.md) for the fixed SSH isolation policy.
+
+## Local Containers
+
+`--podman CONTAINER` and `--lxc CONTAINER` run an application of a container on this
+machine and show its windows here. The container must exist and run already; Elsewindow
+neither creates, starts, stops nor reconfigures it. It needs no SSH server, open port,
+shared socket, or mounted directory:
+
+```bash
+elsewindow --podman toolbox --user app -- xterm
+elsewindow --lxc workstation --user app -- xterm
+```
+
+- **Runtimes.** `--podman` uses the `podman` command of your account, so a rootless
+  container must be your own. `--lxc` uses LXD's `lxc` command, for which your account
+  needs access to LXD, usually the `lxd` group. That access is equivalent to root on this
+  machine, with or without Elsewindow. Classic LXC (`lxc-attach`), Incus, LXD remotes and
+  remote Podman services are not supported.
+- **System.** The container runs Debian 13 or Ubuntu 26.04, like any
+  [remote host](#xpra-on-both-hosts), and gets the same Xpra release as this machine.
+  It downloads its own build and therefore needs network access for the first start and for
+  updates, but not for later sessions.
+- **Account.** `--user` names an account of the container. Without it, Podman's
+  configured user of the container applies, and root for LXD. Root is refused with
+  `container_account_required`, because Xpra treats a server of root as a system service;
+  create an ordinary account, for example with `useradd --create-home app`.
+- **Packages.** Elsewindow asks before it installs [missing packages](#system-packages),
+  as for any host, and does that as the container's root, without `sudo`. A bare container
+  often lacks `python3` too, which is a question of its own before. The packages are lost
+  when the container is created anew from its image.
+- **Changes.** Apart from these packages and Xpra, a session creates only the private
+  directory `/run/elsewindow/UID`, which serves as `XDG_RUNTIME_DIR` of the application.
+- **Persistence.** [`--persistent`](#persistent) needs a systemd user manager in the
+  container. LXD containers usually run systemd. Most Podman containers do not; there the
+  session warns and becomes an ordinary one.
+- **Transport.** The Xpra data travels through the standard streams of `podman exec` or
+  `lxc exec`. `--transport=quic` and `--port` are refused.
+
+An application that supports both X11 and Wayland may need its own option for Wayland, as
+on every remote host, because the session has no X11 display.
+Audio is not forwarded. If the container stops, the session ends with `connection_lost`.
 
 ## Profiles And Clipboard
 

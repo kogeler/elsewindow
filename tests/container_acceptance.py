@@ -1,0 +1,423 @@
+#!/usr/bin/env python3
+
+# Copyright (c) 2026 kogeler
+# SPDX-License-Identifier: MIT
+
+"""Run applications of bare local containers through the built Elsewindow.
+
+The client is this machine itself, because Podman or LXD is a part of the tested
+path. Each supported system gets one new container with nothing prepared but an
+account. Elsewindow brings its Python, its libraries and Xpra, shows a real window
+on a private display and has to leave nothing behind.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Final
+
+ROOT: Final = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from elsewindow import xpra_host
+from tests.live_support.host_screen import HostScreen
+from tests.live_support.process import LiveFailure, run_process
+from tests.xpra_provision_acceptance import SYSTEMS, base_image, drive, require
+from tools.xpra_test_release import pinned_release_name
+
+PODMAN: Final = "podman"
+LXC: Final = "lxc"
+ACCOUNT: Final = "app"
+HOME: Final = f"/home/{ACCOUNT}"
+RAN: Final = "/tmp/elsewindow-container-ran"
+COLOUR: Final = (18, 171, 156)
+LXD_IMAGES: Final = {
+    "debian-13": "images:debian/13",
+    "ubuntu-26.04": "ubuntu:26.04",
+}
+STEP_TIMEOUT: Final = 60.0
+# A window of one colour, which a click closes.
+WINDOW: Final = f"""
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import GdkPixbuf, GLib, Gtk
+pixels = GLib.Bytes.new(bytes({COLOUR!r}) * (400 * 300))
+picture = GdkPixbuf.Pixbuf.new_from_bytes(
+    pixels, GdkPixbuf.Colorspace.RGB, False, 8, 400, 300, 1200)
+window, area = Gtk.Window(title="elsewindow-container"), Gtk.EventBox()
+area.add(Gtk.Image.new_from_pixbuf(picture))
+def clicked(*_event):
+    with open("{RAN}", "w") as stream:
+        stream.write("clicked")
+    Gtk.main_quit()
+area.connect("button-press-event", clicked)
+window.add(area)
+window.connect("destroy", Gtk.main_quit)
+window.show_all()
+Gtk.main()
+"""
+# Every process of a session names Xpra or the application in its command line.
+PROCESSES: Final = """
+import os
+for name in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        with open(f"/proc/{name}/cmdline", "rb") as stream:
+            command = stream.read().replace(b"\\0", b" ").decode(errors="replace")
+    except OSError:
+        continue
+    if int(name) != os.getpid() and ("elsewindow" in command or "xpra" in command):
+        print(name, command[:120])
+"""
+
+
+class Box:
+    """One container of either runtime, with the same few operations."""
+
+    def __init__(self, runtime: str, system: str) -> None:
+        self.runtime = runtime
+        self.system = system
+        self.name = f"elsewindow-accept-{secrets.token_hex(4)}"
+
+    def tool(self, *arguments: str, check: bool = True) -> str:
+        completed = run_process([self.runtime, *arguments], capture_output=True)
+        if check and completed.returncode:
+            raise LiveFailure(
+                f"{self.runtime} {arguments[0]} failed: "
+                f"{completed.stderr.decode(errors='replace')[-2048:]}"
+            )
+        return completed.stdout.decode(errors="replace").strip()
+
+    def create(self) -> None:
+        if self.runtime == PODMAN:
+            self.tool(
+                "run",
+                "--detach",
+                "--pull=missing",
+                f"--name={self.name}",
+                "--userns=auto:size=4096",
+                "--systemd=false",
+                "--init",
+                "--pids-limit=2048",
+                "--memory=2g",
+                base_image(SYSTEMS[self.system], self.system),
+                "sleep",
+                "infinity",
+            )
+            # APT's own account does not exist in the bounded user namespace.
+            self.root(
+                "echo 'APT::Sandbox::User \"root\";' > /etc/apt/apt.conf.d/99-rootless"
+            )
+        else:
+            self.tool("launch", LXD_IMAGES[self.system], self.name)
+            self.root("systemctl is-system-running --wait || true")
+            wait(
+                lambda: bool(
+                    self.root("getent ahostsv4 deb.debian.org || true", check=False)
+                ),
+                "the network of the container",
+            )
+        self.root(f"useradd --create-home --shell /bin/bash {ACCOUNT}")
+
+    def root(self, script: str, *, check: bool = True) -> str:
+        separator = ("--",) if self.runtime == LXC else ()
+        return self.tool(
+            "exec", self.name, *separator, "sh", "-euc", script, check=check
+        )
+
+    def processes(self) -> str:
+        separator = ("--",) if self.runtime == LXC else ()
+        return self.tool(
+            "exec", self.name, *separator, "python3", "-I", "-c", PROCESSES
+        )
+
+    def stop(self) -> None:
+        # Podman can report an error of its own bookkeeping although it stopped.
+        options = ("--time=2",) if self.runtime == PODMAN else ("--force",)
+        self.tool("stop", *options, self.name, check=False)
+
+    def remove(self) -> None:
+        options = ("--force", "--time=1") if self.runtime == PODMAN else ("--force",)
+        command = "rm" if self.runtime == PODMAN else "delete"
+        self.tool(command, *options, self.name, check=False)
+
+
+def wait(ready: Callable[[], bool], what: str, timeout: float = STEP_TIMEOUT) -> None:
+    deadline = time.monotonic() + timeout
+    while not ready():
+        require(time.monotonic() < deadline, f"timeout: {what}")
+        time.sleep(0.2)
+
+
+class Acceptance:
+    """The operator's side: the standalone Elsewindow on a private display."""
+
+    def __init__(
+        self, box: Box, standalone: Path, screen: HostScreen, directory: Path
+    ) -> None:
+        self.box = box
+        self.standalone = standalone.resolve()
+        self.screen = screen
+        self.directory = directory
+        self.environment = {
+            name: value
+            for name, value in os.environ.items()
+            if name != "WAYLAND_DISPLAY" and not name.startswith("ELSEWINDOW_")
+        } | {"DISPLAY": screen.display}
+
+    def say(self, message: str) -> None:
+        print(
+            f"container: {self.box.runtime}/{self.box.system}: {message}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def command(
+        self, *options: str, application: Sequence[str], name: str | None = None
+    ) -> list[str]:
+        return [
+            str(self.standalone),
+            f"--{self.box.runtime}={name or self.box.name}",
+            f"--client-xpra-dir={self.directory}",
+            *options,
+            "--",
+            *application,
+        ]
+
+    def run(
+        self,
+        *options: str,
+        application: Sequence[str],
+        answers: Sequence[bytes] = (),
+        until: bytes | None = None,
+    ) -> tuple[int, str]:
+        """Run in a terminal of its own, where Elsewindow can ask."""
+        return drive(
+            [
+                "setsid",
+                "--ctty",
+                "--wait",
+                "env",
+                f"DISPLAY={self.screen.display}",
+                "--unset=WAYLAND_DISPLAY",
+                *self.command(*options, application=application),
+            ],
+            answers,
+            until=until,
+        )
+
+    def refused(self, *options: str, name: str | None = None) -> str:
+        completed = run_process(
+            self.command(*options, application=("true",), name=name),
+            capture_output=True,
+            env=self.environment,
+            start_new_session=True,
+        )
+        output = str(completed.stderr.decode(errors="replace"))
+        require(completed.returncode == 1, f"the start was not refused:\n{output}")
+        return output
+
+    def background(self, log: Path, *application: str) -> subprocess.Popen[bytes]:
+        with log.open("wb") as stream:
+            return subprocess.Popen(
+                self.command(
+                    f"--user={ACCOUNT}", "--log-level=info", application=application
+                ),
+                stdin=subprocess.DEVNULL,
+                stdout=stream,
+                stderr=stream,
+                env=self.environment,
+                start_new_session=True,
+            )
+
+    def window(self, log: Path) -> subprocess.Popen[bytes]:
+        """Start the window and return once its pixels are on the screen."""
+        process = self.background(log, "python3", "-c", WINDOW)
+        try:
+            wait(
+                lambda: (
+                    process.poll() is not None or self.screen.find(COLOUR) is not None
+                ),
+                "the window did not appear",
+            )
+            require(process.poll() is None, "the session ended without a window")
+        except LiveFailure as error:
+            kill(process)
+            raise LiveFailure(f"{error}:\n{tail(log)}") from error
+        return process
+
+    def nothing_left(self) -> None:
+        deadline = time.monotonic() + STEP_TIMEOUT
+        while left := self.box.processes():
+            require(time.monotonic() < deadline, f"processes remained:\n{left}")
+            time.sleep(0.5)
+
+    def accept(self) -> None:
+        user = f"--user={ACCOUNT}"
+        upgrade = f"--xpra-upgrade={pinned_release_name()}"
+        log = self.directory / "session.log"
+
+        self.say("another container and another account are refused")
+        output = self.refused(user, name="elsewindow-accept-absent")
+        require("container_unavailable" in output, output)
+        output = self.refused("--user=nobody-here")
+        require("container_account_missing" in output, output)
+        output = self.refused()
+        require("container_account_required" in output, output)
+
+        self.say("the first start brings everything a bare container lacks")
+        python = self.box.root("command -v python3 || true")
+        if not python:
+            output = self.refused(user)
+            require("has no python3" in output, output)
+        script = f'echo "$(id -un) $HOME $XDG_RUNTIME_DIR" > {RAN}'
+        status, output = self.run(
+            user,
+            upgrade,
+            application=("/bin/sh", "-c", script),
+            answers=(b"y",) if python else (b"y", b"y"),
+        )
+        require(status == 0, f"the first session failed ({status}):\n{output[-6000:]}")
+        uid = self.box.root(f"id -u {ACCOUNT}")
+        require(
+            self.box.root(f"cat {RAN}") == f"{ACCOUNT} {HOME} /run/elsewindow/{uid}",
+            "the application ran in another environment",
+        )
+        self.nothing_left()
+
+        self.say("a window appears and takes a click")
+        self.box.root(f"rm -f {RAN}")
+        process = self.window(log)
+        spot = self.screen.find(COLOUR)
+        assert spot is not None
+        self.screen.click(*spot)
+        try:
+            status = process.wait(STEP_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            kill(process)
+            raise LiveFailure(f"the click had no effect:\n{tail(log)}") from None
+        require(status == 0, f"the window session failed ({status}):\n{tail(log)}")
+        require(self.box.root(f"cat {RAN}") == "clicked", "the click got lost")
+        self.nothing_left()
+
+        self.persistence(user)
+
+        self.say("a killed client leaves nothing in the container")
+        kill(self.window(log))
+        self.nothing_left()
+
+        self.say("the session ends with its container")
+        process = self.window(log)
+        self.box.stop()
+        try:
+            status = process.wait(STEP_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            kill(process)
+            raise LiveFailure(f"the client did not notice:\n{tail(log)}") from None
+        require(
+            status == 1 and "stopped or closed the session" in tail(log),
+            f"the lost container was not reported ({status}):\n{tail(log)}",
+        )
+
+    def persistence(self, user: str) -> None:
+        application = ("/bin/sh", "-c", f"echo $$ > {RAN}; exec sleep 3600")
+        options = (user, "--persistent", "--log-level=info")
+        if self.box.runtime == PODMAN:
+            self.say("without a user manager a persistent session becomes ordinary")
+            _status, output = self.run(
+                *options, application=application, until=b"Xpra client attached"
+            )
+            require("Persistence disabled" in output, output[-6000:])
+            self.nothing_left()
+            return
+        self.say("a persistent application survives its client")
+        seen = []
+        for answers in ((b"y",), ()):
+            _status, output = self.run(
+                *options,
+                application=application,
+                answers=answers,
+                until=b"Xpra client attached",
+            )
+            require("Persistence disabled" not in output, output[-6000:])
+            wait(
+                lambda: bool(self.box.root(f"cat {RAN}", check=False)),
+                "the persistent application",
+            )
+            seen.append(self.box.root(f"cat {RAN}"))
+        require(seen[0] == seen[1], f"the application started again: {seen}")
+        self.box.root(f"kill {seen[0]}")
+        self.nothing_left()
+
+
+def kill(process: subprocess.Popen[bytes]) -> None:
+    """Kill only Elsewindow itself, as a crash would."""
+    if process.poll() is None:
+        process.send_signal(signal.SIGKILL)
+        process.wait()
+
+
+def tail(log: Path) -> str:
+    text = log.read_text(encoding="utf-8", errors="replace")
+    return re.sub(r"[A-Za-z0-9+/=]{200,}", "<payload>", text)[-6000:]
+
+
+def accept(runtime: str, system: str, standalone: Path) -> None:
+    box = Box(runtime, system)
+    # Below the home directory: a snap of LXD has a /tmp of its own.
+    cache = Path.home() / ".cache"
+    cache.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="elsewindow-", dir=cache) as directory:
+        try:
+            box.create()
+            with HostScreen() as screen:
+                Acceptance(box, standalone, screen, Path(directory)).accept()
+        except (LiveFailure, OSError, subprocess.SubprocessError) as error:
+            raise LiveFailure(f"{runtime}/{system}: {error}") from error
+        finally:
+            box.remove()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runtime", choices=(PODMAN, LXC), required=True)
+    parser.add_argument("--standalone", type=Path, required=True)
+    arguments = parser.parse_args()
+    state = xpra_host.state("client", "~/.local/bin")
+    lacking = (*state["missing"], *state["optional"])
+    if lacking:
+        print(
+            "container: this machine is the client and lacks: " + " ".join(lacking),
+            file=sys.stderr,
+        )
+        return 2
+    failures = []
+    with ThreadPoolExecutor(max_workers=len(SYSTEMS)) as executor:
+        runs = [
+            executor.submit(accept, arguments.runtime, system, arguments.standalone)
+            for system in SYSTEMS
+        ]
+        for run in runs:
+            try:
+                run.result()
+            except LiveFailure as error:
+                failures.append(str(error))
+    for failure in failures:
+        print(f"container: failed: {failure}", file=sys.stderr)
+    if not failures:
+        print(f"container: {arguments.runtime}: every step passed", file=sys.stderr)
+    return int(bool(failures))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
