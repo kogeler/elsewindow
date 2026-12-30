@@ -29,6 +29,8 @@ LOCAL_APPLICATION = (
     "A local application keeps keyboard focus.",
 )
 WAIT_TIMEOUT = 15.0
+# How long a notification may need to reach its place above other windows.
+SETTLE_TIMEOUT = 5.0
 DIAGNOSTIC_FIELDS = (
     "main_focused",
     "main_active",
@@ -212,8 +214,9 @@ async def wait_for(
     predicate: Callable[[], Awaitable[bool]],
     processes: list[asyncio.subprocess.Process] | None = None,
     diagnostics: Callable[[], Awaitable[str]] | None = None,
+    timeout: float = WAIT_TIMEOUT,
 ) -> None:
-    deadline = asyncio.get_running_loop().time() + WAIT_TIMEOUT
+    deadline = asyncio.get_running_loop().time() + timeout
     while asyncio.get_running_loop().time() < deadline:
         if any(process.returncode is not None for process in processes or ()):
             raise RuntimeError(f"a local desktop process exited before {description}")
@@ -222,6 +225,25 @@ async def wait_for(
         await asyncio.sleep(0.1)
     detail = f"; {await diagnostics()}" if diagnostics is not None else ""
     raise RuntimeError(f"timed out waiting for {description}{detail}")
+
+
+async def _observe(
+    desktop: LocalDesktop,
+    window: LocalWindow,
+    located: list[LocalWindow],
+    display: tuple[int, int],
+) -> dict[str, Any]:
+    """Look once at the place of a window and at what lies over its center."""
+    center = (window.x + window.width // 2, window.y + window.height // 2)
+    top = await desktop.topmost_at(*center)
+    return {
+        "geometry": [window.x, window.y, window.width, window.height],
+        "on_screen": window.x >= 0
+        and window.y >= 0
+        and window.x + window.width <= display[0]
+        and window.y + window.height <= display[1],
+        "on_top": top in {candidate.identifier for candidate in located},
+    }
 
 
 async def verify_agent_notification(
@@ -316,29 +338,37 @@ async def verify_agent_notification(
         int(value)
         for value in (await desktop.command("xdotool", "getdisplaygeometry")).split()
     )
-    visible = []
-    for window in located:
-        inside = (
-            window.x >= 0
-            and window.y >= 0
-            and window.x + window.width <= width
-            and window.y + window.height <= height
+    visible: list[dict[str, Any]] = []
+    unsettled: list[list[dict[str, Any]]] = []
+
+    async def above() -> bool:
+        # The window manager maps a new window before it places and raises it, so
+        # one look can catch it halfway. Every such look is kept in the result.
+        if not await presented():
+            return False
+        visible[:] = [
+            await _observe(desktop, window, located, (width, height))
+            for window in tuple(located)
+        ]
+        if all(item["on_screen"] and item["on_top"] for item in visible):
+            return True
+        unsettled.append(list(visible))
+        return False
+
+    try:
+        await wait_for(
+            "the notification above the local application",
+            above,
+            desktop.processes,
+            timeout=SETTLE_TIMEOUT,
         )
-        center = (window.x + window.width // 2, window.y + window.height // 2)
-        top = await desktop.topmost_at(*center)
-        visible.append(
-            {
-                "geometry": [window.x, window.y, window.width, window.height],
-                "on_screen": inside,
-                "on_top": top in {candidate.identifier for candidate in located},
-            }
-        )
-    focus = await desktop.active()
-    if not all(item["on_screen"] and item["on_top"] for item in visible):
+    except RuntimeError as error:
         raise RuntimeError(
             "the agent notification is not visible above the active local "
-            f"application: {visible}; active window={focus:#x}"
-        )
+            f"application: {visible}; active window={await desktop.active():#x}; "
+            f"{error}"
+        ) from error
+    focus = await desktop.active()
     # Returning to the conversation dismisses every notification window.
     await desktop.activate(main_window)
 
@@ -354,4 +384,8 @@ async def verify_agent_notification(
         desktop.processes,
         probe_diagnostics,
     )
-    return {"windows": visible, "stole_focus": focus != int(desktop.local_window)}
+    return {
+        "windows": visible,
+        "unsettled": unsettled,
+        "stole_focus": focus != int(desktop.local_window),
+    }
