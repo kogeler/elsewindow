@@ -101,6 +101,31 @@ inert source with the other remote helpers.
    attach fails, the client removes its own secret on both hosts; the remote
    owner also drops a secret older than two minutes.
 
+## Sound
+
+`elsewindow.audio` holds the whole opt-in sound path and runs on both hosts. Xpra has no part in it:
+
+1. Before SSH starts, the client finds the local sound server and connects to it once.
+2. After the login a relay listens on a socket in the master's private runtime directory. A remote
+   operation creates the session's directory with the client settings, records which connection
+   owns it, and removes a dead socket: `sshd` leaves one behind and refuses to bind over it.
+3. `ssh -O forward -R` asks the running master for the forwarding. A second remote operation then
+   connects to the new socket, because `ssh` can report success without creating it.
+4. Only then the server or the persistent service starts. The launch helper gives the two variables to
+   the application alone.
+5. At the end the client cancels the forwarding and removes its files. The remote relay, or the
+   persistent service, removes the directory when the application ends without its client.
+
+The relay exists because of how PulseAudio identifies clients: by the process credentials of the
+first message. Its library attaches them, `ssh` does not, and the kernel supplies them only after the
+server has asked for them, some hundred microseconds after `accept`. Messages that arrive earlier are
+refused with "Access denied": a few of a thousand connections under load. The relay attaches the
+credentials itself, which also makes the cookie unnecessary.
+
+The socket path depends only on the runtime directory and the stable session ID, so a persistent
+application finds the sound server again after a reconnect. The service records whether it was started
+with sound.
+
 ## Local Containers
 
 `elsewindow.container` replaces the OpenSSH master when the session runs in a local

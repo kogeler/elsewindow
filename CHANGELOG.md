@@ -20,7 +20,16 @@ All notable changes to Elsewindow are documented here.
     its applications.
   - `--persistent` works where the container runs a systemd user manager, as LXD
     containers usually do. Elsewhere the session warns and becomes an ordinary one.
-  - Audio is not forwarded, and `--transport=quic` needs an SSH host.
+  - `--audio` and `--transport=quic` need an SSH host.
+- Add the opt-in `--audio`, which plays the sound of a remote application in the local
+  PipeWire or PulseAudio. The samples travel unchanged through the owned SSH master, without
+  a codec, a port, or another authentication. Without the option nothing changes.
+  - It gives the remote account the whole local sound server, **including the microphone**.
+  - The remote SSH server must allow remote forwarding in both `AllowStreamLocalForwarding`
+    and `AllowTcpForwarding`, which is OpenSSH's default.
+  - A persistent application keeps its sound across reconnects with `--audio`. Resuming it
+    without the option warns that it stays silent; one that was started without it cannot
+    gain sound.
 
 ## [0.5.0] - 2026-12-30
 

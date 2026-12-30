@@ -18,7 +18,7 @@ from elsewindow.log_transport import SESSION
 from elsewindow.persistent import LINGER_PROMPT
 
 from .process import LiveFailure, LiveResources, checked
-from .xpra_target import AGENT_CASE, GUI_CASE, QUIC_CASE
+from .xpra_target import AGENT_CASE, AUDIO_CASE, GUI_CASE, QUIC_CASE
 
 LIVE_LOG_LEVELS = {
     "linger-declined": DEFAULT_LOG_LEVEL,
@@ -30,6 +30,7 @@ LIVE_LOG_LEVELS = {
     # The operator's command keeps the default level.
     AGENT_CASE: DEFAULT_LOG_LEVEL,
     QUIC_CASE: DEFAULT_LOG_LEVEL,
+    AUDIO_CASE: "info",
 }
 MAX_JOURNAL_RECORDS = 50_000
 

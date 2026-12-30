@@ -141,7 +141,7 @@ when changing the consumed Xpra version.
 | `bandwidth-limit`, `bandwidth-detection` | Use the selected canonical network profile and fixed client base. |
 | `pings`, `compression-level` | Retain the minimal transport baseline; the owned SSH master and heartbeat supervise lifetime. The QUIC transport alone sends pings every 10 seconds on both peers, so its idle connection stays open. |
 | `file-transfer`, `open-files`, `open-url`, `forward-xdg-open`, `printing` | Keep disabled; notification support grants no file or URL opening capability. |
-| `audio`, `webcam`, `gstreamer`, `bell` | Keep disabled; no device/audio forwarding or system bell. |
+| `audio`, `webcam`, `gstreamer`, `bell` | Keep disabled; no device forwarding or system bell. The opt-in [`--audio`](cli.md#sound) does not use Xpra: it forwards a PulseAudio socket through SSH. |
 | `xsettings`, `gsettings-sync` | Keep desktop-settings synchronization disabled; do not copy the local desktop's configuration into the remote account. |
 | `start-new-commands`, `mdns`, `ssl-upgrade`, `websocket-upgrade`, `ssh-upgrade`, `rfb-upgrade`, `rdp-upgrade` | Keep disabled; no extra command startup, discovery, or transport upgrades. |
 | `mmap`, `sharing`, `lock`, `remote-logging` | Keep the minimal policy; use the selected transport and the product's own labeled journal stream, without enabling Xpra sharing or extra session locking. |
@@ -250,7 +250,8 @@ One invocation:
 
 The server cannot adopt an existing display. It binds no Xpra TCP listener, and
 a UDP listener only with `--transport=quic`.
-OpenSSH forwarding, agent sharing, X11 forwarding, automatic reconnection,
+OpenSSH forwarding except the socket of the opt-in [`--audio`](cli.md#sound),
+agent sharing, X11 forwarding, automatic reconnection,
 fallback authentication, Xpra audio, webcam, printing, file transfer, URL and
 file opening, HTML, SSH upgrades, D-Bus control, and additional command
 startup are disabled. Clipboard synchronization follows the validated public

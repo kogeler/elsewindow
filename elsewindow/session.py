@@ -24,7 +24,7 @@ from ssh_wrapper.connection import OpenSSHMaster, SSHMasterSettings, validate_ss
 from ssh_wrapper.errors import SSHError
 from ssh_wrapper.remote_process import BoundedTail, OwnedRemoteProcess
 
-from . import quic
+from . import audio, quic
 from .config import DEFAULT_ENCODING_PROFILE, SUPPORTED_CLIPBOARD_POLICIES, XpraConfig
 from .container import ContainerMaster, ContainerSpec
 from .desktop import NOTIFICATION_PACKAGES, application_argv, probe_argv, probe_result
@@ -300,10 +300,14 @@ def build_server_argv(
     notifications: bool = True,
     application_environment: tuple[tuple[str, str], ...] = (),
     xpra: str = XPRA_LOCATION,
+    sound: dict[str, str] | None = None,
 ) -> tuple[str, ...]:
     """Build one production Wayland server command from the mirrored profile."""
     child = application_argv(
-        application, notifications, application_environment=application_environment
+        application,
+        notifications,
+        application_environment=application_environment,
+        audio=sound,
     )
     return (
         "env",
@@ -580,6 +584,12 @@ class XpraSession:
         self._quic_runtime: str | None = None
         self._quic_secret_pending = False
         self._quic_clients: frozenset[str] = frozenset()
+        self._audio_relay: audio.AudioRelay | None = None
+        self._audio_session: str | None = None
+        self._audio_token = secrets.token_hex(16)
+        self._audio_socket: str | None = None
+        self._audio_environment: dict[str, str] | None = None
+        self._audio_forwarded = False
 
     @property
     def quic(self) -> bool:
@@ -979,6 +989,7 @@ class XpraSession:
             notifications=self.remote_notifications,
             application_environment=self.config.application_environment,
             xpra=self.config.server_xpra,
+            sound=self._audio_environment,
         )
 
     def _capture_remote_display(self) -> None:
@@ -1264,6 +1275,120 @@ class XpraSession:
                 "quic_operation_failed", "a remote QUIC operation failed"
             ) from None
         return result
+
+    def _find_local_audio(self) -> None:
+        """Require a local sound server before SSH asks for anything."""
+        try:
+            server, ignored = audio.local_server(os.environ)
+        except ValueError as error:
+            raise SSHError("audio_unavailable", str(error)) from error
+        if ignored:
+            self.journal.emit(
+                PRIORITIES["warning"],
+                "PULSE_SERVER does not name a Unix socket and is ignored; --audio uses "
+                "the sound server of this desktop session.",
+            )
+        self._audio_relay = audio.AudioRelay(server)
+
+    async def _audio_call(self, action: str, *arguments: str) -> dict[str, Any]:
+        assert self._audio_session is not None
+        status, stdout, _stderr = await self._run_mux(
+            shlex.join(
+                (
+                    "python3",
+                    "-c",
+                    REMOTE_LOADER,
+                    remote_source(
+                        "from elsewindow.audio import main\n"
+                        "raise SystemExit(main(sys.argv[2:]))"
+                    ),
+                    action,
+                    self._audio_session,
+                    *arguments,
+                )
+            )
+        )
+        try:
+            result = json.loads(stdout)
+            if status or not isinstance(result, dict) or "error" in result:
+                raise ValueError("failed audio operation")
+        except (ValueError, UnicodeDecodeError):
+            raise SSHError(
+                "audio_failed",
+                "the remote host cannot prepare the sound socket; check the account's "
+                "runtime directory (XDG_RUNTIME_DIR)",
+            ) from None
+        return result
+
+    async def _audio_control(self, operation: str) -> int:
+        """Ask the running master for the forwarding, or for its end."""
+        relay = self._audio_relay
+        assert relay is not None and relay.path is not None
+        assert self._audio_socket is not None
+        assert not isinstance(self.config.connection, ContainerSpec)
+        try:
+            argv = audio.control_argv(
+                self.master.mux_transport_argv(),
+                self.config.connection.destination,
+                operation,
+                self._audio_socket,
+                relay.path,
+            )
+        except ValueError as error:
+            raise SSHError("audio_failed", str(error)) from error
+        status, _stdout, _stderr = await self._run_argv(argv, CAPABILITY_TIMEOUT)
+        return status
+
+    async def _open_audio(self, session: str) -> None:
+        """Offer the local sound server to the application before it starts."""
+        relay = self._audio_relay
+        if relay is None:
+            return
+        assert self.master.runtime_dir is not None
+        await relay.start(self.master.runtime_dir)
+        self._audio_session = session
+        place = (await self._audio_call("prepare", self._audio_token)).get("directory")
+        if not isinstance(place, str) or not place.startswith("/"):
+            raise SSHError("audio_failed", "invalid remote audio directory")
+        self._audio_environment = audio.environment(Path(place))
+        self._audio_socket = f"{place}/{audio.SOCKET_NAME}"
+        self._audio_forwarded = True
+        status = await self._audio_control("forward")
+        # ssh can report success without a socket, so only the remote host decides.
+        if status or (await self._audio_call("check")).get("listening") is not True:
+            raise SSHError(
+                "audio_failed",
+                "SSH did not forward the sound socket; the remote sshd must allow "
+                "remote forwarding in both AllowStreamLocalForwarding and "
+                "AllowTcpForwarding, without DisableForwarding",
+            )
+        self.journal.emit(PRIORITIES["info"], "sound is forwarded through SSH")
+
+    async def _close_audio(self) -> None:
+        """Withdraw the forwarding and this connection's own remote files."""
+        relay = self._audio_relay
+        if relay is None:
+            return
+        try:
+            if self._audio_session is not None and not self._master_lost():
+                if self._audio_forwarded:
+                    await self._audio_control("cancel")
+                # A persistent application keeps its settings for the next attach;
+                # its service removes them when it ends.
+                keep = self.persistent is not None and bool(
+                    self.persistent.record.get("audio")
+                )
+                await self._audio_call(
+                    "release" if keep else "discard", self._audio_token
+                )
+        except (OSError, SSHError):
+            self.journal.emit(
+                PRIORITIES["warning"],
+                "The remote sound socket could not be removed now. It is unusable "
+                "without this connection, and the next one replaces it.",
+            )
+        finally:
+            await relay.close()
 
     async def _resolve_quic_host(self) -> str:
         """Use --quic-host, or the host name OpenSSH itself connects to."""
@@ -1715,6 +1840,8 @@ class XpraSession:
                 self.journal.emit(PRIORITIES["warning"], message)
             if self.quic:
                 self.quic_host = await self._resolve_quic_host()
+            if self.config.audio:
+                self._find_local_audio()
             self.journal.emit(
                 PRIORITIES["info"],
                 "opening the owned SSH master"
@@ -1765,6 +1892,7 @@ class XpraSession:
                     "notifications": self.remote_notifications,
                     "encoding_profile": self.server_encoding_profile,
                 }
+                await self._open_audio(self.session_id)
                 await self.persistent.start(
                     self.config.application,
                     self.server_argv(),
@@ -1784,7 +1912,14 @@ class XpraSession:
                         "ports": list(self.config.quic_ports),
                         "binds": list(self.quic_binds),
                     },
+                    audio=self.config.audio,
                 )
+                if self.persistent.record.get("audio") and not self.config.audio:
+                    self.journal.emit(
+                        PRIORITIES["warning"],
+                        "This application was started with --audio, but this connection "
+                        "has none: it stays silent until you reconnect with --audio.",
+                    )
                 recorded = self.persistent.record.get("server_features")
                 if (
                     not isinstance(recorded, dict)
@@ -1820,6 +1955,7 @@ class XpraSession:
                         "binds": list(self.quic_binds),
                         "directory": self.quic_directory,
                     }
+                await self._open_audio(self.session_id)
                 self.remote = OwnedRemoteProcess(
                     self.master,
                     remote_argv(
@@ -1828,6 +1964,7 @@ class XpraSession:
                         self.session_id,
                         with_session_bus=True,
                         quic_request=listener,
+                        with_audio=self.config.audio,
                     ),
                     heartbeat_interval=self.config.heartbeat_interval,
                     lease_timeout=self.config.lease_timeout,
@@ -1862,6 +1999,7 @@ class XpraSession:
                 await self.remote.close()
             if self.quic:
                 await self._close_quic()
+            await self._close_audio()
             for channel in reversed(self._remote_logs):
                 await channel.close()
             close_error = await self._close_master()

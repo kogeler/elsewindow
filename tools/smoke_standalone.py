@@ -126,6 +126,7 @@ def smoke(artifact: Path, *, root: Path) -> None:
             "session_bus.py",
             "log_transport.py",
             "quic.py",
+            "audio.py",
             "xpra_host.py",
         ):
             digest = hashlib.sha256(

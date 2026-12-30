@@ -242,6 +242,14 @@ The QUIC cases run the same GUI-defaults exercise as the SSH cases, including th
 new dialog windows whose large repaints exhausted the server's memory with older
 fork releases.
 
+The `audio` case starts private PulseAudio and PipeWire servers with a null sink on the client. The
+target plays noise of 24 bits and 44.1 kHz through the forwarded socket, and the same bytes have to
+arrive in the sink without a gap. A second of silence goes first, because PulseAudio's monitor misses
+the beginning of every new stream, also of a local one. Hundreds of parallel connections prove that none is
+refused. The persistent part breaks the SSH connection, plays again after the reconnect, resumes
+without `--audio`, and refuses `--audio` for an application that was started without it. The target's
+`sshd` allows no other forwarding.
+
 The `quic` case covers the listener's protections and refusals. Its main
 session comes from the production parser with `--quic-host` set to the
 target's address and two explicit `--quic-bind` addresses:

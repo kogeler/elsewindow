@@ -58,6 +58,7 @@ are checked against the current CLI parser by the test suite.
 | `--quic-ports` | `ELSEWINDOW_QUIC_PORTS` | `14600-14615` | Select the remote UDP ports a new QUIC listener tries in order. |
 | `--quic-bind` | `ELSEWINDOW_QUIC_BIND` | — | Restrict a new QUIC listener to literal remote addresses; repeat as needed. Without it, every IPv4 and IPv6 address. |
 | `--quic-host` | `ELSEWINDOW_QUIC_HOST` | — | Select the host the client reaches over QUIC instead of the SSH host or alias `HostName`. |
+| `--audio`, `--no-audio` | `ELSEWINDOW_AUDIO` | disabled | [Play the application's sound](#sound) here through SSH. Gives the remote account the whole local sound server, including the microphone. |
 | `--client-xpra-dir` | `ELSEWINDOW_CLIENT_XPRA_DIR` | `~/.local/bin` | [Directory](#directories) of the standalone Xpra on the client. |
 | `--server-xpra-dir` | `ELSEWINDOW_SERVER_XPRA_DIR` | `~/.local/bin` | [Directory](#directories) of the standalone Xpra on the remote host. |
 | `--xpra-upgrade` | `ELSEWINDOW_XPRA_UPGRADE` | — | Put the newest Xpra release, or the one named by the value, [on both hosts](#releases-and-updates). |
@@ -303,7 +304,7 @@ elsewindow --lxc workstation --user app -- xterm
 
 An application that supports both X11 and Wayland may need its own option for Wayland, as
 on every remote host, because the session has no X11 display.
-Audio is not forwarded. If the container stops, the session ends with `connection_lost`.
+[`--audio`](#sound) does not support containers and is refused. If the container stops, the session ends with `connection_lost`.
 
 ## Profiles And Clipboard
 
@@ -514,6 +515,52 @@ A [persistent](#persistent) session keeps the transport it was started with:
 
 See the [security model](security.md#quic-transport) for the exposed network
 surface.
+
+## Sound
+
+`--audio` lets the remote application play into the PipeWire or PulseAudio server of
+this desktop. It is off by default:
+
+```bash
+elsewindow --ssh-alias workstation --audio -- spotify
+```
+
+**The flag gives the remote account access to the whole local sound server**, as every
+local application has: it can play, record from the microphone, listen to what other
+applications play, and change volumes and devices. Use it only with a host and an
+application that you trust with that. See the [security model](security.md#sound).
+
+The application speaks the PulseAudio protocol to a Unix socket in a private directory of
+the remote account, and the owned SSH master carries it here. The samples stay as they
+are; there is no codec. Xpra's own audio stays disabled, no TCP port is opened, and
+there is no second SSH connection or authentication.
+
+- **Local server.** `PULSE_SERVER` is used if it names a Unix socket, otherwise
+  `$XDG_RUNTIME_DIR/pulse/native`. A server on TCP is not supported: such a value is
+  ignored with a warning. If nothing answers at the socket, the session ends with
+  `audio_unavailable` before SSH starts.
+- **Remote SSH server.** Its `AllowStreamLocalForwarding` **and** `AllowTcpForwarding` must
+  allow remote forwarding, which is the default of OpenSSH, and `DisableForwarding` must be
+  off. OpenSSH applies the TCP setting to Unix sockets too. Otherwise the session ends with
+  `audio_failed` before the application starts.
+- **Application.** It gets `PULSE_SERVER`, and `PULSE_CLIENTCONFIG` with a file that turns
+  off shared memory, which cannot cross hosts, and the start of another sound server. These
+  two names cannot be given with `--env` together with `--audio`. The application must
+  use PulseAudio's client library, directly or through ALSA's PulseAudio plugin, not
+  PipeWire's own.
+- **Weak networks.** With `--transport=ssh` sound and picture share one TCP connection, so
+  a large picture update or a lost packet can make the sound stutter.
+  `--transport=quic` takes the picture off that connection; sound stays on SSH.
+  A larger buffer, `--env PULSE_LATENCY_MSEC=200`, helps too, at the cost of delay.
+- **Persistent sessions.** The sound socket keeps its path for the whole life of the
+  application. While no client is attached, it has no sound server. After a reconnect with
+  `--audio` new playback works again at once; whether an interrupted stream resumes by itself
+  is up to the application.
+  - An application started with `--audio` can be resumed without it. It stays silent then, and
+    Elsewindow warns about it.
+  - An application started without `--audio` cannot gain sound, because the environment of a
+    running process cannot change. The attempt fails with `persistent_audio_mismatch`;
+    reconnect without `--audio`, or exit the application first.
 
 ## Session Lifetime
 

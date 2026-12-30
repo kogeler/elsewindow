@@ -26,7 +26,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from elsewindow import quic
+from elsewindow import audio, quic
 from elsewindow.desktop import (
     APPLICATION_LOADER,
     application_argv,
@@ -448,6 +448,7 @@ def public_record(record: dict[str, Any], *, created: bool = False) -> dict[str,
     } | {
         "created": created,
         "transport": record.get("transport", "ssh"),
+        "audio": record.get("audio", False),
         "quic": None
         if listener is None
         else {
@@ -502,6 +503,7 @@ def canonical_server(
     root: Path,
     key: str,
     application_environment: dict[str, str],
+    sound: Path | None = None,
 ) -> list[str]:
     if not isinstance(server, list) or not all(isinstance(arg, str) for arg in server):
         raise AgentError("invalid_configuration", "invalid persistent server command")
@@ -511,6 +513,7 @@ def canonical_server(
             tuple(application),
             "--notifications=no" not in server,
             application_environment=tuple(application_environment.items()),
+            audio=None if sound is None else audio.environment(sound),
         )
     )
     indexes = [i for i, arg in enumerate(server) if arg.startswith("--start-child=")]
@@ -542,17 +545,24 @@ def ensure(request: dict[str, Any], source: str) -> dict[str, Any]:
     if level not in LOG_LEVELS:
         raise AgentError("invalid_configuration", "invalid logging policy")
     root = state_root()
-    server = canonical_server(
-        request["server"], application, root, key, application_environment
-    )
-    requested = canonical_server(
-        request.get("requested_server", request["server"]),
-        application,
-        root,
-        key,
-        application_environment,
-    )
-    requested_sha256 = digest(["xpra", *requested[3:]])
+    if type(request.get("audio", False)) is not bool:
+        raise AgentError("invalid_configuration", "invalid persistent audio policy")
+    with_audio = request.get("audio", False)
+    place = audio.directory(str(root.parent), session)
+
+    def canonical(template: Any, sound: bool) -> list[str]:
+        return canonical_server(
+            template,
+            application,
+            root,
+            key,
+            application_environment,
+            place if sound else None,
+        )
+
+    server = canonical(request["server"], with_audio)
+    wanted = request.get("requested_server", request["server"])
+    requested_sha256 = digest(["xpra", *canonical(wanted, with_audio)[3:]])
     session_name = f"elsewindow-{key[:16]}"
     argv_sha256 = digest(["xpra", *server[3:]])
     listener = quic_listener(request.get("quic"), root, key)
@@ -578,6 +588,15 @@ def ensure(request: dict[str, Any], source: str) -> dict[str, Any]:
                         "persistent_environment_mismatch",
                         "the existing session uses different application environment values; reconnect with its original --env values or exit the application first",
                     )
+                recorded_audio = record.get("audio", False)
+                if with_audio and not recorded_audio:
+                    raise AgentError(
+                        "persistent_audio_mismatch",
+                        "the existing session was started without --audio, and the environment of a running application cannot change; reconnect without --audio or exit the application first",
+                    )
+                if recorded_audio and not with_audio:
+                    # Its sound is only not connected now; the client warns.
+                    requested_sha256 = digest(["xpra", *canonical(wanted, True)[3:]])
                 if (
                     record.get("application") != application
                     or record.get("requested_argv_sha256", record.get("argv_sha256"))
@@ -596,6 +615,12 @@ def ensure(request: dict[str, Any], source: str) -> dict[str, Any]:
             raise AgentError(
                 "persistent_busy",
                 "the previous persistent service is still stopping; retry shortly",
+            )
+        if with_audio and not audio.listening(place):
+            # An ending service of this session has just removed the directory.
+            raise AgentError(
+                "persistent_busy",
+                "the previous persistent service was still stopping; retry shortly",
             )
         (root / f"{key}.outcome").unlink(missing_ok=True)
         record = {
@@ -623,6 +648,8 @@ def ensure(request: dict[str, Any], source: str) -> dict[str, Any]:
             "transport": "ssh" if listener is None else "quic",
             "quic": listener,
         }
+        if with_audio:
+            record["audio"] = True
         write_record(root, record)
         command = (
             "/usr/bin/systemd-run",
@@ -929,6 +956,10 @@ def serve(request: dict[str, Any]) -> None:
                 if outcome is not None:
                     # Tell the waiting client why no listener came up.
                     write_outcome(root, key, token, outcome)
+                if latest.get("audio"):
+                    audio.discard(
+                        audio.directory(str(root.parent), latest["log_session"])
+                    )
                 (root / f"{key}.json").unlink()
         # systemd KillMode=control-group reaps any remaining descendants.
 

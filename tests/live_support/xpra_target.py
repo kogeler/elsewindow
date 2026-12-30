@@ -44,6 +44,10 @@ def transport_marker(marker: str, transport: str) -> str:
 # The QUIC listener's negative and protection checks; always over QUIC.
 QUIC_CASE = "quic"
 QUIC_MARKER = "/tmp/elsewindow-live-quic"
+# Sound through SSH, in both lifetimes and with both local sound servers.
+AUDIO_CASE = "audio"
+AUDIO_MARKER = "/tmp/elsewindow-live-audio"
+AUDIO_CONNECTIONS = 7
 # One ordinary session with the complete GUI exercise, only for repetitions.
 GUI_CASE = "gui"
 PERSISTENT_DISCONNECTS = ("detach", "client-kill", "master-close", "abrupt", "cancel")

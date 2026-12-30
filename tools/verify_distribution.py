@@ -28,6 +28,7 @@ PACKAGE_FILES = {
     "__init__.py",
     "__main__.py",
     "_persistent_agent.py",
+    "audio.py",
     "cli.py",
     "config.py",
     "container.py",

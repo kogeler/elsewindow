@@ -20,6 +20,8 @@ application's source tree.
   `quic.py` owns the opt-in QUIC data plane shared by both hosts: listener
   policy, TLS material, the one-time secret and the remote listener checks.
   `container.py` owns local Podman and LXD containers in the place of an SSH host.
+  `audio.py` owns the opt-in sound path on both hosts: the relay, the one forwarding
+  request, and the remote directory.
   `desktop.py` owns optional desktop prerequisites and foreground portal helpers.
   `provision.py`, `xpra_release.py` and `xpra_host.py` put one release of the
   fork's Xpra on both hosts; `xpra_host.py` runs on either of them, imports only the
@@ -112,8 +114,8 @@ alias name. One exception keeps two hosts apart: an explicit `--ssh-alias` or
 `--podman` and `--lxc` count as such a host.
 `elsewindow/cli.py` `parse_arguments` is the only reader of aliases. Add a
 flag, its alias, its default, and its `doc/cli.md` entry in one change. The only
-other environment input is the standard `GITHUB_TOKEN`, which goes to the GitHub API
-alone.
+other environment inputs are the standard `GITHUB_TOKEN`, which goes to the GitHub API
+alone, and `PULSE_SERVER`, which names the local sound server for `--audio`.
 
 ## Required runtime contracts
 
@@ -129,7 +131,12 @@ alone.
   reconfigure it, mount anything, share a socket or open a port. Enter it as root only for the
   runtime directory, consented packages and consented linger; the application never runs
   as root. A container without systemd gets ordinary sessions only.
-- Open no forwarding or Xpra TCP listener, and open an Xpra UDP listener only
+- Forward sound only with `--audio`: one Unix socket through the owned master, never through
+  Xpra, TCP or another connection. Only `audio.control_argv` may omit `ClearAllForwardings`,
+  and only together with `-F none`, since the operator's configuration can name forwardings of
+  its own. Never trust the status of `ssh -O forward`; never read, copy or log the PulseAudio
+  cookie. Containers have no `--audio`.
+- Open no other forwarding and no Xpra TCP listener, and open an Xpra UDP listener only
   with `--transport=quic`. `elsewindow/quic.py` owns that listener's policy:
   its port range, bind plan, TLS material, secret lifetime and Xpra options.
   Disable automatic reconnection and

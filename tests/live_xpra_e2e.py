@@ -49,6 +49,12 @@ from tests.live_support.agent_notification import (
     LocalDesktop,
     verify_agent_notification,
 )
+from tests.live_support.audio import (
+    SoundServer,
+    application_sound,
+    verify_connections,
+    verify_playback,
+)
 from tests.live_support.gui import (
     application_state,
     save_screen,
@@ -70,6 +76,8 @@ from tests.live_support.xpra_target import (
     AGENT_MARKER,
     AGENT_PROBE,
     APPLICATION_ENVIRONMENT,
+    AUDIO_CASE,
+    AUDIO_MARKER,
     GUI_CASE,
     OWNED_MARKER,
     OWNED_TITLE,
@@ -128,6 +136,7 @@ def parse_arguments() -> argparse.Namespace:
             "linger",
             "persistent",
             AGENT_CASE,
+            AUDIO_CASE,
             QUIC_CASE,
         ),
         required=True,
@@ -162,7 +171,14 @@ def session_config(arguments: argparse.Namespace) -> XpraConfig:
         ssh_path=arguments.ssh_path,
         false_path=arguments.false_path,
         xpra_path=xpra_executable(),
-        persistent=arguments.case not in {"detach", GUI_CASE, "abrupt", QUIC_CASE},
+        persistent=arguments.case
+        not in {
+            "detach",
+            GUI_CASE,
+            "abrupt",
+            AUDIO_CASE,
+            QUIC_CASE,
+        },
         log_level=LIVE_LOG_LEVELS[arguments.case],
         transport=arguments.transport,
     )
@@ -211,6 +227,8 @@ def case_marker(case: str, transport: str) -> str:
         marker = ABRUPT_MARKER
     elif case == AGENT_CASE:
         marker = AGENT_MARKER
+    elif case == AUDIO_CASE:
+        marker = AUDIO_MARKER
     else:
         marker = OWNED_MARKER if case in {"detach", GUI_CASE} else PERSISTENT_MARKER
     return transport_marker(marker, transport)
@@ -703,6 +721,85 @@ async def run_agent_case(arguments: argparse.Namespace) -> dict[str, object]:
     }
 
 
+async def run_audio_case(arguments: argparse.Namespace) -> dict[str, object]:
+    """Play exact sound in both lifetimes, across a lost connection and without it."""
+    config = session_config(arguments)
+    marker = case_marker(AUDIO_CASE, arguments.transport)
+    evidence: dict[str, list] = {
+        name: [] for name in ("sessions", "provisional_sessions", "buses", "displays")
+    }
+    ordinary = (("pulseaudio", False, True, "exit"),)
+    resumed = (
+        # The same application plays again after its connection broke.
+        ("pipewire", True, True, "abrupt"),
+        ("pipewire", True, True, "detach"),
+        ("pipewire", True, False, "exit"),
+    )
+    # A running application cannot gain what it was not started with.
+    silent = (
+        ("pulseaudio", True, False, "detach"),
+        ("pulseaudio", True, True, "refused"),
+        ("pulseaudio", True, False, "exit"),
+    )
+    place = None
+    for kind, persistent, sound, end in (*ordinary, *resumed, *silent):
+        async with SoundServer(kind) as server:
+            os.environ["PULSE_SERVER"] = f"unix:{server.socket}"
+            session = XpraSession(replace(config, persistent=persistent, audio=sound))
+            initial_id = session.session_id
+            if end == "refused":
+                error = await refused_run(session, config.ready_timeout + 60)
+                if error.code != "persistent_audio_mismatch":
+                    raise error
+                if session.session_id != initial_id:
+                    evidence["provisional_sessions"].append(initial_id)
+                continue
+            task = asyncio.create_task(session.run())
+            try:
+                await wait_for_attach(
+                    session,
+                    task,
+                    marker=marker,
+                    verify_local_window=arguments.verify_local_window,
+                    target_ssh_port=arguments.target_ssh_port,
+                )
+                evidence["displays"].append(session._remote_display)
+                evidence["sessions"].append(session.session_id)
+                if session.session_id != initial_id:
+                    evidence["provisional_sessions"].append(initial_id)
+                bus = (await application_state(session, marker))["bus"]
+                if bus not in evidence["buses"]:
+                    evidence["buses"].append(bus)
+                variables = await application_sound(session, marker)
+                if sound:
+                    if set(variables) != {"PULSE_SERVER", "PULSE_CLIENTCONFIG"}:
+                        raise RuntimeError(f"wrong sound variables: {variables}")
+                    if end == "detach" and variables != place:
+                        raise RuntimeError("the sound socket moved on reconnect")
+                    place = variables
+                    await verify_playback(session, server, variables)
+                    if not persistent:
+                        await verify_connections(session, variables)
+                elif bool(variables) != (kind == "pipewire"):
+                    raise RuntimeError(f"unexpected sound variables: {variables}")
+                if end == "exit":
+                    await exit_application(session, task, marker, 0)
+                else:
+                    await disconnect(session, task, end)
+            except Exception as error:
+                await save_failure(session)
+                print_session_diagnostics(session)
+                raise RuntimeError(
+                    f"{AUDIO_CASE}/{kind}/{end}: {error}\n{server.logs()}"
+                ) from error
+            finally:
+                await cancel_driver(task)
+    return evidence | {
+        "display": evidence["displays"][-1],
+        "log_level": config.log_level,
+    }
+
+
 async def run_case(
     arguments: argparse.Namespace, notifications: Path
 ) -> dict[str, object]:
@@ -710,6 +807,8 @@ async def run_case(
         return await run_agent_case(arguments)
     if arguments.case == QUIC_CASE:
         return await run_quic_case(arguments)
+    if arguments.case == AUDIO_CASE:
+        return await run_audio_case(arguments)
     config = session_config(arguments)
     marker = case_marker(arguments.case, arguments.transport)
     sessions = []

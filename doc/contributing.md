@@ -62,7 +62,7 @@ notes into one matching dated `## [X.Y.Z] - YYYY-MM-DD` section. Follow the
 Review for these properties:
 
 - no secondary authentication or reconnect path;
-- no forwarding or Xpra TCP listener;
+- no forwarding except the one socket of `--audio`, and no Xpra TCP listener;
 - no configuration file; every parameter is a flag with its environment alias;
 - cleanup targets only recorded owned resources;
 - errors remain bounded and path-free;

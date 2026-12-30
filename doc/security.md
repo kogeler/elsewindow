@@ -7,9 +7,10 @@ ProxyJump configuration, and hardware-token interaction remain trusted input.
 
 One invocation owns one foreground OpenSSH ControlMaster. Every secondary
 operation requires its mux socket and is configured so it cannot authenticate
-or reconnect independently. OpenSSH forwarding, agent sharing, X11 forwarding,
+or reconnect independently. OpenSSH forwarding, except the one socket of the opt-in
+[`--audio`](#sound), agent sharing, X11 forwarding,
 and configured local or remote commands are disabled. Xpra TCP, HTML, SSH
-upgrade, audio, webcam, printing, file transfer, URL opening,
+upgrade, Xpra's audio, webcam, printing, file transfer, URL opening,
 and automatic reconnection are disabled.
 
 For a [local container](cli.md#local-containers) the authority is your existing access to
@@ -117,6 +118,31 @@ selected account is trusted and can modify its own services and registry.
 
 Public diagnostics are bounded and scrub private SSH runtime paths, QUIC
 material paths and control characters.
+
+## Sound
+
+[`--audio`](cli.md#sound) is off by default because it widens what a remote account can do.
+The PulseAudio protocol has no useful permissions: whoever reaches the socket can **record
+from the microphone**, record what other applications play, and change every device and
+volume, for as long as the session is attached. Any process of the remote account can use the
+socket, not only the started application, and so can its root.
+
+One private Unix socket is forwarded from the remote host to this one, only while a client is
+attached. Its remote directory has mode 0700 and belongs to one session. Nothing listens on
+TCP, on either host.
+
+- All SSH commands keep `ClearAllForwardings=yes`. Only the request for this one socket, and its
+  withdrawal, go without it, because OpenSSH would otherwise drop the request and still report
+  success. That command reads no SSH configuration file (`-F none`), so forwardings that your
+  own configuration names for the host are not requested along with it, and like every other one it
+  can use only the running master.
+- The status of `ssh` is not trusted: the remote host must find a listening socket of its own
+  account.
+- The local end is a relay inside Elsewindow. It adds the credentials of your account to the data,
+  as a local application does. The PulseAudio cookie is neither read, copied nor logged.
+- At the end the forwarding is withdrawn and the session's own files are removed. After a lost
+  connection a dead socket can remain until the session's own server ends, or the next connection
+  replaces it. A connection never removes the socket of a newer one.
 
 ## QUIC Transport
 

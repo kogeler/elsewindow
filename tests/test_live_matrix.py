@@ -18,7 +18,7 @@ from tests.live_support.xpra import (
     resumed_cases,
     split_case,
 )
-from tests.live_support.xpra_target import AGENT_CASE, QUIC_CASE
+from tests.live_support.xpra_target import AGENT_CASE, AUDIO_CASE, QUIC_CASE
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -37,6 +37,8 @@ def test_matrix_order_and_resumed_tails() -> None:
         "persistent@quic",
         f"{AGENT_CASE}@ssh",
         f"{AGENT_CASE}@quic",
+        f"{AUDIO_CASE}@ssh",
+        f"{AUDIO_CASE}@quic",
         QUIC_CASE,
     )
     assert resumed_cases(None) == LIVE_CASES
@@ -44,6 +46,8 @@ def test_matrix_order_and_resumed_tails() -> None:
         "persistent@quic",
         f"{AGENT_CASE}@ssh",
         f"{AGENT_CASE}@quic",
+        f"{AUDIO_CASE}@ssh",
+        f"{AUDIO_CASE}@quic",
         QUIC_CASE,
     )
     assert resumed_cases(QUIC_CASE) == (QUIC_CASE,)

@@ -15,6 +15,7 @@ from ssh_wrapper.connection import ConnectionSpec, resolve_program, validate_ssh
 from ssh_wrapper.errors import SSHError
 
 from . import live_config, quic
+from .audio import VARIABLES as AUDIO_VARIABLES
 from .container import LXC, PODMAN, ContainerSpec
 from .desktop import validate_application_environment
 from .journal import (
@@ -108,6 +109,7 @@ class XpraConfig:
     quic_ports: tuple[int, ...] = quic.parse_ports(quic.DEFAULT_PORTS)
     quic_binds: tuple[str, ...] = ()
     quic_host: str | None = None
+    audio: bool = False
 
     @classmethod
     def from_namespace(cls, args: argparse.Namespace) -> XpraConfig:
@@ -135,6 +137,12 @@ class XpraConfig:
                     "invalid_connection",
                     "a container has its own local data path; QUIC needs an SSH host, "
                     "so use --transport=ssh",
+                )
+            if args.audio:
+                raise SSHError(
+                    "invalid_connection",
+                    "--audio travels through SSH and does not support containers; "
+                    "use --no-audio",
                 )
             try:
                 connection = ContainerSpec(*containers[0], args.user)
@@ -178,6 +186,13 @@ class XpraConfig:
                 f"application argv is limited to {MAX_APPLICATION_BYTES} UTF-8 bytes",
             )
         application_environment = _application_environment(args.env)
+        taken = AUDIO_VARIABLES.intersection(dict(application_environment))
+        if args.audio and taken:
+            raise SSHError(
+                "invalid_application_environment",
+                f"--audio itself sets {' and '.join(sorted(taken))}; remove it from "
+                "--env, or do without --audio",
+            )
         if args.encoding_profile not in SUPPORTED_ENCODING_PROFILES:
             raise SSHError(
                 "invalid_configuration",
@@ -268,6 +283,7 @@ class XpraConfig:
             quic_ports=quic_ports,
             quic_binds=quic_binds,
             quic_host=quic_host,
+            audio=args.audio,
         )
 
     @property

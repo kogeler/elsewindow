@@ -2,7 +2,8 @@
 
 Elsewindow starts one graphical application on a remote Linux host and shows
 its windows locally through Xpra. One owned OpenSSH ControlMaster carries every
-control channel. Elsewindow opens no forwarding or Xpra TCP listener and
+control channel. Elsewindow opens no Xpra TCP listener, forwards nothing
+unless you ask for [sound](cli.md#sound), and
 removes only the process group, sockets, and runtime state owned by that
 invocation.
 
@@ -18,6 +19,7 @@ same SSH connection.
   26.04 hosts, amd64 or arm64.
 - Run an application of a [local Podman or LXD container](cli.md#local-containers)
   without SSH.
+- Hear the remote application with [`--audio`](cli.md#sound).
 - See how it provides [Xpra on both hosts](cli.md#xpra-on-both-hosts) at the start
   of a session.
 - Find every option, default, and profile in the [CLI reference](cli.md).

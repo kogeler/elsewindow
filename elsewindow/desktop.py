@@ -68,11 +68,14 @@ def application_argv(
     notifications: bool = True,
     *,
     application_environment: tuple[tuple[str, str], ...] = (),
+    audio: dict[str, str] | None = None,
 ) -> tuple[str, ...]:
-    payload = {
+    payload: dict[str, Any] = {
         "argv": application,
         "environment": validate_application_environment(dict(application_environment)),
     }
+    if audio is not None:
+        payload["audio"] = audio
     return (
         SYSTEM_PYTHON,
         "-I",
@@ -442,10 +445,15 @@ def application_lock() -> tuple[int | None, bool]:
 def application_main(arguments: list[str]) -> int:
     """Start desktop helpers after Xpra supplies the display; preserve app argv."""
     payload = json.loads(base64.b64decode(arguments[0], validate=True))
-    if not isinstance(payload, dict) or set(payload) != {"argv", "environment"}:
+    if not isinstance(payload, dict) or set(payload) - {"audio"} != {
+        "argv",
+        "environment",
+    }:
         raise ValueError("invalid application payload")
     application = payload["argv"]
     overrides = validate_application_environment(payload["environment"])
+    # Only the application gets the forwarded sound server, not the helpers.
+    overrides |= validate_application_environment(payload.get("audio", {}))
     if (
         not isinstance(application, list)
         or not application

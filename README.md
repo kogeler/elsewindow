@@ -2,7 +2,8 @@
 
 `elsewindow` starts one GUI application on a remote Linux host and shows
 its windows through Xpra. One owned OpenSSH ControlMaster carries every Xpra
-control channel; the command opens no forwarding or Xpra TCP listener and
+control channel; the command opens no Xpra TCP listener, forwards nothing
+unless you ask for [sound](doc/cli.md#sound), and
 cleans only the server, application process group, sockets, and runtime state
 created by that invocation.
 
@@ -65,6 +66,13 @@ preparation of its own; see [local containers](doc/cli.md#local-containers):
 ```bash
 elsewindow --podman toolbox --user app -- xterm
 elsewindow --lxc workstation --user app -- xterm
+```
+
+Add [`--audio`](doc/cli.md#sound) to hear an application of an SSH host. The option gives the
+remote account the whole local sound server, including the microphone:
+
+```bash
+elsewindow --ssh-alias workstation --audio -- spotify
 ```
 
 See the [CLI reference](doc/cli.md) for every option, default, and allowed

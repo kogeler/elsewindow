@@ -269,6 +269,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="host the client connects to over QUIC (default: the SSH host or alias HostName)",
     )
     parser.add_argument(
+        "--audio",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="play the application's sound through SSH; gives the remote account the whole local sound server, including the microphone",
+    )
+    parser.add_argument(
         "--client-xpra-dir",
         type=_checked(xpra_directory, "Xpra directory"),
         metavar="DIRECTORY",
@@ -434,6 +440,7 @@ def _diagnose(directory: str) -> int:
         ("desktop.py", files("elsewindow").joinpath("desktop.py")),
         ("log_transport.py", files("elsewindow").joinpath("log_transport.py")),
         ("quic.py", files("elsewindow").joinpath("quic.py")),
+        ("audio.py", files("elsewindow").joinpath("audio.py")),
         ("xpra_host.py", files("elsewindow").joinpath("xpra_host.py")),
     ):
         try:
