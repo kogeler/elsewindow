@@ -14,8 +14,9 @@ secret are delivered through that same SSH connection.
 
 ## Install And Run
 
-Elsewindow runs on Linux with OpenSSH, `false`, and a local graphical session.
-Both hosts need a system Python 3. The [maintained Xpra build](#the-maintained-xpra-build)
+Elsewindow connects two Linux hosts, each Debian 13 or Ubuntu 26.04 on amd64 or
+arm64. The local one needs OpenSSH, `false`, and a graphical session, and both need
+a system Python 3. The [maintained Xpra build](#the-maintained-xpra-build)
 needs no installation of its own: the first session puts it on both hosts.
 
 Take the [standalone executable](#standalone-linux-executable), or install the
@@ -114,7 +115,6 @@ On arm64 the Xpra build has no hardware video; sessions use the RGB profile.
 ## Documentation
 
 - [Rendered documentation site](https://kogeler.github.io/elsewindow/)
-  (published by the first reviewed direct `main` push)
 - [Getting started](doc/getting-started.md)
 - [Complete CLI reference](doc/cli.md)
 - [Xpra behavior and lifecycle](doc/xpra.md)
@@ -122,6 +122,7 @@ On arm64 the Xpra build has no hardware video; sessions use the RGB profile.
 - [Architecture](doc/architecture.md)
 - [Development and validation](doc/development.md)
 - [Contributing](doc/contributing.md)
+- [Changelog](CHANGELOG.md)
 - [Maintainer CI contract](doc/maintenance/CI.md)
 - [Dependency maintenance](doc/maintenance/DEPENDENCIES.md)
 - [Release maintenance](doc/maintenance/RELEASES.md)

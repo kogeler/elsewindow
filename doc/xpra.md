@@ -30,8 +30,8 @@ same behavior.
 
 ## Requirements
 
-Both hosts need Debian 13 or Ubuntu 26.04, OpenSSH, `false`, a system Python 3, and
-an accessible systemd journal. Elsewindow puts the maintained fork's standalone Xpra
+Both hosts need Debian 13 or Ubuntu 26.04, OpenSSH, `false`, and a system Python 3.
+The [systemd journal](#system-journal) is optional. Elsewindow puts the maintained fork's standalone Xpra
 [on both hosts](cli.md#xpra-on-both-hosts) itself.
 The Xpra executable contains its own Python and every Python package, including
 PyOpenGL with its accelerator and aioquic; it uses GTK, codecs, GL, VA-API and
@@ -217,8 +217,9 @@ application. Reported transport gaps can be investigated in the server journal.
 Records produced while disconnected are retained only by the server journal;
 the next connection subscribes to new records without replaying history.
 
-Journald must be available on both hosts before startup. Delivery failures
-during a session are reported without changing application lifetime. Journal
+A host without journald keeps its session, terminal output and log relay, with a
+warning; only the journal records are missing. Delivery failures during a session
+are reported without changing application lifetime. Journal
 access, rate limits, retention and persistence across reboot remain host policy;
 Elsewindow does not change them. Individual records and
 partial lines are bounded. Unstructured stdout defaults to info and stderr to

@@ -6,6 +6,8 @@ All notable changes to Elsewindow are documented here.
 
 ## Unreleased
 
+## [0.5.0] - 2026-12-30
+
 ### Added
 
 - Provide Xpra automatically. At the start of a session Elsewindow makes sure that

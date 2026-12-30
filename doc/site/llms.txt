@@ -4,7 +4,9 @@ Canonical documentation: https://kogeler.github.io/elsewindow/
 Source: https://github.com/kogeler/elsewindow
 
 Elsewindow runs one remote Linux GUI application through Xpra over one owned
-OpenSSH ControlMaster. It supports CPython 3.13 and 3.14 on Linux.
+OpenSSH ControlMaster. Both hosts run Debian 13 or Ubuntu 26.04 on amd64 or arm64.
+At the start of a session Elsewindow puts the same release of the maintained
+standalone Xpra on both hosts. The Python package needs CPython 3.13 or 3.14.
 
 Documentation routes:
 - /elsewindow/

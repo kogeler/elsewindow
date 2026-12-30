@@ -101,6 +101,8 @@ inert source with the other remote helpers.
    attach fails, the client removes its own secret on both hosts; the remote
    owner also drops a secret older than two minutes.
 
+## Xpra On Both Hosts
+
 Both hosts run one release of the maintained fork's standalone Xpra, by default
 from `~/.local/bin/xpra`. Remote command templates carry the location unexpanded;
 the remote helper resolves it in its own account just before it starts Xpra, so
@@ -127,6 +129,8 @@ feeds a verified build into the Ubuntu target and Debian client build
 contexts, verifies the executable and its packages, and publishes immutable
 image IDs to a private atomic descriptor.
 
+## Dependencies And Launchers
+
 No application code is imported from another project tree. `pyproject.toml`
 declares the one exact runtime pin and the lower-bounded maintainer dependency
 groups; the universal `uv.lock` binds the complete graph with hashes. Every maintainer environment syncs the runtime
@@ -142,6 +146,8 @@ The repository launcher `bin/elsewindow` starts the standalone executable that
 `make standalone` built from the checkout. It compares the recorded source
 digest first and refuses a missing or stale build instead of running the
 sources.
+
+## Server Command And Desktop Helpers
 
 Production session startup, attach, and the live harness's auxiliary Xpra
 commands share the package's strict YAML assembler. Auxiliary command builders

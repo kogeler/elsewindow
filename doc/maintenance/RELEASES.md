@@ -52,21 +52,22 @@ and sdist to equal PyPI byte for byte, then creates or recovers an exact draft,
 verifies every existing and new asset, uploads `SHA256SUMS.txt` last, and
 publishes the immutable `vX.Y.Z` release.
 
-Before the first push, the operator must:
+A release run that awaits the `pypi` approval stays open, and release runs of
+`main` never overlap: the run of a later push waits until the open one is approved,
+rejected or cancelled. To skip a prepared version, cancel its waiting run before the
+next version is merged. The skipped version then stays only in the changelog.
 
-1. run every local gate against the reviewed working tree, then create and
-   review the first commit without treating commit identity as validation
-   evidence;
-2. create the GitHub `pypi` Environment;
-3. configure the pending PyPI Trusted Publisher for repository
+The repository settings that publication relies on are:
+
+1. the GitHub `pypi` Environment with a required reviewer;
+2. the PyPI Trusted Publisher for repository
    `kogeler/elsewindow`, workflow `release.yml`, environment `pypi`;
-4. enable GitHub Pages with GitHub Actions as the source and protect the
-   `github-pages` Environment according to repository policy;
-5. enable private vulnerability reporting and configure branch/ruleset
-   protections, CODEOWNERS review, conversation resolution, and the stable
-   checks exposed by hosted CI;
-6. push without amending while publication runs and verify hosted hashes and
-   the canonical documentation site.
+3. GitHub Pages with GitHub Actions as the source and a protected `github-pages`
+   Environment;
+4. private vulnerability reporting and the `main` ruleset with the
+   [required checks](CI.md#required-status-checks).
+
+After a publication, verify the hosted hashes and the canonical documentation site.
 
 Local gates always read the current filesystem bytes, including maintained
 changes that are not committed. Distribution normalization uses a fixed

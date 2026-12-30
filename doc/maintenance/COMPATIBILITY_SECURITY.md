@@ -1,6 +1,8 @@
 # Compatibility And Security Contract
 
-Linux on CPython 3.13 and 3.14 is the complete Python compatibility claim.
+Linux on CPython 3.13 and 3.14 is the complete Python compatibility claim. A
+session needs Debian 13 or Ubuntu 26.04 on amd64 or arm64 on both hosts, the systems
+for which the Xpra fork publishes [standalone builds](../cli.md#xpra-on-both-hosts).
 The wheel is `py3-none-any`, but its metadata deliberately rejects earlier and
 later interpreters and declares no Windows or macOS support. The
 standalone artifacts are native 64-bit Linux ELF files named only
