@@ -9,7 +9,11 @@ import asyncio
 import ctypes
 import hashlib
 import json
+import secrets
 import shlex
+import struct
+import time
+import zlib
 from pathlib import Path
 
 from elsewindow.journal import XPRA_LOCATION
@@ -76,6 +80,87 @@ def cursor_pixels() -> tuple[int, int, int, int, str]:
         x11.XCloseDisplay(display)
 
 
+class ScreenImage(ctypes.Structure):
+    """The public head of Xlib's XImage, up to the pixel layout."""
+
+    _fields_ = [
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("xoffset", ctypes.c_int),
+        ("format", ctypes.c_int),
+        ("data", ctypes.POINTER(ctypes.c_char)),
+        ("byte_order", ctypes.c_int),
+        ("bitmap_unit", ctypes.c_int),
+        ("bitmap_bit_order", ctypes.c_int),
+        ("bitmap_pad", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("bytes_per_line", ctypes.c_int),
+        ("bits_per_pixel", ctypes.c_int),
+    ]
+
+
+def png(width: int, height: int, rows: list[bytes]) -> bytes:
+    """Encode RGB rows without an imaging library."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data))
+            + kind
+            + data
+            + struct.pack(">I", zlib.crc32(kind + data))
+        )
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(b"".join(b"\0" + row for row in rows)))
+        + chunk(b"IEND", b"")
+    )
+
+
+def save_screen(path: str) -> None:
+    """Keep the whole client display; evidence never hides the real failure."""
+    x11 = ctypes.CDLL("libX11.so.6")
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    for name in ("XDisplayWidth", "XDisplayHeight"):
+        getattr(x11, name).argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XGetImage.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        *(ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint),
+        *(ctypes.c_ulong, ctypes.c_int),
+    ]
+    x11.XGetImage.restype = ctypes.POINTER(ScreenImage)
+    display = x11.XOpenDisplay(None)
+    if not display:
+        return
+    try:
+        width = x11.XDisplayWidth(display, 0)
+        height = x11.XDisplayHeight(display, 0)
+        root = x11.XDefaultRootWindow(display)
+        # Every plane, in the ZPixmap format.
+        image = x11.XGetImage(display, root, 0, 0, width, height, 0xFFFFFFFF, 2)
+        if not image or image.contents.bits_per_pixel != 32:
+            return
+        stride = image.contents.bytes_per_line
+        pixels = ctypes.string_at(image.contents.data, stride * height)
+        rows = []
+        for y in range(height):
+            line = pixels[y * stride : y * stride + width * 4]
+            row = bytearray(width * 3)
+            # The test display stores little-endian BGRX.
+            row[0::3], row[1::3], row[2::3] = line[2::4], line[1::4], line[0::4]
+            rows.append(bytes(row))
+        Path(path).write_bytes(png(width, height, rows))
+    finally:
+        x11.XCloseDisplay(display)
+
+
 async def application_state(session: XpraSession, marker: str) -> dict:
     status, output, _stderr = await session._run_mux(
         shlex.join(("cat", marker + ".gui"))
@@ -126,7 +211,7 @@ async def transport_backlog(session: XpraSession) -> str:
 
 
 async def verify_gui_defaults(
-    session: XpraSession, marker: str, notifications: Path
+    session: XpraSession, marker: str, notifications: Path, *, dialogs: int = 1
 ) -> dict:
     """Exercise ordinary GUI behaviour, including new dialog windows."""
 
@@ -156,8 +241,8 @@ async def verify_gui_defaults(
             ]
             diagnostics = f"; public notification properties={selected!r}"
         raise RuntimeError(
-            f"timed out verifying {description}; fixture state={json.dumps(state)}"
-            + diagnostics[:2048]
+            f"timed out verifying {description} at {time.time():.1f}; "
+            f"fixture state={json.dumps(state)}" + diagnostics[:2048]
         )
 
     async def settled_cursor() -> tuple[int, int, int, int, str]:
@@ -200,10 +285,12 @@ async def verify_gui_defaults(
     await command("xdotool", "windowfocus", "--sync", window)
     await point("entry", click=True)
     await command("xdotool", "key", "--clearmodifiers", "ctrl+a")
-    await command("xdotool", "type", "--clearmodifiers", "Elsewindow GUI")
+    # A resumed application still shows the text of the earlier exercise.
+    text = f"Elsewindow GUI {secrets.token_hex(2)}"
+    await command("xdotool", "type", "--clearmodifiers", text)
 
     async def text_received() -> bool:
-        return (await application_state(session, marker))["text"] == "Elsewindow GUI"
+        return (await application_state(session, marker))["text"] == text
 
     await wait("remote text input and modifier release", text_received)
     # Capture an ordinary widget cursor, then the remote application's custom one.
@@ -277,9 +364,11 @@ async def verify_gui_defaults(
         return found[0] if status == 0 and len(found) == 1 else None
 
     async def picker_open() -> bool:
-        if error := (await application_state(session, marker)).get("portal_error"):
+        current = await application_state(session, marker)
+        if error := current.get("portal_error"):
             raise RuntimeError(error)
-        return await picker() is not None
+        # An earlier dialog of the same application leaves its answer until then.
+        return "portal_response" not in current and await picker() is not None
 
     async def picker_gone() -> bool:
         # The remote state is ahead of the picture: until the local window is
@@ -289,37 +378,26 @@ async def verify_gui_defaults(
     async def answered() -> bool:
         return "portal_response" in await application_state(session, marker)
 
-    async def choose(path: Path) -> list[str] | None:
-        """Type one path into a new file dialog and return what it selected."""
+    async def choose() -> list[str] | None:
+        """Accept the only file of a new file dialog and return the selection."""
         await command("xdotool", "windowfocus", "--sync", window)
         await point("portal_dialog", click=True)
         await wait("the portal file dialog", picker_open)
         popup = await picker()
         if popup is None:
             raise RuntimeError("the portal file dialog closed by itself")
-        await command(
-            *("xdotool", "mousemove", "--sync", "--window", popup, "200", "150"),
-            *("click", "1"),
-        )
-        await command(
-            *("xdotool", "windowfocus", "--sync", popup),
-            *("key", "--clearmodifiers", "ctrl+l"),
-        )
-        # GTK completes the name as soon as it has read the directory. A key that
-        # arrives at that moment is lost, so let it finish before the name.
-        for part in (f"{path.parent}/", path.name):
-            await command("xdotool", "sleep", "0.5")
-            await command("xdotool", "type", "--delay", "100", "--clearmodifiers", part)
-            await command("xdotool", "sleep", "1")
-        await command("xdotool", "key", "--clearmodifiers", "Return")
+        await command("xdotool", "windowfocus", "--sync", popup)
+        # GTK selects the only file once it has listed the folder; a Return that
+        # comes earlier has nothing to accept. The remote dialog is gone before
+        # its local window, and Xpra drops a key for a window that is gone.
         loop = asyncio.get_running_loop()
-        started = loop.time()
-        # Return usually accepts the dialog. The button is for a completion that
-        # took the key; an unneeded key would reach the application instead.
-        while not await answered() and loop.time() - started < 3:
-            await asyncio.sleep(0.1)
-        if not await answered() and await picker() is not None:
-            await command("xdotool", "key", "--clearmodifiers", "alt+s")
+        deadline = loop.time() + 20
+        while not await answered() and loop.time() < deadline:
+            if await picker() is not None:
+                await command("xdotool", "key", "--clearmodifiers", "Return")
+            pressed = loop.time()
+            while not await answered() and loop.time() - pressed < 2:
+                await asyncio.sleep(0.1)
         await wait("an answer of the portal file dialog", answered)
         try:
             await wait("closing the portal file dialog locally", picker_gone)
@@ -330,22 +408,21 @@ async def verify_gui_defaults(
         state = await application_state(session, marker)
         return state["portal_files"] if state["portal_response"] == 0 else None
 
-    chosen = await choose(Path(marker))
-    if chosen != [Path(marker).as_uri()]:
-        raise RuntimeError(f"the portal file dialog selected other files: {chosen}")
-    await command("xdotool", "windowfocus", "--sync", window)
-    await point("dialog", click=True)
-
     async def dialog() -> bool:
         return await focus_dialog(session, marker)
-
-    # GTK's Wayland modal grab is not an X11 window-manager hint. Check the
-    # public dialog interaction, leaving compositor metadata to the fork.
-    await wait("the application's modal dialog", dialog)
-    await command("xdotool", "key", "--clearmodifiers", "Escape")
 
     async def dialog_closed() -> bool:
         return (await application_state(session, marker)).get("dialog") is False
 
-    await wait("closing the dialog through the forwarded keyboard", dialog_closed)
+    for _ in range(dialogs):
+        chosen = await choose()
+        if chosen != [state["portal_file"]]:
+            raise RuntimeError(f"the portal file dialog selected other files: {chosen}")
+        await command("xdotool", "windowfocus", "--sync", window)
+        await point("dialog", click=True)
+        # GTK's Wayland modal grab is not an X11 window-manager hint. Check the
+        # public dialog interaction, leaving compositor metadata to the fork.
+        await wait("the application's modal dialog", dialog)
+        await command("xdotool", "key", "--clearmodifiers", "Escape")
+        await wait("closing the dialog through the forwarded keyboard", dialog_closed)
     return state["bus"]

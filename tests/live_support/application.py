@@ -32,7 +32,7 @@ from .process import (
     podman_exec,
 )
 from .topology import create_internal_network, provision_target
-from .xpra import LIVE_CASES, run_xpra_matrix
+from .xpra import LIVE_CASES, REPEATABLE_CASES, repeat_case, run_xpra_matrix
 
 
 def parse_arguments(argv: list[str] | None = None) -> Arguments:
@@ -47,12 +47,24 @@ def parse_arguments(argv: list[str] | None = None) -> Arguments:
         choices=LIVE_CASES,
         help="resume after a fixed failure; finish with one complete run",
     )
+    parser.add_argument(
+        "--repeat-case",
+        choices=REPEATABLE_CASES,
+        help="run only this case, repeatedly, to measure an unstable step",
+    )
+    parser.add_argument("--repeat-count", type=int, default=1)
     parsed = parser.parse_args(argv)
+    if parsed.repeat_count < 1:
+        parser.error("--repeat-count must be positive")
+    if parsed.repeat_case is not None and parsed.from_case is not None:
+        parser.error("--repeat-case and --from-case exclude each other")
     return Arguments(
         target_image=parsed.target_image,
         client_image=parsed.client_image,
         preflight_only=parsed.preflight_only,
         from_case=parsed.from_case,
+        repeat_case=parsed.repeat_case,
+        repeat_count=parsed.repeat_count,
     )
 
 
@@ -102,6 +114,15 @@ def run_live(arguments: Arguments, key: KeyMaterial, resources: LiveResources) -
             test_dir,
         )
         verify_ssh_settings(resources, connection, client)
+        if arguments.repeat_case is not None:
+            repeat_case(
+                resources,
+                target,
+                client,
+                arguments.repeat_case,
+                arguments.repeat_count,
+            )
+            return
         run_xpra_matrix(resources, target, client, arguments.from_case)
         verify_key_postconditions(key, private_before, public_before)
         completion = (

@@ -357,10 +357,11 @@ Over a link slower than the application draws, Xpra skips outdated window
 updates and sends the newest one, so the picture catches up when drawing
 stops.
 
-Install the fork's Xpra `8.0-r44374-6` or newer on both hosts before using QUIC.
-In earlier releases a request from an unauthenticated peer could disturb the
-server, and unsent updates piled up in its memory. The installer always takes the
-newest release.
+Install the fork's Xpra `8.0-r44374-7` or newer on both hosts before using QUIC.
+With `8.0-r44374-6` the client now and then ends a working session 20 seconds
+after it connected. Before that release a request from an unauthenticated peer
+could disturb the server, and unsent updates piled up in its memory. The
+installer always takes the newest release.
 
 `--quic-ports`, `--quic-bind`, and `--quic-host` are validated with
 `--transport=ssh` too, but are not used then, so globally exported aliases do
@@ -390,7 +391,9 @@ surface.
 
 Native journal recording is optional. If journald is unavailable on either host,
 Elsewindow warns with the `systemd` package and service setup guidance and keeps
-the application, terminal output, and owned remote log relay running.
+the application, terminal output, and owned remote log relay running. A journald
+that is only busy is waited for, for up to two seconds in all; after that
+Elsewindow warns that records are missing from the journal.
 
 ### Optional Desktop Features
 
@@ -560,7 +563,9 @@ observation of a persistent service, not the Xpra frame rate.
 
 `--heartbeat-interval`, `--lease-timeout`, and `--cleanup-grace` govern the
 ordinary remote process group. Lease expiry leads to owned cleanup; the
-grace period allows termination before escalation. They do not configure
+grace period allows termination before escalation. Within it the remote Xpra
+waits up to four seconds for the application and its desktop helpers, so a
+shorter grace can end a slow application by force. They do not configure
 the persistent service, although the same CLI validation still applies.
 Connection, readiness, and probe timeouts remain relevant to each persistent
 attach attempt. No timing option enables reconnection or extends ownership

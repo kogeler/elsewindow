@@ -32,11 +32,22 @@ DEFAULT_LOG_LEVEL = "warning"
 LOG_LEVELS = ("critical", "error", "warning", "info", "debug", "debug-clipboard")
 PRIORITIES = {"critical": 2, "error": 3, "warning": 4, "info": 6, "debug": 7}
 JOURNAL_SOCKET = "/run/systemd/journal/socket"
+# How long one stretch of a busy journald may hold up its sender in all, far less
+# than a heartbeat interval, and how long every record may wait after that.
+JOURNAL_PATIENCE = 2.0
+JOURNAL_MINIMUM_WAIT = 0.1
+# A send that took longer than this had to wait for journald.
+JOURNAL_PROMPT = 0.01
 # The one place of the standalone Xpra executable on both hosts. An SSH command
 # does not get this directory on PATH, so it is never looked up there.
 XPRA_LOCATION = "~/.local/bin/xpra"
 # Not a status of Xpra or of a shell, whose 127 names a missing interpreter.
 XPRA_MISSING = 76
+# A stopping Xpra waits this long for the application and its desktop helpers.
+# Its own default of one second is too short for a busy host: Xpra then keeps its
+# session directory, and nothing removes it later. It stays below the default
+# cleanup grace, after which the owner kills the server.
+COMMAND_STOP_MILLISECONDS = 4000
 MAX_LINE = MAX_MESSAGE
 LOG_FORMAT = "ELSEWINDOW_LOG|%(levelname)s|%(name)s|%(message)s"
 LOG_HEADER = re.compile(
@@ -110,6 +121,7 @@ def xpra_environment(level: str) -> dict[str, str]:
         XPRA_LOG_TO_FILE="0",
         XPRA_LOG_SYSTEMD_WRAP="0",
         XPRA_DEBUG_DOTFILE="",
+        XPRA_TERMINATE_DELAY=str(COMMAND_STOP_MILLISECONDS),
         XPRA_ALL_DEBUG="1" if level == "debug" else "0",
         XPRA_CLIPBOARD_DEBUG="1" if level == "debug-clipboard" else "0",
         XPRA_X11_DEBUG_EVENTS="XFSelectionNotify"
@@ -135,6 +147,7 @@ class Journal:
         self.session = session
         self.socket: socket.socket | None = None
         self.failed = False
+        self.patience = JOURNAL_PATIENCE
         self.terminal_open = side == "client"
         self.publisher = Publisher() if side == "server" else None
         self.deferred = deferred
@@ -165,7 +178,7 @@ class Journal:
         if self.socket is not None:
             return
         channel = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-        channel.settimeout(0.1)
+        channel.settimeout(JOURNAL_MINIMUM_WAIT)
         try:
             channel.connect(JOURNAL_SOCKET)
         except OSError:
@@ -187,7 +200,22 @@ class Journal:
         except (OSError, JournalError):
             self._delivery_failed()
 
-    def _delivery_failed(self) -> None:
+    def _send(self, packet: bytes) -> None:
+        self.open()
+        assert self.socket is not None
+        self.socket.settimeout(max(self.patience, JOURNAL_MINIMUM_WAIT))
+        started = time.monotonic()
+        try:
+            self.socket.send(packet)
+        finally:
+            waited = time.monotonic() - started
+            self.patience = (
+                JOURNAL_PATIENCE
+                if waited < JOURNAL_PROMPT
+                else max(0.0, self.patience - waited)
+            )
+
+    def _delivery_failed(self, *, busy: bool = False) -> None:
         if self.socket is not None:
             self.socket.close()
             self.socket = None
@@ -195,6 +223,13 @@ class Journal:
             return
         self.failed = True
         side = "local" if self.side == "client" else "remote"
+        if busy:
+            self.emit(
+                PRIORITIES["warning"],
+                f"{side} journal is too busy; records are missing from it. Terminal "
+                "logging and session lifetime are unchanged.",
+            )
+            return
         self.emit(
             PRIORITIES["warning"],
             f"{side} journal delivery failed; native journal recording is currently "
@@ -273,10 +308,10 @@ class Journal:
         ).encode()
         packet = fields + b"MESSAGE\n" + struct.pack("<Q", len(data)) + data + b"\n"
         try:
-            self.open()
-            assert self.socket is not None
-            self.socket.send(packet)
+            self._send(packet)
             self.failed = False
+        except TimeoutError:
+            self._delivery_failed(busy=True)
         except (OSError, JournalError):
             self._delivery_failed()
 

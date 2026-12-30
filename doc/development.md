@@ -111,6 +111,8 @@ When Xpra system packages or an earlier executable exist, it prints each one
 and accepts only interactive `y` or `yes` from a terminal. It then
 validates release metadata and ancestry, downloads the build into a private
 stage, and checks sizes, SHA-256 digests, `SHA256SUMS`, and the build manifest.
+A request that fails because of the network or a GitHub server error is repeated
+up to three times; a refusal, a local fault, or wrong content is not.
 It calls `/usr/bin/sudo` itself for APT only: update, simulations of the purge
 and the installation that must not remove any unconfirmed package, the purge of
 the confirmed Xpra packages, and the installation, with `--no-remove`, of one
@@ -191,6 +193,28 @@ rule the consent case uses, because the later persistent cases require it.
 ```bash
 make live-test LIVE_FROM=persistent@quic
 ```
+
+To measure an unstable case, repeat only that case. Every named case gets its
+own disposable topology, all of them run at the same time, and a failed attempt
+does not stop the series:
+
+```bash
+make live-repeat LIVE_CASE='gui@ssh gui@quic' LIVE_COUNT=20
+taskset -c 0,1 make live-repeat LIVE_CASE='gui@ssh gui@quic' LIVE_COUNT=20
+```
+
+`LIVE_CASE` takes the lifecycle cases of the matrix and `gui@TRANSPORT`, one
+ordinary session with the complete GUI exercise. A CPU limit such as the
+`taskset` above reaches the containers, and naming a case several times loads
+the host further; both bring out steps that depend on timing. A series proves
+nothing about the matrix, so it never replaces the complete `make live-test`.
+
+A failed case of either target leaves its evidence in `.artifacts/live/`, which
+CI keeps as the artifact `live-failure-ARCHITECTURE`: the client's screen, the
+server's public state, and the client's journal with the records of both hosts.
+A series also keeps the Wayland events of the application and of its remote file
+dialog, which name every key, click, focus change and popup that reached them,
+and those of the first good attempt to compare them with.
 
 Every lifecycle case runs once per transport and is named `CASE@TRANSPORT`.
 The cases run in this order: `linger-declined@ssh`, `linger-declined@quic`,
@@ -302,6 +326,10 @@ persistent reconnects and is gone after the owned application/session ends.
 The same topology checks portal notification delivery, selects a real remote
 file in the GTK portal dialog, rejects OpenURI through the private bus, and
 records all three owned portal process identities for cleanup verification.
+The dialog opens in a folder with one file, which GTK selects by itself, and
+the forwarded Return accepts it. Typing a path instead depends on GTK's timing:
+the dialog can leave its location entry between two keys and take the rest as a
+search.
 The client permits modal hints, but the fixture does not equate GTK's Wayland
 modal grab with X11 window-manager properties; compositor metadata correctness
 remains in the maintained fork.

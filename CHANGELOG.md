@@ -6,6 +6,23 @@ All notable changes to Elsewindow are documented here.
 
 ## Unreleased
 
+### Fixed
+
+- Give a stopping remote Xpra four seconds instead of one to wait for the
+  application and its desktop helpers. On a busy host the helpers needed longer,
+  and Xpra then left its session directory in the account's runtime directory.
+- Do not report the desktop portal as failed, with advice to install packages,
+  when its helpers end together with the stopping session.
+- Wait up to two seconds for a busy journald instead of a tenth of a second. A
+  loaded host lost log records from the journal, and Elsewindow then advised
+  installing systemd, which was running.
+- Repeat a download of the Xpra installer when the network or GitHub fails for a
+  moment, and name the reason when it still fails.
+- Recommend the fork's Xpra `8.0-r44374-7` or newer on both hosts. With the
+  previous release a QUIC client could end a working session 20 seconds after it
+  connected, a key that closed a window could be ignored when pressed again soon
+  after, and a server stopped while busy could leave files behind.
+
 ## [0.4.0] - 2026-12-28
 
 ### Added

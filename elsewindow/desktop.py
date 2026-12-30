@@ -473,7 +473,9 @@ def application_main(arguments: list[str]) -> int:
             return 143
         process = subprocess.Popen(application, env=os.environ | overrides)
         while process.poll() is None:
-            services.check()
+            # The whole group stops together, so an ending service is no fault then.
+            if stopping is None:
+                services.check()
             if stopping is not None and time.monotonic() - stopping > 5:
                 process.kill()
             time.sleep(0.05)

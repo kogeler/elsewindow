@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -23,7 +24,6 @@ import subprocess
 import sys
 import tarfile
 import tomllib
-import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -31,6 +31,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from tools.install_xpra_release import retry_transient
 from tools.runtime_dependency import runtime_version
 
 INPUTS = Path("tools/standalone/inputs.toml")
@@ -153,12 +154,17 @@ def fetch(pin: dict[str, str], directory: Path) -> Path:
         if hashlib.sha256(path.read_bytes()).hexdigest() == pin["sha256"]:
             return path
         path.unlink()
-    try:
+
+    def receive() -> bytes:
         # The scheme is https: load_inputs refuses any other.
         with urllib.request.urlopen(pin["url"], timeout=60) as response:  # nosec B310
-            data = response.read(MAX_DOWNLOAD + 1)
-    except (OSError, urllib.error.URLError) as error:
-        raise StandaloneBuildError(f"cannot download {pin['url']}") from error
+            data: bytes = response.read(MAX_DOWNLOAD + 1)
+            return data
+
+    try:
+        data = retry_transient(receive)
+    except (OSError, http.client.HTTPException) as error:
+        raise StandaloneBuildError(f"cannot download {pin['url']}: {error}") from error
     if hashlib.sha256(data).hexdigest() != pin["sha256"]:
         raise StandaloneBuildError(f"the download differs from its pin: {pin['url']}")
     partial = path.with_suffix(".partial")

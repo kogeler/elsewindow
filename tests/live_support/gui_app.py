@@ -9,8 +9,10 @@ from __future__ import annotations
 import hashlib
 import os
 import secrets
+import shutil
 import signal
 import sys
+import time
 from pathlib import Path
 
 from remote_fixture import (
@@ -44,6 +46,12 @@ def main() -> int:
         return application.run(["elsewindow-live-app"])
     observation = Path(str(marker) + ".gui")
     exit_request = Path(str(marker) + ".exit")
+    # The file dialog opens in a folder of its own: this fixture rewrites its
+    # observation next to the marker several times a second.
+    documents = Path(str(marker) + ".documents")
+    documents.mkdir(exist_ok=True)
+    document = documents / "document.txt"
+    document.write_text("Elsewindow live document\n", encoding="utf-8")
     title = sys.argv[2]
     status = 0
     window = Gtk.ApplicationWindow(application=application, title=title)
@@ -78,6 +86,7 @@ def main() -> int:
         "text": "",
         "scroll_x": 0.0,
         "scroll_y": 0.0,
+        "portal_file": document.as_uri(),
     }
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     state["bus"], portal_error = bus_identity(bus, Gio, GLib)
@@ -85,6 +94,8 @@ def main() -> int:
         state["portal_error"] = portal_error
 
     def update() -> None:
+        # A failure report compares this with its own time: is the loop alive?
+        state["published"] = round(time.time(), 1)
         state["positions"] = {
             name: list(
                 widget.translate_coordinates(
@@ -128,6 +139,8 @@ def main() -> int:
             state["dialog_active"] = child.is_active()
             update()
 
+        # An earlier dialog of this application must not answer for the new one.
+        state["dialog_active"] = False
         popup.connect("response", closed)
         popup.connect("notify::is-active", focused)
         popup.show_all()
@@ -232,6 +245,9 @@ def main() -> int:
                             ),
                             "accept_label": GLib.Variant("s", "_Select"),
                             "modal": GLib.Variant("b", False),
+                            "current_folder": GLib.Variant(
+                                "ay", os.fsencode(documents) + b"\0"
+                            ),
                         },
                     ),
                 ),
@@ -298,6 +314,7 @@ def main() -> int:
     finally:
         for path in (marker, observation, exit_request):
             path.unlink(missing_ok=True)
+        shutil.rmtree(documents, ignore_errors=True)
     return status
 
 

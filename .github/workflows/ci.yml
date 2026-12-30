@@ -277,6 +277,15 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: make live-test SYSTEM_PYTHON=python
+      - name: Keep the screen of a failed case
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-failure-${{ matrix.architecture }}
+          path: .artifacts/live/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 14
 
   # The only job the main ruleset requires: every new job joins this list.
   # always() keeps a failed dependency from skipping the gate, because GitHub

@@ -15,16 +15,19 @@ import argparse
 import dataclasses
 import datetime as dt
 import hashlib
+import http.client
 import json
 import os
 import re
 import shlex
 import shutil
+import socket
 import ssl
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -68,6 +71,9 @@ MAX_RELEASE_SELECTOR_BYTES: Final = 256
 RELEASE_SELECTOR_PATTERN: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+~:_-]*$")
 VERSION_PATTERN: Final = re.compile(r"^[0-9]+(?:\.[0-9]+)+-r[0-9]+-[0-9]+$")
 HTTP_TIMEOUT: Final = 60.0
+HTTP_ATTEMPTS: Final = 4
+HTTP_RETRY_SECONDS: Final = 2.0
+TRANSIENT_STATUSES: Final = frozenset({500, 502, 503, 504})
 SHA256_PATTERN: Final = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_PATTERN: Final = re.compile(r"^[0-9a-f]{40}$")
 # Python packages that Elsewindow's transports and rendering need in the build.
@@ -454,6 +460,39 @@ def default_opener() -> urllib.request.OpenerDirector:
     )
 
 
+def is_transient(error: Exception) -> bool:
+    """Tell a failure of the network from a refusal or a local fault."""
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in TRANSIENT_STATUSES
+    if isinstance(error, urllib.error.URLError) and isinstance(error.reason, Exception):
+        error = error.reason
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return False
+    return isinstance(
+        error,
+        (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            ConnectionError,
+            TimeoutError,
+            socket.gaierror,
+            ssl.SSLError,
+        ),
+    )
+
+
+def retry_transient[Result](operation: Callable[[], Result]) -> Result:
+    """Repeat one read-only request a few times while only the network fails."""
+    for attempt in range(1, HTTP_ATTEMPTS):
+        try:
+            return operation()
+        except (OSError, http.client.HTTPException) as error:
+            if not is_transient(error):
+                raise
+        time.sleep(HTTP_RETRY_SECONDS * attempt)
+    return operation()
+
+
 class GitHubApi:
     """Bounded standard-library GitHub API reader."""
 
@@ -476,12 +515,17 @@ class GitHubApi:
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
         request = urllib.request.Request(url, headers=headers)
-        try:
+
+        def read() -> bytes:
             with self._opener.open(request, timeout=HTTP_TIMEOUT) as response:
                 content_length = response.headers.get("Content-Length")
                 if content_length is not None and int(content_length) > MAX_JSON_BYTES:
                     raise ReleaseError("GitHub API response is too large")
-                payload = response.read(MAX_JSON_BYTES + 1)
+                payload: bytes = response.read(MAX_JSON_BYTES + 1)
+                return payload
+
+        try:
+            payload = retry_transient(read)
         except urllib.error.HTTPError as error:
             hint = {
                 401: "; the token in GITHUB_TOKEN is not valid",
@@ -491,8 +535,8 @@ class GitHubApi:
             raise ReleaseError(
                 f"GitHub API request failed with status {error.code}{hint}"
             ) from error
-        except (OSError, ValueError) as error:
-            raise ReleaseError("cannot reach the GitHub API") from error
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            raise ReleaseError(f"cannot reach the GitHub API: {error}") from error
         if len(payload) > MAX_JSON_BYTES:
             raise ReleaseError("GitHub API response exceeded its byte limit")
         try:
@@ -714,13 +758,29 @@ def download_asset(
             "User-Agent": "elsewindow-release/1",
         },
     )
+    try:
+        retry_transient(
+            lambda: _receive_asset(asset, destination, selected_opener, request)
+        )
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        raise ReleaseError(
+            f"release asset download failed: {asset.name}: {error}"
+        ) from error
+
+
+def _receive_asset(
+    asset: ReleaseAsset,
+    destination: Path,
+    opener: urllib.request.OpenerDirector,
+    request: urllib.request.Request,
+) -> None:
+    """Receive one verified asset, or leave no file behind."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = -1
+    descriptor = os.open(destination, flags, 0o600)
     complete = False
     try:
-        descriptor = os.open(destination, flags, 0o600)
         os.fchmod(descriptor, 0o600)
-        with selected_opener.open(request, timeout=HTTP_TIMEOUT) as response:
+        with opener.open(request, timeout=HTTP_TIMEOUT) as response:
             final_url = response.geturl()
             _safe_https_url(final_url, "release download URL", ALLOWED_DOWNLOAD_HOSTS)
             header_size = response.headers.get("Content-Length")
@@ -737,14 +797,15 @@ def download_asset(
                     output.write(block)
                 output.flush()
                 os.fsync(output.fileno())
-            if received != asset.size or digest.hexdigest() != asset.sha256:
+            if received < asset.size:
+                raise ConnectionError(
+                    f"the connection ended after {received} of {asset.size} bytes"
+                )
+            if digest.hexdigest() != asset.sha256:
                 raise ReleaseError("release download does not match its metadata")
         complete = True
-    except (OSError, ValueError, urllib.error.URLError) as error:
-        raise ReleaseError("release asset download failed") from error
     finally:
-        if descriptor >= 0:
-            os.close(descriptor)
+        os.close(descriptor)
         if not complete:
             destination.unlink(missing_ok=True)
 

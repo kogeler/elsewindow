@@ -11,7 +11,13 @@ import pytest
 
 from tests.live_support.application import parse_arguments
 from tests.live_support.process import LiveFailure
-from tests.live_support.xpra import LIVE_CASES, resumed_cases, split_case
+from tests.live_support.xpra import (
+    LINGER_CASES,
+    LIVE_CASES,
+    REPEATABLE_CASES,
+    resumed_cases,
+    split_case,
+)
 from tests.live_support.xpra_target import AGENT_CASE, QUIC_CASE
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,3 +61,20 @@ def test_harness_exposes_one_resume_point() -> None:
     assert resumed.from_case == "abrupt@quic"
     with pytest.raises(SystemExit):
         parse_arguments([*arguments, "--from-case", "unknown"])
+
+
+def test_harness_repeats_one_case_apart_from_the_matrix() -> None:
+    arguments = ("--target-image", "target", "--client-image", "client")
+    repeated = parse_arguments(
+        [*arguments, "--repeat-case", "gui@quic", "--repeat-count", "7"]
+    )
+    assert (repeated.repeat_case, repeated.repeat_count) == ("gui@quic", 7)
+    assert "gui@quic" not in LIVE_CASES
+    assert set(LIVE_CASES) - set(REPEATABLE_CASES) == set(LINGER_CASES)
+    for rejected in (
+        ("--repeat-case", "unknown"),
+        ("--repeat-case", "gui@ssh", "--repeat-count", "0"),
+        ("--repeat-case", "detach@ssh", "--from-case", "detach@ssh"),
+    ):
+        with pytest.raises(SystemExit):
+            parse_arguments([*arguments, *rejected])
