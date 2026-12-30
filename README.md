@@ -14,12 +14,10 @@ secret are delivered through that same SSH connection.
 
 ## Install And Run
 
-Elsewindow runs on Linux with OpenSSH, `false`, and a local graphical session.
-Both hosts need the [maintained Xpra build](#installing-the-maintained-xpra-build)
-in `~/.local/bin/xpra` and a system Python 3.
-[Optional desktop features](doc/cli.md#optional-desktop-features)
-have separate system prerequisites: missing support produces a warning and
-disables only that feature for the session. Startup never installs packages.
+Elsewindow connects two Linux hosts, each Debian 13 or Ubuntu 26.04 on amd64 or
+arm64. The local one needs OpenSSH, `false`, and a graphical session, and both need
+a system Python 3. The [maintained Xpra build](#the-maintained-xpra-build)
+needs no installation of its own: the first session puts it on both hosts.
 
 Take the [standalone executable](#standalone-linux-executable), or install the
 latest published Python release (CPython 3.13 or 3.14) with pip or pipx:
@@ -33,8 +31,8 @@ elsewindow --ssh-alias workstation -- xterm
 
 The version prepared by this source tree is recorded only in [`.version`](.version).
 
-`--diagnose` checks packaged versions, profile digests, local commands, and that
-the installed Xpra starts, without opening a connection.
+`--diagnose` checks packaged versions, profile digests, local commands and
+packages, and that an installed Xpra starts, without opening a connection.
 
 The published distribution resolves the exact reviewed
 [`ssh-wrapper`](https://pypi.org/project/ssh-wrapper/) release pinned only in
@@ -70,23 +68,23 @@ The [Xpra guide](doc/xpra.md) covers hardware, application, and lifecycle
 behavior; the [security model](doc/security.md) explains clipboard and logging
 trust boundaries.
 
-## Installing The Maintained Xpra Build
+## The Maintained Xpra Build
 
-[`tools/install_xpra_release.py`](tools/install_xpra_release.py) is a
-standard-library installer for Debian 13 and Ubuntu 26.04 on amd64 and arm64. Run it on both
-hosts as the account that uses Xpra. It resolves the newest canonical standalone
-release from `kogeler/xpra:develop`, verifies the executable against the digest
-that GitHub reports, the release's `SHA256SUMS`, and the identity in its build
-manifest, installs the native libraries with APT, and puts the
-executable at `~/.local/bin/xpra`. That one file holds Python, Xpra, and all of
-its Python packages; nothing from the system Python is used. Elsewindow always
-looks there, so `PATH` does not matter.
+Every session runs the same release of the maintained `kogeler/xpra` fork on both
+hosts, as one standalone file in `~/.local/bin/xpra`. Elsewindow takes care of it
+at the start of a session, on Debian 13 and Ubuntu 26.04, amd64 and arm64:
 
-If Xpra system packages or an earlier executable exist, the installer lists them
-and requires interactive confirmation before it replaces them. Pass
-`--release NAME` (a version or exact tag) to install a specific canonical
-release instead of the newest one; with a streamed script use
-`/usr/bin/python3 - --release NAME`.
+- equal releases on both hosts stay as they are, without a request to GitHub;
+- if one host has none, or the two differ, both get the newest release;
+  if that would stop persistent sessions, Elsewindow asks first;
+- `--xpra-upgrade` puts the newest release on both hosts, and
+  `--xpra-upgrade=VERSION` a certain one;
+- missing system libraries are installed with APT and `sudo` after your consent;
+  without `sudo`, the session ends with the list of packages.
+
+Each host downloads its own build and verifies its SHA-256 digest before anything
+is replaced. An Xpra from system packages is neither used nor changed.
+[Xpra on both hosts](doc/cli.md#xpra-on-both-hosts) has the details.
 
 Elsewindow deliberately uses this maintained fork rather than treating a
 generic upstream Xpra build as interchangeable. Project development uncovered
@@ -96,18 +94,6 @@ reports, and some were not accepted after technical disagreements. The last
 category requires continued maintenance of additional fork patches. The
 [Xpra guide](doc/xpra.md#why-the-maintained-xpra-fork-is-required) explains
 the resulting user compatibility boundary.
-
-Review the installer and the [security contract](doc/security.md). The streamed
-route below is pending until the first reviewed `main` push; it must not be
-treated as available before then:
-
-```bash
-( set -o pipefail; curl --proto '=https' --tlsv1.2 -fsSL 'https://raw.githubusercontent.com/kogeler/elsewindow/main/tools/install_xpra_release.py' | /usr/bin/python3 - )
-```
-
-Do not prefix the pipeline or Python process with `sudo`: the executable belongs
-to the calling account. The script reads its confirmation from the controlling
-terminal and invokes `/usr/bin/sudo` itself only for APT.
 
 ## Standalone Linux Executable
 
@@ -130,7 +116,6 @@ On arm64 the Xpra build has no hardware video; sessions use the RGB profile.
 ## Documentation
 
 - [Rendered documentation site](https://kogeler.github.io/elsewindow/)
-  (published by the first reviewed direct `main` push)
 - [Getting started](doc/getting-started.md)
 - [Complete CLI reference](doc/cli.md)
 - [Xpra behavior and lifecycle](doc/xpra.md)
@@ -138,6 +123,7 @@ On arm64 the Xpra build has no hardware video; sessions use the RGB profile.
 - [Architecture](doc/architecture.md)
 - [Development and validation](doc/development.md)
 - [Contributing](doc/contributing.md)
+- [Changelog](CHANGELOG.md)
 - [Maintainer CI contract](doc/maintenance/CI.md)
 - [Dependency maintenance](doc/maintenance/DEPENDENCIES.md)
 - [Release maintenance](doc/maintenance/RELEASES.md)

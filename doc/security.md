@@ -95,8 +95,8 @@ Without recorded persistent state, unavailable prerequisites select an ordinary
 session and warn explicitly that disconnecting stops the application. Existing
 records and ownership failures prevent that fallback and cannot start a duplicate.
 Linger is an account-wide setting, remains enabled after the application exits,
-and keeps other user services alive after logout too. No packages are installed
-and there is no unattended-consent option.
+and keeps other user services alive after logout too. There is no
+unattended-consent option.
 
 The private runtime registry uses bounded reads, atomic records, no-follow
 locks and serialized creation. Resumption validates the service's random
@@ -180,8 +180,8 @@ Python package. No module of the system Python is loaded into them, and
 Elsewindow removes inherited `PYTHONHOME` and `PYTHONPATH` before it starts Xpra.
 Both unpack once into the account's own `~/.cache/`; the local and remote
 accounts remain trusted to control their executables, caches, and
-installed-file metadata. Elsewindow starts Xpra only from `~/.local/bin/xpra` and
-never searches `PATH` for it. Native libraries, GPU drivers, GTK, and the desktop
+installed-file metadata. Elsewindow starts Xpra only from its
+[one directory](cli.md#directories) on each host and never searches `PATH` for it. Native libraries, GPU drivers, GTK, and the desktop
 helpers' system Python remain distribution-owned.
 
 Maintainer environments beneath `.venvs/` are scoped to the local machine and
@@ -194,38 +194,41 @@ names or diagnostics. Missing, invalid, or uninitialized IDs fail closed.
 The [diagnostic command](cli.md#informational-commands) performs no SSH
 connection. It reports only public versions, SHA-256 digests of packaged
 profiles, the Linux platform decision,
-and resolved local prerequisite commands. It starts `~/.local/bin/xpra` for its
+resolved local prerequisite commands and missing packages. It starts an installed Xpra for its
 version and the system Python for the optional features. A missing command is emitted with
 the stable `elsewindow: missing_dependency:` prefix.
 
-The [Xpra installer](../tools/install_xpra_release.py) runs as the account that
-uses Xpra. It refuses unsupported systems before network access: only
-Debian 13 and Ubuntu 26.04 on amd64 and arm64 are accepted. The default newest release must be an
-ancestor of current `develop`; an operator-named `--release` instead requires
-its release tag to point directly at the commit of its marker, since older
-releases leave the rebased `develop` history. The executable must match the
-size and digest that GitHub reports, the release's `SHA256SUMS`, and a manifest
-that names the same distribution, architecture, version, and commit. The fork does not sign
-its executables, so this trust ends at GitHub's release state.
+At the start of a session Elsewindow may change [Xpra on both
+hosts](cli.md#xpra-on-both-hosts). Only the fork's public GitHub releases are a
+source. The client accepts a release whose marker, tag, target commit and version
+agree and whose tag points directly at that commit. It passes the exact address, size
+and SHA-256 digest of one file to each host, over the owned master to the remote
+one. A host downloads only over verified HTTPS from GitHub's own names, also after a
+redirect, and publishes nothing with another digest. An installed file is compared with
+the digests in its own manifest at every start, which finds damage, not a forgery. The fork does not sign its
+executables, so this trust ends at GitHub's release state. An unsupported system is
+refused before any request.
 
-If Xpra system packages, retained configuration, or an earlier executable
-exist, the installer prints each one and accepts only `y` or `yes` from
-`/dev/tty`, or from standard input that is itself a terminal; declining changes
-nothing and makes no network request. A piped answer is refused, and there is no
-non-interactive confirmation switch. It rechecks this inventory immediately
-before the first change.
+The download is written with the account's own rights beside its destination and
+replaces it atomically once both hosts are ready, and never after the client has
+stopped waiting for it. A file that is not the wanted
+release is replaced without a question, whatever it is; the directory options exist
+for accounts that keep something else there. A link is replaced, not followed.
 
-Only APT runs as root, through fixed `/usr/bin/sudo`: a metadata update, the
-purge of exactly the confirmed Xpra packages, and the installation of a fixed
-list of distribution packages. Both changes are simulated first, and a plan that
-would remove any package other than the confirmed ones is refused. The real
-installation runs with `--no-remove`, and the new executable is already staged
-beside its destination before the purge starts. The executable is written atomically with
-the account's own rights, so root never handles a downloaded file. The helper
-refuses to run under `sudo`, never uses `dpkg -i` or `autoremove`, and does not
-change APT sources. Its only environment input besides `HOME` is an optional
-`GITHUB_TOKEN`, which is sent to GitHub alone to raise the API request limit. A failure after the first change can leave Xpra absent; the
-message says so, and the installer can be run again.
+Only APT runs as root, and only after `y` or `yes` in the controlling terminal; there
+is no unattended confirmation. Elsewindow calls fixed `/usr/bin/sudo` with a metadata
+update and an installation with `--no-remove`. Package names come from its own fixed
+list: a remote host can only say which of them it lacks. `sudo` reads a password from
+the terminal itself, on the remote host through the owned master. Elsewindow adds no
+APT source and never removes a package.
+
+`GITHUB_TOKEN` is an optional environment input that raises the API request limit.
+The client sends it to `api.github.com` alone, also after a redirect, and never to the remote host.
+
+Before the remote file changes, the account's persistent sessions that run from it
+are stopped through their verified user services, without `--xpra-upgrade` only after
+consent in the terminal. Such a service that does not match its record stops the update
+instead.
 
 Project container contexts and fixtures cross stdin/stdout only through the
 validated bounded tar helper. Bind mounts, named data volumes, and `podman cp`
@@ -236,7 +239,7 @@ range. Governance, live client, and live target policies use 2,048 IDs, which
 covers the highest consumed application UID 1001. The Ubuntu target moves the
 OpenSSH privilege-separation account from legacy `nogroup` GID 65534 to the
 dedicated `_ssh` GID before execution, avoiding an unjustified full-range
-allocation. Installer and release-image verification use 4,096 IDs. Unbounded
+allocation. Provisioning hosts and release-image verification use 4,096 IDs. Unbounded
 `auto`, `keep-id`, `nomap`, and `--userns=host` are forbidden.
 
 The live target runs systemd as PID 1 and adds only `SETPCAP` to its prior

@@ -1197,3 +1197,23 @@ def test_forwarded_output_disables_a_failed_destination_without_stopping_the_oth
     assert delivered == b"available"
     assert b"13 bytes" in message(receiver)[1]
     sink.close()
+
+
+def test_only_the_location_of_xpra_is_resolved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    xpra = tmp_path / "tools/xpra"
+    xpra.parent.mkdir()
+    xpra.write_text("#!/bin/sh\n", encoding="utf-8")
+    xpra.chmod(0o755)
+    assert journal.xpra_command(["env", "A=1", "~/tools/xpra", "~/tools/xpra"]) == [
+        "env",
+        "A=1",
+        str(xpra),
+        "~/tools/xpra",
+    ]
+    for argv in (["printf", "~/tools/xpra"], ["env", "A=/x/xpra", "true"], []):
+        assert journal.xpra_command(argv) == argv
+    with pytest.raises(FileNotFoundError, match="not installed at ~/bin/xpra"):
+        journal.xpra_command(["~/bin/xpra", "info"])

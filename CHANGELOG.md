@@ -6,6 +6,30 @@ All notable changes to Elsewindow are documented here.
 
 ## Unreleased
 
+## [0.5.0] - 2026-12-30
+
+### Added
+
+- Provide Xpra automatically. At the start of a session Elsewindow makes sure that
+  both hosts, Debian 13 or Ubuntu 26.04 on amd64 or arm64, have the same standalone
+  release of the maintained fork. Equal releases stay untouched and need no request
+  to GitHub; if one host has none or the two differ, both get the newest release.
+  Each host downloads and verifies its own build, and nothing is replaced before both
+  are ready.
+- Add `--xpra-upgrade` to put the newest release on both hosts, or a certain one with
+  `--xpra-upgrade=VERSION`. Replacing the remote Xpra stops the account's persistent
+  sessions that use it, with their applications. Without this option Elsewindow asks
+  before it stops them, and otherwise tries to connect with different releases.
+- Add `--client-xpra-dir` and `--server-xpra-dir` for another directory than
+  `~/.local/bin`.
+- Offer to install missing system packages of either host with APT and `sudo`. Without
+  `sudo` or consent the session ends with the complete command.
+
+### Removed
+
+- **Breaking:** remove the Xpra installer `tools/install_xpra_release.py`. Elsewindow
+  does its work, and neither uses nor removes an Xpra from system packages.
+
 ### Fixed
 
 - Give a stopping remote Xpra four seconds instead of one to wait for the
@@ -16,9 +40,9 @@ All notable changes to Elsewindow are documented here.
 - Wait up to two seconds for a busy journald instead of a tenth of a second. A
   loaded host lost log records from the journal, and Elsewindow then advised
   installing systemd, which was running.
-- Repeat a download of the Xpra installer when the network or GitHub fails for a
-  moment, and name the reason when it still fails.
-- Recommend the fork's Xpra `8.0-r44374-7` or newer on both hosts. With the
+- Repeat a download of Xpra when the network or GitHub fails for a moment, and name
+  the reason when it still fails.
+- Recommend the fork's Xpra `8.0-r44374-7` or newer, which `--xpra-upgrade` brings. With the
   previous release a QUIC client could end a working session 20 seconds after it
   connected, a key that closed a window could be ignored when pressed again soon
   after, and a server stopped while busy could leave files behind.

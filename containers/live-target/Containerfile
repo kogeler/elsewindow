@@ -23,11 +23,11 @@ RUN chmod 0644 /etc/ssh/sshd_config.d/99-elsewindow-e2e.conf \
 
 COPY --chmod=0700 \
     containers/xpra/install-release.py \
-    tools/install_xpra_release.py \
+    elsewindow/xpra_host.py \
     /usr/local/libexec/
-COPY --chmod=0600 xpra-release/ /tmp/xpra-release/
+COPY --chmod=0700 xpra-release/ /tmp/xpra-release/
 # The account gets its own executable, and the first start unpacks it.
-RUN /usr/bin/python3 /usr/local/libexec/install-release.py \
+RUN /usr/bin/python3 /usr/local/libexec/install-release.py server \
     && systemctl mask sshd-unix-local.socket \
     && rm -f /usr/local/libexec/install-release.py \
     && runuser -u xpra-test -- install -D -m 0755 \

@@ -11,10 +11,11 @@ import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
+from elsewindow import xpra_host
 from elsewindow.quic import TRANSPORTS
 from elsewindow.session import build_xpra_command_argv
+from tools.xpra_test_release import pinned_release_name
 
 from .connection import target_log
 from .journal import start_client_journal, verify_journals
@@ -100,7 +101,7 @@ QUIC_SQUATTER = "/tmp/elsewindow-live-quic-squatter"
 CLIENT_DISPLAY = ":99"
 CLIENT_RUNTIME = "/tmp/elsewindow-client-runtime"
 WAIT_TIMEOUT = 60.0
-XPRA_RELEASE_DESCRIPTOR = "/usr/share/elsewindow/xpra-release.json"
+IMAGE_XPRA = "/usr/local/share/elsewindow/xpra"
 
 
 def _verify_xpra_install(
@@ -108,7 +109,14 @@ def _verify_xpra_install(
     container: str,
     role: str,
     distro: str,
-) -> dict[str, Any]:
+) -> str:
+    """Prove the pinned Xpra of the account and return its version."""
+    # The account's own unpacked release answers, never root's.
+    account = (
+        ()
+        if role == "client"
+        else ("runuser", "-u", "xpra-test", "--", "env", f"HOME={FIXTURE_HOME}")
+    )
     podman_exec(
         resources,
         container,
@@ -121,56 +129,52 @@ def _verify_xpra_install(
         'found=$(command -v xpra || true); test -z "$installed$found"',
         purpose=f"checking that the {role} has no other Xpra",
     )
-    try:
-        descriptor = json.loads(
-            podman_exec(
-                resources,
-                container,
-                "cat",
-                XPRA_RELEASE_DESCRIPTOR,
-                purpose=f"reading the {role} Xpra release descriptor",
-            ).decode()
-        )
-        release = descriptor["release"]
-        version = release["version"]
-    except (KeyError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise LiveFailure(f"the {role} Xpra release descriptor is invalid") from error
-    if (
-        descriptor.get("schema") != 2
-        or descriptor.get("distro") != distro
-        or not isinstance(release, dict)
-        or not isinstance(release.get("release_id"), int)
-        or not isinstance(release.get("commit"), str)
-        or len(release["commit"]) != 40
-        or not isinstance(version, str)
-        or not version
-    ):
-        raise LiveFailure(f"the {role} Xpra release descriptor differs")
     executable = CLIENT_XPRA if role == "client" else TARGET_XPRA
-    digest = podman_exec(
+    canonical_role = "server" if role == "target" else "client"
+    # The product's own view of the account, which must leave nothing to provide.
+    state = json.loads(
+        podman_exec(
+            resources,
+            container,
+            *account,
+            "python3",
+            *xpra_host.command(
+                "state",
+                {"role": canonical_role, "directory": executable.rpartition("/")[0]},
+            ),
+            purpose=f"reading the state of the {role} host",
+        )
+    )
+    build = state["build"]
+    if (
+        build is None
+        or build["version"] != pinned_release_name()
+        or build["system"] != distro
+        or state["system"] != distro
+        or state["missing"]
+        or state["optional"]
+    ):
+        raise LiveFailure(f"the {role} host is not completely provided: {state}")
+    digests = podman_exec(
         resources,
         container,
+        *account,
         "sha256sum",
         executable,
-        purpose=f"reading the {role} Xpra executable digest",
-    ).split()[0]
-    if digest.decode() != descriptor["asset"]["sha256"]:
+        IMAGE_XPRA,
+        purpose=f"reading the {role} Xpra executable digests",
+    ).split()
+    if digests[0] != digests[2]:
         raise LiveFailure(f"the {role} Xpra executable differs from its release")
-    canonical_role = "server" if role == "target" else "client"
     command = build_xpra_command_argv(canonical_role, "version", executable)
     podman_exec(
         resources,
         container,
-        # The account's own unpacked release answers, never root's.
-        *(
-            ()
-            if role == "client"
-            else ("runuser", "-u", "xpra-test", "--", "env", f"HOME={FIXTURE_HOME}")
-        ),
+        *account,
         *command,
         purpose=f"running the canonical {role} Xpra version command",
     )
-    return release
+    return str(build["version"])
 
 
 def wait_until(description: str, predicate: Callable[[], bool]) -> None:
@@ -542,7 +546,7 @@ def resumed_cases(from_case: str | None) -> tuple[str, ...]:
     return LIVE_CASES[LIVE_CASES.index(from_case) :]
 
 
-def prepare_hosts(resources: LiveResources, target: str, client: str) -> dict[str, Any]:
+def prepare_hosts(resources: LiveResources, target: str, client: str) -> str:
     """Check both releases, install the fixtures and start the client's desktop."""
     if not LIVE_DRIVER.is_file():
         raise LiveFailure("the Xpra live driver is missing")
@@ -855,6 +859,6 @@ def run_xpra_matrix(
     )
     print(
         f"live: Xpra SSH lifecycle and dual-host journal {scope} passed with fork "
-        f"release {release['release_id']} ({release['version']}, {release['commit']})",
+        f"release {release}",
         file=sys.stderr,
     )

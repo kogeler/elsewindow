@@ -573,9 +573,7 @@ async def test_capability_checks_use_public_cli_instead_of_version_numbers(
 @pytest.mark.parametrize(
     ("status", "code", "reason"),
     (
-        (journal.XPRA_MISSING, "xpra_missing", "Xpra installer"),
-        # The remote shell's own status for a command that it cannot find.
-        (127, "missing_dependency", "install python3"),
+        (journal.XPRA_MISSING, "xpra_missing", "start the session again"),
         (1, "xpra_incompatible", "capability probe failed"),
     ),
 )
@@ -921,6 +919,7 @@ async def test_run_cleans_remote_and_master_after_success(
     async def record(name: str) -> None:
         events.append(name)
 
+    monkeypatch.setattr(session, "_provide_xpra", lambda: record("xpra"))
     monkeypatch.setattr(session, "_check_local_capabilities", lambda: record("local"))
     monkeypatch.setattr(
         session, "_check_desktop_prerequisites", lambda side: record(f"optional-{side}")
@@ -986,10 +985,11 @@ async def test_run_cleans_remote_and_master_after_success(
             for arg in session.server_argv()
         )
     assert events == [
-        "local",
-        "optional-client",
         "master-start",
         "log-subscribe",
+        "xpra",
+        "local",
+        "optional-client",
         *(("prepare",) if persistent else ()),
         *(
             ("identify", "log-close", "log-subscribe")
@@ -1032,6 +1032,7 @@ async def test_master_close_failure_is_journaled_and_reported_once(
     async def skip_desktop(_side: str) -> None:
         return None
 
+    monkeypatch.setattr(session, "_provide_xpra", skip_local)
     monkeypatch.setattr(session, "_check_local_capabilities", skip_local)
     monkeypatch.setattr(session, "_check_desktop_prerequisites", skip_desktop)
     monkeypatch.setattr(session.master, "close", fail_close)
@@ -1085,3 +1086,76 @@ async def test_master_close_failure_is_journaled_and_reported_once(
     with pytest.raises(session_module.ReportedSSHError) as raised:
         await session.run()
     assert raised.value.code == "connection_close_failed"
+
+
+def test_a_server_xpra_directory_reaches_every_remote_command(tmp_path: Path) -> None:
+    default = XpraSession(_config(tmp_path))
+    session = XpraSession(
+        replace(_config(tmp_path), server_xpra_directory="~/tools/fork")
+    )
+    location = "~/tools/fork/xpra"
+    session._wrapper = Path("/private/xpra-ssh")
+    session._remote_display = "wayland-3"
+    assert session.server_argv()[2] == location
+    assert f"--remote-xpra={location}" in session.attach_argv()
+    # The identity of a running server does not depend on where its Xpra is.
+    default._remote_display = "wayland-3"
+    assert session.readiness_probe() == default.readiness_probe()
+    program = session_module.owned_xpra_program((location, "info", "a b"))
+    assert program.endswith(f" {location} info 'a b'")
+    for argv in (("xpra", "info"), ("~/a b/xpra", "info"), ("~/bin/other", "info")):
+        with pytest.raises((RuntimeError, ValueError)):
+            session_module.owned_xpra_program(argv)
+
+
+@pytest.mark.asyncio
+async def test_xpra_is_provided_with_the_session_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    session = XpraSession(
+        replace(
+            _config(tmp_path),
+            client_xpra_directory="/opt/local",
+            server_xpra_directory="/opt/remote",
+            xpra_upgrade="latest",
+            persistent=True,
+            log_level="info",
+        )
+    )
+    stopped: list[str] = []
+
+    class Sessions:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        async def running(self, xpra: str) -> tuple[str, ...]:
+            assert xpra == "/opt/remote/xpra"
+            return ("editor",)
+
+        async def stop_all(self, xpra: str) -> tuple[str, ...]:
+            stopped.append(xpra)
+            return ("editor",)
+
+    class Provisioner:
+        def __init__(self, local: Any, remote: Any, **options: Any) -> None:
+            assert (local.directory, remote.directory) == ("/opt/local", "/opt/remote")
+            assert options["upgrade"] == "latest"
+            self.options = options
+
+        async def run(self) -> None:
+            self.options["say"]("installing")
+            assert await self.options["running_sessions"]() == ("editor",)
+            await self.options["stop_sessions"]()
+
+    monkeypatch.setattr(session_module, "PersistentSession", Sessions)
+    monkeypatch.setattr(session_module, "Provisioner", Provisioner)
+    await session._provide_xpra()
+    assert stopped == ["/opt/remote/xpra"]
+    # A persistent session holds its records back, but not these messages.
+    output = capsys.readouterr().err
+    assert "elsewindow: installing" in output and "editor" in output
+    # The records follow later, but the terminal does not repeat them.
+    session.journal.flush()
+    assert "installing" not in capsys.readouterr().err

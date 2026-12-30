@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from elsewindow import xpra_host
 from tools.runtime_dependency import runtime_version
 
 
@@ -124,6 +126,7 @@ def smoke(artifact: Path, *, root: Path) -> None:
             "session_bus.py",
             "log_transport.py",
             "quic.py",
+            "xpra_host.py",
         ):
             digest = hashlib.sha256(
                 (root / "elsewindow" / resource).read_bytes()
@@ -137,8 +140,8 @@ def smoke(artifact: Path, *, root: Path) -> None:
             )
             if expected_error not in diagnosis.stderr:
                 raise StandaloneSmokeError(f"missing {command} diagnostic differs")
-        if "elsewindow: missing_dependency: Xpra is not installed" not in (
-            diagnosis.stderr
+        if "xpra: not installed; the next session installs it" not in (
+            diagnosis.stdout
         ):
             raise StandaloneSmokeError("missing Xpra diagnostic differs")
         _smoke_children(artifact, temporary, environment)
@@ -152,8 +155,14 @@ def _smoke_children(
     observed = temporary / "observed"
     xpra = home / ".local/bin/xpra"
     xpra.parent.mkdir(parents=True)
+    # The launcher manifest at its end makes the script a build for this host.
+    system = xpra_host.host_system() or "debian-13"
+    architecture = xpra_host.MACHINES[os.uname().machine]
+    name = f"xpra-1.0-r1-1-{system}-{architecture}"
+    manifest = json.dumps({"scie": {"lift": {"name": name}}}, separators=(",", ":"))
     xpra.write_text(
-        f"#!/bin/sh\nenv > {observed}\necho xpra v1.0-fixture\n", encoding="utf-8"
+        f"#!/bin/sh\nenv > {observed}\necho xpra v1.0-fixture\nexit\n{manifest}",
+        encoding="utf-8",
     )
     xpra.chmod(0o755)
     cache = home / ".cache/elsewindow"
@@ -163,11 +172,14 @@ def _smoke_children(
     long_ago = time.time() - 365 * 24 * 3600
     for release in (unused, foreign):
         os.utime(release, (long_ago, long_ago))
+    # The machine of this test may lack system packages of Xpra, which alone is a
+    # reason to fail; an unsupported one has no list of them.
+    missing = xpra_host.state("client", str(xpra.parent))["missing"]
     diagnosis = _run(
         [str(artifact), "--diagnose"],
         cwd=temporary,
         environment=environment,
-        expected=0,
+        expected=int(bool(missing)),
     )
     if "xpra-version: xpra v1.0-fixture" not in diagnosis.stdout.splitlines():
         raise StandaloneSmokeError("diagnosis did not start the installed Xpra")

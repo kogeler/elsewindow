@@ -30,7 +30,7 @@ from ssh_wrapper.connection import (
 )
 from ssh_wrapper.errors import SSHError
 
-from . import __version__
+from . import __version__, xpra_host
 from .config import (
     DEFAULT_CLIPBOARD_POLICY,
     DEFAULT_CONNECT_TIMEOUT,
@@ -48,6 +48,7 @@ from .config import (
     SUPPORTED_ENCODING_PROFILES,
     SUPPORTED_NETWORK_PROFILES,
     XpraConfig,
+    parse_upgrade,
 )
 from .desktop import (
     NOTIFICATION_PACKAGES,
@@ -59,11 +60,13 @@ from .journal import (
     DEFAULT_LOG_LEVEL,
     LOG_LEVELS,
     PRIORITIES,
+    XPRA_DIRECTORY,
     Journal,
     JournalError,
+    xpra_directory,
     xpra_environment,
-    xpra_executable,
 )
+from .provision import usable_build
 from .quic import (
     DEFAULT_PORTS,
     DEFAULT_TRANSPORT,
@@ -77,6 +80,7 @@ from .session import (
     XpraSession,
     build_xpra_command_argv,
 )
+from .xpra_release import LATEST
 
 ALIAS_PREFIX = "ELSEWINDOW_"
 # Commands and the application argv are not operator parameters.
@@ -84,8 +88,18 @@ COMMANDS = frozenset({"help", "version", "diagnose"})
 # The options that describe one remote host. Naming another host on the command
 # line drops the aliases of the whole group, so they never mix with it.
 AUTHORITY = frozenset({"ssh_alias", "host"})
-TARGET = frozenset({"ssh_alias", "host", "user", "port", "quic_host", "quic_bind"})
-SESSION_INPUTS = TARGET | {"env"}
+TARGET = frozenset(
+    {
+        "ssh_alias",
+        "host",
+        "user",
+        "port",
+        "quic_host",
+        "quic_bind",
+        "server_xpra_dir",
+    }
+)
+SESSION_INPUTS = TARGET | {"env", "xpra_upgrade"}
 # The one documented alias separator of each repeatable flag.
 LIST_SEPARATORS = {"env": "\n", "quic_bind": ","}
 BOOLEAN_ALIAS_VALUES = {
@@ -240,6 +254,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="host the client connects to over QUIC (default: the SSH host or alias HostName)",
     )
     parser.add_argument(
+        "--client-xpra-dir",
+        type=_checked(xpra_directory, "Xpra directory"),
+        metavar="DIRECTORY",
+        default=XPRA_DIRECTORY,
+        help="directory of the standalone Xpra on this host (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--server-xpra-dir",
+        type=_checked(xpra_directory, "Xpra directory"),
+        metavar="DIRECTORY",
+        default=XPRA_DIRECTORY,
+        help="directory of the standalone Xpra on the remote host; quote a leading ~ (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--xpra-upgrade",
+        nargs="?",
+        const=LATEST,
+        type=_checked(parse_upgrade, "Xpra release"),
+        metavar="VERSION",
+        help="put this Xpra release on both hosts; without a version, the newest one; off overrides the environment",
+    )
+    parser.add_argument(
         "--persistent",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -362,7 +398,7 @@ def parse_arguments(
     return args, explicit
 
 
-def _diagnose() -> int:
+def _diagnose(directory: str) -> int:
     """Report immutable bundled inputs and actionable host prerequisites."""
     from .live_config import LIVE_CLI_PATH, NETWORK_PROFILES_PATH
 
@@ -383,6 +419,7 @@ def _diagnose() -> int:
         ("desktop.py", files("elsewindow").joinpath("desktop.py")),
         ("log_transport.py", files("elsewindow").joinpath("log_transport.py")),
         ("quic.py", files("elsewindow").joinpath("quic.py")),
+        ("xpra_host.py", files("elsewindow").joinpath("xpra_host.py")),
     ):
         try:
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -410,23 +447,32 @@ def _diagnose() -> int:
             failed = True
         else:
             print(f"{command}: {resolved}")
-    failed = not _diagnose_xpra() or failed
+    failed = not _diagnose_xpra(directory) or failed
     if not failed:
         _diagnose_optional()
     return int(failed)
 
 
-def _diagnose_xpra() -> bool:
-    """Start the standalone Xpra once and report its public version."""
+def _diagnose_xpra(directory: str) -> bool:
+    """Report this host's Xpra and system packages, and start that Xpra once."""
     try:
-        executable = xpra_executable()
-    except FileNotFoundError as error:
+        state = xpra_host.state("client", directory)
+    except (OSError, xpra_host.HostError) as error:
+        print(f"elsewindow: xpra_failed: {error}", file=sys.stderr)
+        return False
+    if state["missing"]:
         print(
-            f"elsewindow: missing_dependency: {error}; run the Elsewindow Xpra installer",
+            "elsewindow: missing_dependency: Xpra needs these system packages, "
+            "which a session offers to install: " + " ".join(state["missing"]),
             file=sys.stderr,
         )
-        return False
+    build = usable_build(state)
+    if build is None:
+        print("xpra: not installed; the next session installs it")
+        return not state["missing"]
+    executable = state["path"]
     print(f"xpra: {executable}")
+    print(f"xpra-release: {build['version']}")
     version = ""
     try:
         result = subprocess.run(
@@ -446,7 +492,7 @@ def _diagnose_xpra() -> bool:
         print("elsewindow: xpra_failed: Xpra does not start", file=sys.stderr)
         return False
     print(f"xpra-version: {version.splitlines()[-1]}")
-    return True
+    return not state["missing"]
 
 
 def _diagnose_optional() -> None:
@@ -547,7 +593,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error(
                 "diagnosis cannot be combined with session or application inputs"
             )
-        return _diagnose()
+        return _diagnose(args.client_xpra_dir)
     if args.ssh_alias is None and args.host is None:
         parser.error("provide either --ssh-alias or --host")
     try:

@@ -52,6 +52,9 @@ are checked against the current CLI parser by the test suite.
 | `--quic-ports` | `ELSEWINDOW_QUIC_PORTS` | `14600-14615` | Select the remote UDP ports a new QUIC listener tries in order. |
 | `--quic-bind` | `ELSEWINDOW_QUIC_BIND` | — | Restrict a new QUIC listener to literal remote addresses; repeat as needed. Without it, every IPv4 and IPv6 address. |
 | `--quic-host` | `ELSEWINDOW_QUIC_HOST` | — | Select the host the client reaches over QUIC instead of the SSH host or alias `HostName`. |
+| `--client-xpra-dir` | `ELSEWINDOW_CLIENT_XPRA_DIR` | `~/.local/bin` | [Directory](#directories) of the standalone Xpra on the client. |
+| `--server-xpra-dir` | `ELSEWINDOW_SERVER_XPRA_DIR` | `~/.local/bin` | [Directory](#directories) of the standalone Xpra on the remote host. |
+| `--xpra-upgrade` | `ELSEWINDOW_XPRA_UPGRADE` | — | Put the newest Xpra release, or the one named by the value, [on both hosts](#releases-and-updates). |
 | `--persistent`, `--no-persistent` | `ELSEWINDOW_PERSISTENT` | disabled | Keep the remote application after disconnect and resume it by argv. |
 | `--log-level` | `ELSEWINDOW_LOG_LEVEL` | `warning` | Select one Elsewindow/Xpra logging policy on both hosts and for local terminal output. |
 | `--connect-timeout` | `ELSEWINDOW_CONNECT_TIMEOUT` | `120` s | Limit startup of the owned SSH master, including authentication. |
@@ -89,11 +92,12 @@ describes the alias rule.
   by commas. Any `--quic-bind` option replaces the whole alias.
 - The remote host is replaced as a whole: if `--ssh-alias` or `--host` is
   given, the aliases of `--ssh-alias`, `--host`, `--user`, `--port`,
-  `--quic-host`, and `--quic-bind` are ignored without validation, so an exported
-  account or address for one host never applies to another. Any other option of
+  `--quic-host`, `--quic-bind`, and `--server-xpra-dir` are ignored without
+  validation, so an exported account, address, or directory for one host never
+  applies to another. Any other option of
   this group replaces only its own alias.
-- `--diagnose` does not read the aliases of those six options or
-  `ELSEWINDOW_ENV`, so an exported session alias, even an invalid one, does not
+- `--diagnose` does not read the aliases of those seven options,
+  `ELSEWINDOW_ENV`, or `ELSEWINDOW_XPRA_UPGRADE`, so an exported session alias, even an invalid one, does not
   block it.
 
 ## Application Environment
@@ -136,8 +140,10 @@ or application, and neither opens SSH.
 
 `--diagnose` reports the Elsewindow and installed `ssh-wrapper` identities,
 SHA-256 digests of the packaged YAML and remote-helper sources, Linux support,
-and resolution of local commands. It starts `~/.local/bin/xpra` once to read its
-public version. It exits with status 1 if these checks fail, otherwise 0.
+resolution of local commands, and the missing system packages of the client. It
+names the release of the local Xpra and starts it once; a missing Xpra is no
+failure, because the next session installs it. `--diagnose` itself changes nothing.
+It exits with status 1 if these checks fail, otherwise 0.
 It does not validate GPU rendering or inspect the remote host.
 Run it without a session authority or application:
 
@@ -145,15 +151,89 @@ Run it without a session authority or application:
 elsewindow --diagnose
 ```
 
-### Xpra Location
+## Xpra On Both Hosts
 
-Elsewindow uses exactly `~/.local/bin/xpra` of the local and of the remote
-account, where the [Xpra installer](getting-started.md#install-xpra) puts it.
-`PATH` is not searched: a login shell adds that directory, but a command that
-SSH starts does not see it. Another Xpra on the host, such as a system package,
-is never used. A missing executable is reported as `xpra_missing` with the
-affected host. The first start of a new Xpra release unpacks it into
-`~/.cache/xpra/`, which can take a few seconds more.
+A session always runs one release of the maintained fork's standalone Xpra on
+both hosts. After the SSH login, and before anything else, Elsewindow checks both
+of them and provides what is missing. It supports Debian 13 and Ubuntu 26.04 on
+amd64 and arm64, and the two hosts may differ in both.
+
+### Releases And Updates
+
+| Both hosts have | Without `--xpra-upgrade` | With `--xpra-upgrade` | With `--xpra-upgrade=VERSION` |
+|---|---|---|---|
+| the same release | nothing changes, GitHub is not asked | the newest release | that release |
+| different releases, or one has none | the newest release | the newest release | that release |
+
+`VERSION` is a release of the fork such as `8.0-r44374-7`, or its exact tag. Put the
+option before the `--` that starts the application. The alias
+`ELSEWINDOW_XPRA_UPGRADE` takes `latest`, `off` or a version, and
+`--xpra-upgrade=off` overrides an exported one; exporting `latest` asks
+GitHub at every start and updates both hosts whenever the fork publishes a release.
+The newest release is the one with the highest version. The fork keeps only its newest releases, so an old version may not exist any more.
+
+Elsewindow reads the release from the file itself, without starting it, and compares
+its parts with the digests that the file carries. Files for
+equal systems must also have equal SHA-256 digests. A damaged file, a build for
+another system, and any other program in this place count as a missing Xpra **and are
+replaced**.
+
+The client asks the GitHub API once for the release. Each host then downloads its own
+build, about 80 MB, from `github.com` and compares its size and SHA-256 digest with
+the release. Only when both hosts are ready are the files replaced, each in one step;
+a failed download changes neither host. A download that fails because of the
+network is repeated up to four times within half a minute, and so is a request to the API. If the anonymous request limit of the GitHub
+API is used up, set `GITHUB_TOKEN`: the client sends it to `api.github.com` only.
+
+Replacing the remote file **stops the account's running
+[persistent sessions](#persistent) that use it, together with their applications**.
+What happens then depends on how the replacement came about:
+
+- With `--xpra-upgrade` it is your request: the sessions are stopped and named. Save
+  your work first.
+- Without it, when the releases differ or one is missing, Elsewindow names the
+  sessions and asks in the terminal whether to update both hosts. After `y` or `yes` it
+  does. After another answer, or without a terminal, the remote Xpra and its sessions
+  stay, and Elsewindow tries to connect with different releases, which is **not
+  guaranteed to work**. A client without a usable Xpra gets the newest release then. A
+  remote host without one ends the start with `xpra_update_declined`.
+- When no persistent session uses the file, both hosts are updated without a question.
+
+Ordinary sessions of other clients keep running on the old release.
+
+### Directories
+
+The file is `xpra` in `~/.local/bin` of the local and of the remote account.
+`--client-xpra-dir` and `--server-xpra-dir` select another directory on either host;
+Elsewindow creates it when needed. A directory is an absolute path or starts with
+`~/`, which the host itself resolves. It must not contain spaces, other special
+characters, or `..`. Quote a `~` for the server, because your own shell expands it otherwise:
+
+```bash
+elsewindow --ssh-alias workstation --server-xpra-dir '~/tools' -- xterm
+```
+
+The account must be able to write there. `PATH` is not searched, so another Xpra on
+the host, such as a system package, is never used, changed, or removed. The first
+start of a new release unpacks it into `~/.cache/xpra/`, which can take a few seconds.
+
+### System Packages
+
+The fork's build uses GTK, OpenGL, codecs, and other libraries of the system.
+Elsewindow compares the installed packages with its list for the host's role, client
+or server, and its architecture:
+
+- **Required packages are missing.** Elsewindow shows them and asks in the terminal
+  whether to install them. After `y` or `yes` it runs `apt-get update` and
+  `apt-get install` on that host through `sudo`, which may ask for a password.
+  Without `sudo`, without a terminal, or after another answer the session ends with
+  `xpra_packages_missing` and the complete command.
+- **Only optional packages are missing.** They are offered together with an
+  installation or update of Xpra, not at every start. Without them the session runs,
+  and the [affected features](#optional-desktop-features) are disabled.
+
+APT can only add packages here: an installation that would remove one is refused.
+Elsewindow adds no package sources and removes nothing.
 
 ## SSH Authority
 
@@ -289,8 +369,8 @@ elsewindow --transport quic --ssh-alias workstation -- xterm
 ### QUIC Listener
 
 The Xpra build contains its own QUIC stack. The remote host also needs
-`/usr/bin/openssl`, which the [Xpra installer](getting-started.md#install-xpra)
-installs, to create the listener's certificate. Elsewindow checks it before
+`/usr/bin/openssl`, one of the [required packages](#system-packages), to create
+the listener's certificate. Elsewindow checks it before
 starting the server and names the package when it is missing.
 
 Each new QUIC session starts its own listener on the remote host:
@@ -357,11 +437,12 @@ Over a link slower than the application draws, Xpra skips outdated window
 updates and sends the newest one, so the picture catches up when drawing
 stops.
 
-Install the fork's Xpra `8.0-r44374-7` or newer on both hosts before using QUIC.
+Use the fork's Xpra `8.0-r44374-7` or newer on both hosts for QUIC.
 With `8.0-r44374-6` the client now and then ends a working session 20 seconds
 after it connected. Before that release a request from an unauthenticated peer
-could disturb the server, and unsent updates piled up in its memory. The
-installer always takes the newest release.
+could disturb the server, and unsent updates piled up in its memory. An older
+release that both hosts have stays in use until you pass
+[`--xpra-upgrade`](#releases-and-updates).
 
 `--quic-ports`, `--quic-bind`, and `--quic-host` are validated with
 `--transport=ssh` too, but are not used then, so globally exported aliases do
@@ -436,7 +517,7 @@ local file/URL opening remain disabled.
 The clipboard, cursor, wheel, keyboard-state, scaling and modal-window features
 use the maintained Xpra and the GTK already required to display the
 application; they do not require `xclip`, `wl-clipboard`, a portal, or a desktop
-notification daemon. SSH, Python, the verified Xpra installation, the graphical
+notification daemon. SSH, Python, the verified Xpra, the graphical
 display, and session-ownership checks remain essential: without them there is
 no usable owned GUI session to continue.
 
@@ -475,7 +556,8 @@ or missing terminal leaves the account unchanged. If persistence prerequisites
 are unavailable or consent is not granted, a new application runs as an ordinary
 session with an explicit warning: disconnecting the client or SSH will stop it.
 On Debian/Ubuntu the relevant remote packages are `libpam-systemd
-dbus-user-session`, which the Xpra installer installs;
+dbus-user-session`, which are among the
+[optional packages](#system-packages) of a server;
 a working user manager and approved linger are also required.
 Recorded persistent state prevents this fallback, including when its service
 cannot be inspected: restore the prerequisites to resume it. Elsewindow never

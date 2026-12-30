@@ -58,8 +58,7 @@ The launcher compares the digest of the maintained sources with the one that
 the build recorded and refuses a stale build. A rebuild after a change takes a
 few seconds; the pinned interpreter and launcher are downloaded once into
 `.artifacts/standalone-inputs/` and reused only while their digests are exact.
-The local Xpra is `~/.local/bin/xpra`, installed by
-[the installer](#standalone-system-installer).
+The launcher [provides Xpra](cli.md#xpra-on-both-hosts) like the released product.
 
 `make clean` removes environments only from the current machine/user namespace;
 it still removes shared build artifacts and caches as before. The complete
@@ -71,7 +70,7 @@ distribution version. uv recreates an environment whose interpreter changed.
 
 The unit suite covers public configuration, strict profile parsing, complete
 YAML-to-argv assembly, lifecycle failures and cleanup, public Xpra command
-integration, release validation, image provenance, and the installer harness.
+integration, release validation, provisioning, and image provenance.
 Journal tests use private Unix datagram receivers, including the isolated
 remote source bootstrap, and never send unit-test records to the host journal.
 The [CLI reference](cli.md) is the single option reference. `make cli-reference`,
@@ -79,53 +78,33 @@ part of `make check`, compares its complete option inventory, aliases, defaults,
 and choices with the production parser, and its profile tables with the packaged
 YAML mirrors.
 
-Run the destructive package acceptance only on a host with rootless Podman:
+Run the provisioning acceptance on a host with rootless Podman:
 
 ```bash
-make xpra-installer-test
+make xpra-provision-test
 ```
 
-It builds fresh Debian 13 and Ubuntu 26.04 containers and installs the
-[pinned Xpra test release](#pinned-xpra-test-release) by running the installer
-with `--release` and that release's exact tag. Each guest validates a clean
-installation as an ordinary user, a declined replacement, a refusal while an
-unrelated package depends on old Xpra system packages, and a confirmed
-replacement that purges those packages. Small fixture packages stand in for the
-packages of earlier releases. The gate never requires any other release and never installs
-host packages.
+It starts one bare Debian 13 and one bare Ubuntu 26.04 host in a network of their own,
+with an SSH server and `sudo` but without the libraries of Xpra. The built standalone
+Elsewindow then runs in a pseudoterminal, each host once as the client and
+once as the server, and uses the real `sudo`, APT, SSH and downloads of the
+[pinned Xpra test release](#pinned-xpra-test-release); `sudo` asks for a password on
+either host. The cases cover an unsupported system, a start without a terminal, a declined
+installation, a server without `sudo`, an interrupted download, the complete installation
+by two starts at once, equal releases that stay untouched, a damaged file whose
+replacement stops a persistent session, a session on an older release that is kept
+without consent and updated with it, a client
+without Xpra that brings the newest release to both hosts, and other directories. A
+program in the place of an old system package proves that `PATH` is not used. The test
+never changes the machine it runs on. Later cases reuse the first downloads.
 
-### Standalone system installer
+### Xpra packages
 
-`tools/install_xpra_release.py` uses only the Python standard library and
-system APT/dpkg commands. It supports only Debian 13 and Ubuntu 26.04 on amd64 and
-arm64, checked before network access. With no arguments it installs; `resolve` is the
-read-only release diagnostic. Both select the newest canonical release by
-default; `--release NAME` selects the canonical release whose version or exact
-tag equals `NAME`. Because the fork rebases `develop`, a named release replaces the
-current develop-ancestry check with an exact lightweight release tag that must
-point at the commit recorded in its marker. All other validation is unchanged,
-and a freshness check before the first change re-resolves the same selector.
-
-The helper runs as the account that uses Xpra and refuses to run under `sudo`.
-When Xpra system packages or an earlier executable exist, it prints each one
-and accepts only interactive `y` or `yes` from a terminal. It then
-validates release metadata and ancestry, downloads the build into a private
-stage, and checks sizes, SHA-256 digests, `SHA256SUMS`, and the build manifest.
-A request that fails because of the network or a GitHub server error is repeated
-up to three times; a refusal, a local fault, or wrong content is not.
-It calls `/usr/bin/sudo` itself for APT only: update, simulations of the purge
-and the installation that must not remove any unconfirmed package, the purge of
-the confirmed Xpra packages, and the installation, with `--no-remove`, of one
-fixed package list for both roles and distributions. That
-list, `REQUIRED_APT_PACKAGES`, holds what the fork's `standalone.md` requires for
-a server and a client, its optional packages for the features Elsewindow uses,
-the user manager of persistent sessions,
-and Elsewindow's own notification and portal prerequisites. Compare it with
-that document when moving the pin.
-
-The executable replaces `~/.local/bin/xpra` atomically. Finally the helper
-verifies its digest, the absence of Xpra system packages, the system Python
-modules of the desktop helpers, and one real `xpra --version`.
+`elsewindow/xpra_host.py` owns the APT package lists: what the fork's `standalone.md`
+requires for each role, the Wayland server's libraries, and the optional packages of the
+features that Elsewindow uses. The names are the same on both distributions; those that
+the fork's document lists separately belong to codecs that Elsewindow does not select.
+The live images install exactly these lists, so a missing name fails the live matrix.
 
 Resolve and prepare the pinned release-backed client and target images with:
 
@@ -135,8 +114,8 @@ make xpra-images
 ```
 
 `make xpra-release-status` resolves the pinned release without preparing
-images. `XPRA_RELEASE=NAME` resolves another named release, and an empty
-`XPRA_RELEASE=` resolves the newest one.
+images. `XPRA_RELEASE=VERSION` resolves another release, and
+`XPRA_RELEASE=latest` the newest one.
 
 ### Pinned Xpra test release
 
@@ -145,29 +124,26 @@ that selects which `kogeler/xpra` standalone release the test gates use. It
 holds one release version or exact release tag; comment lines start
 with `#`. `tools/xpra_test_release.py` reads and validates it for
 `make xpra-images`, every `make live-test` that consumes those images, and
-`make xpra-installer-test`. Named-release rules are those of the installer's
-`--release` option: the release tag must point at its marker's commit
-instead of current `develop` ancestry.
+`make xpra-provision-test`.
 
-The pin only stabilizes the gates. The standalone installer and the documented
-user installation still install the newest release by default, so a newer fork
-release can work for users while the gates still test the pinned one.
+The pin only stabilizes the gates. For users Elsewindow installs the newest
+release by default, so they can run a newer fork release while the gates still test the
+pinned one.
 
 The fork keeps its ten newest standalone releases and deletes older ones
 with their tags. Move the pin before the tenth newer release appears: once the
-pinned release is gone, every gate that needs it fails with `no canonical Xpra
-standalone fork release is named`. The daily `make xpra-pin-check` fails as soon
+pinned release is gone, every gate that needs it fails with `the Xpra fork has no
+standalone release`. The daily `make xpra-pin-check` fails as soon
 as five newer releases exist.
 
 To move the pin:
 
-1. Run `make xpra-release-status XPRA_RELEASE=` to see the newest release.
-2. Compare its `standalone.md` with `REQUIRED_APT_PACKAGES` and
-   `HARDWARE_VIDEO_PACKAGES`.
+1. Run `make xpra-release-status XPRA_RELEASE=latest` to see the newest release.
+2. Compare its `standalone.md` with the package lists in `elsewindow/xpra_host.py`.
 3. Write its name to `XPRA_TEST_RELEASE`.
 4. Run `make xpra-images`, the complete `make live-test` (resuming failed cases
    with `LIVE_FROM` and finishing with one complete run), and
-   `make xpra-installer-test`.
+   `make xpra-provision-test`.
 5. Commit the pin only after all of them pass. If the new release fails,
    keep the old pin and report the failing case with the release identity, as
    described below.
@@ -429,8 +405,8 @@ state, starts a fixture Xpra, and proves that it inherits none of the launcher's
 variables.
 
 Every build and container target works natively on amd64 and arm64 and never
-cross-builds: images, the installer guests and the live matrix use the files of
-the host's own architecture. CI runs the standalone build, the installer
+cross-builds: images, the provisioning hosts and the live matrix use the files of
+the host's own architecture. CI runs the standalone build, the provisioning
 acceptance and the live matrix on a runner of each architecture.
 
 Render and audit the documentation site with:

@@ -686,6 +686,7 @@ async def test_ordinary_quic_server_runs_under_the_relay_with_its_listener(
         events.append(name)
 
     for name, label in (
+        ("_provide_xpra", "xpra"),
         ("_check_local_capabilities", "local"),
         ("_check_remote_capabilities", "remote-check"),
         ("_wait_ready", "ready"),
@@ -739,11 +740,12 @@ async def test_ordinary_quic_server_runs_under_the_relay_with_its_listener(
     monkeypatch.setattr(session_module, "OwnedRemoteProcess", FakeRemote)
     assert await session.run() == 0
     assert events == [
-        "local",
-        "optional-client",
         "quic-host",
         "master-start",
         "logs",
+        "xpra",
+        "local",
+        "optional-client",
         "remote-check",
         "optional-server",
         "quic-facts",

@@ -32,10 +32,12 @@ from .journal import (
     REMOTE_LOADER,
     XPRA_LOCATION,
     XPRA_MISSING,
+    XPRA_NAME,
     Journal,
     XpraLogStream,
     remote_argv,
     remote_source,
+    xpra_directory,
     xpra_environment,
 )
 from .live_config import (
@@ -47,14 +49,13 @@ from .live_config import (
     static_cli_options,
 )
 from .log_transport import LogTransportError, RemoteLogChannel
-from .persistent import PersistentSession, open_terminal
+from .persistent import ERRORS as PERSISTENT_ERRORS
+from .persistent import PersistentSession
+from .provision import LocalHost, MuxHost, Provisioner, terminal
 
 LOCAL_PROCESS_STOP_TIMEOUT = 5.0
 SSH_CONFIGURATION_TIMEOUT = 15.0
 QUIC_PACKAGES = "openssl"
-# The remote shell's status when it does not find the command.
-SHELL_COMMAND_MISSING = 127
-INSTALL_ADVICE = "run the Elsewindow Xpra installer as that account"
 CAPABILITY_TIMEOUT = 15.0
 # The first start of an Xpra release unpacks it into the account's cache.
 XPRA_START_TIMEOUT = 60.0
@@ -221,6 +222,7 @@ def build_xpra_command_argv(
     display: str | None = None,
     uri: str | None = None,
     ssh_wrapper: str | Path | None = None,
+    server_xpra: str = XPRA_LOCATION,
 ) -> tuple[str, ...]:
     """Build one canonical auxiliary Xpra command for production or live use."""
     options = command_cli_options(role, command)
@@ -250,7 +252,7 @@ def build_xpra_command_argv(
             command,
             uri,
             f"--ssh={ssh_wrapper}",
-            f"--remote-xpra={XPRA_LOCATION}",
+            f"--remote-xpra={server_xpra}",
             *options,
         )
     raise RuntimeError("the mirrored auxiliary Xpra command context is invalid")
@@ -262,10 +264,11 @@ def owned_xpra_program(argv: tuple[str, ...]) -> str:
     The standalone Xpra runs its own Python, which must not see the account's
     module paths.
     """
-    if argv[0] != XPRA_LOCATION:
+    directory, _separator, name = argv[0].rpartition("/")
+    if name != XPRA_NAME or xpra_directory(directory) != directory:
         raise RuntimeError("the remote command does not run the owned Xpra")
     clean = "env -u PYTHONHOME -u PYTHONPATH"
-    return " ".join((clean, XPRA_LOCATION, shlex.join(argv[1:])))
+    return " ".join((clean, argv[0], shlex.join(argv[1:])))
 
 
 def _gpu_mode(profile: str) -> str:
@@ -293,6 +296,7 @@ def build_server_argv(
     persistent: bool = False,
     notifications: bool = True,
     application_environment: tuple[tuple[str, str], ...] = (),
+    xpra: str = XPRA_LOCATION,
 ) -> tuple[str, ...]:
     """Build one production Wayland server command from the mirrored profile."""
     child = application_argv(
@@ -301,7 +305,7 @@ def build_server_argv(
     return (
         "env",
         f"XPRA_WAYLAND_GPU={_gpu_mode(encoding_profile)}",
-        XPRA_LOCATION,
+        xpra,
         "seamless",
         *_production_server_base_options(),
         f"--session-name={session_name}",
@@ -700,10 +704,10 @@ class XpraSession:
             raise
         return process.returncode or 0, stdout, stderr
 
-    async def _run_mux_interactive(self, remote_program: str) -> None:
+    async def _run_mux_interactive(self, remote_program: str) -> int:
         """Give remote sudo a terminal on the same no-fallback SSH master."""
         await self.master.ensure_ready()
-        descriptor = open_terminal()
+        descriptor = terminal()
         process = None
         try:
             os.set_blocking(descriptor, True)
@@ -718,14 +722,66 @@ class XpraSession:
                 stderr=descriptor,
                 start_new_session=True,
             )
-            if await process.wait() != 0:
-                raise SSHError(
-                    "persistent_linger_failed",
-                    "could not enable remote linger; ask the remote administrator",
-                )
+            return await process.wait()
         finally:
             await _terminate_local(process)
             os.close(descriptor)
+
+    async def _enable_linger(self, remote_program: str) -> None:
+        if await self._run_mux_interactive(remote_program) != 0:
+            code = "persistent_linger_failed"
+            raise SSHError(code, PERSISTENT_ERRORS[code])
+
+    def _say(self, message: str) -> None:
+        """Show a change of the hosts now, whatever the log level.
+
+        A persistent session holds its records back until its identity is known,
+        which can be after a long download.
+        """
+        limit = PRIORITIES.get(self.config.log_level, PRIORITIES["warning"])
+        shown = self.journal.deferred or limit < PRIORITIES["info"]
+        if shown:
+            with contextlib.suppress(OSError, ValueError):
+                print(f"elsewindow: {message}", file=sys.stderr, flush=True)
+        self.journal.emit(PRIORITIES["info"], message, shown=shown)
+
+    def _account_sessions(self) -> PersistentSession:
+        return PersistentSession(
+            self._run_mux,
+            self._enable_linger,
+            self.config.poll_interval,
+            log_level=self.config.log_level,
+            journal=self.journal,
+        )
+
+    async def _replaced_sessions(self) -> tuple[str, ...]:
+        """Name the persistent sessions that a replacement would stop."""
+        return await self._account_sessions().running(self.config.server_xpra)
+
+    async def _stop_replaced_sessions(self) -> None:
+        """Stop the persistent sessions whose Xpra is about to be replaced."""
+        stopped = await self._account_sessions().stop_all(self.config.server_xpra)
+        if stopped:
+            self._say(
+                "stopped the persistent sessions that used the replaced remote "
+                f"Xpra: {', '.join(stopped)}"
+            )
+
+    async def _provide_xpra(self) -> None:
+        """Make both hosts run one release of the standalone Xpra."""
+        await Provisioner(
+            LocalHost(self.config.client_xpra_directory),
+            MuxHost(
+                self.config.server_xpra_directory,
+                self._run_mux,
+                self._run_mux_interactive,
+            ),
+            upgrade=self.config.xpra_upgrade,
+            say=self._say,
+            warn=lambda message: self.journal.emit(PRIORITIES["warning"], message),
+            running_sessions=self._replaced_sessions,
+            stop_sessions=self._stop_replaced_sessions,
+        ).run()
 
     async def _check_local_capabilities(self) -> None:
         help_status, stdout, stderr = await self._run_local(
@@ -774,7 +830,7 @@ class XpraSession:
             f" On the {side} host, check GPU access "
             "and install libva-drm2 and the appropriate VA-API driver "
             "(mesa-va-drivers for supported AMD GPUs or intel-media-va-driver for "
-            "supported Intel GPUs on Debian/Ubuntu). No packages are installed automatically."
+            "supported Intel GPUs on Debian/Ubuntu)."
             if fixable
             else ""
         )
@@ -844,7 +900,7 @@ class XpraSession:
         status, stdout, stderr = await self._run_mux(
             shlex.join(
                 remote_argv(
-                    (XPRA_LOCATION, "seamless", "--help"),
+                    (self.config.server_xpra, "seamless", "--help"),
                     self.config.log_level,
                     self.session_id,
                 )
@@ -854,14 +910,8 @@ class XpraSession:
         if status == XPRA_MISSING:
             raise SSHError(
                 "xpra_missing",
-                f"Xpra is not installed at {XPRA_LOCATION} of the remote account; "
-                f"{INSTALL_ADVICE}",
-            )
-        if status == SHELL_COMMAND_MISSING:
-            raise SSHError(
-                "missing_dependency",
-                "the remote account cannot start python3; install python3 on the "
-                "remote host",
+                f"Xpra disappeared from {self.config.server_xpra} of the remote "
+                "account; start the session again to install it",
             )
         if status != 0:
             detail = self._diagnostic(stderr.decode("utf-8", errors="replace"))
@@ -884,6 +934,7 @@ class XpraSession:
             persistent=self.persistent_enabled,
             notifications=self.remote_notifications,
             application_environment=self.config.application_environment,
+            xpra=self.config.server_xpra,
         )
 
     def _capture_remote_display(self) -> None:
@@ -957,7 +1008,7 @@ class XpraSession:
                 self._uri(),
                 f"--ssh={self._wrapper}",
                 # The remote shell expands the location in its own account.
-                f"--remote-xpra={XPRA_LOCATION}",
+                f"--remote-xpra={self.config.server_xpra}",
             )
         else:
             if (
@@ -1305,7 +1356,7 @@ class XpraSession:
         status, stdout, _stderr = await self._run_mux(
             owned_xpra_program(
                 build_xpra_command_argv(
-                    "server", "info", XPRA_LOCATION, display=display
+                    "server", "info", self.config.server_xpra, display=display
                 )
             ),
             self.config.probe_timeout,
@@ -1606,19 +1657,20 @@ class XpraSession:
             if self.config.log_level in {"debug", "debug-clipboard"}:
                 message = "debug logging is enabled on both hosts; system journals may contain clipboard contents and other sensitive data"
                 self.journal.emit(PRIORITIES["warning"], message)
-            self.journal.emit(PRIORITIES["info"], "checking local Xpra capabilities")
-            await self._check_local_capabilities()
-            await self._check_desktop_prerequisites("client")
             if self.quic:
                 self.quic_host = await self._resolve_quic_host()
             self.journal.emit(PRIORITIES["info"], "opening the owned SSH master")
             await self.master.start()
             self._wrapper = self.master.create_mux_wrapper("xpra-ssh")
             await self._subscribe_logs(self.session_id)
+            await self._provide_xpra()
+            self.journal.emit(PRIORITIES["info"], "checking local Xpra capabilities")
+            await self._check_local_capabilities()
+            await self._check_desktop_prerequisites("client")
             if self.config.persistent:
                 self.persistent = PersistentSession(
                     self._run_mux,
-                    self._run_mux_interactive,
+                    self._enable_linger,
                     self.config.poll_interval,
                     log_level=self.config.log_level,
                     journal=self.journal,
@@ -1657,6 +1709,7 @@ class XpraSession:
                         self.config.clipboard,
                         persistent=True,
                         application_environment=self.config.application_environment,
+                        xpra=self.config.server_xpra,
                     ),
                     server_features=features,
                     quic_listener=None

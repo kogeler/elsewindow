@@ -23,7 +23,7 @@ import pytest
 from ssh_wrapper.errors import SSHError
 
 from elsewindow import _persistent_agent as agent
-from elsewindow import persistent
+from elsewindow import persistent, terminal
 from elsewindow.config import DEFAULT_CLIPBOARD_POLICY, MAX_APPLICATION_BYTES
 from elsewindow.desktop import (
     MAX_APPLICATION_ENVIRONMENT_BYTES,
@@ -408,7 +408,7 @@ def test_state_symlinks_and_permissions_are_rejected(registry: Path) -> None:
         (b"y\n", True),
         (b"yes\n", True),
         (b"\n", False),
-        (b"Y\n", False),
+        (b"Y\n", True),
         (b"no\n", False),
         (b"yes please\n", False),
     ],
@@ -418,7 +418,7 @@ def test_terminal_consent(
 ) -> None:
     async def scenario() -> None:
         reader, writer = pty.openpty()
-        monkeypatch.setattr(persistent, "open_terminal", lambda: os.dup(writer))
+        monkeypatch.setattr(terminal, "open_terminal", lambda: os.dup(writer))
         try:
             task = asyncio.create_task(persistent.confirm_linger())
             await asyncio.sleep(0)
@@ -995,9 +995,9 @@ def test_no_terminal_cannot_consent(monkeypatch: pytest.MonkeyPatch) -> None:
     def unavailable(*_args: Any) -> int:
         raise OSError("no controlling terminal")
 
-    monkeypatch.setattr(persistent.os, "open", unavailable)
+    monkeypatch.setattr(terminal.os, "open", unavailable)
     with pytest.raises(SSHError) as raised:
-        persistent.open_terminal()
+        asyncio.run(persistent.confirm_linger())
     assert raised.value.code == "persistent_linger_consent_required"
 
 
@@ -1143,5 +1143,108 @@ def test_client_record_checks_the_listener_and_fixes_ssh_servers_at_once() -> No
                 controller._record(
                     moved | {"display": "wayland-3", "argv_sha256": "f" * 64}
                 )
+
+    asyncio.run(scenario())
+
+
+def _recorded(root: Path, application: str, xpra: str) -> dict[str, Any]:
+    key = agent.digest([application, xpra])
+    record = {
+        "schema": agent.SCHEMA,
+        "key": key,
+        "token": "b" * 32,
+        "application": [application],
+        "server": ["env", "XPRA_WAYLAND_GPU=auto", xpra, "seamless"],
+    }
+    agent.write_record(root, record)
+    return record
+
+
+def test_only_owned_sessions_on_the_replaced_xpra_are_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", "/home/user")
+    monkeypatch.setattr(agent, "runtime_directory", lambda: tmp_path)
+    request = {"xpra": "~/.local/bin/xpra"}
+    # An account that never ran a persistent session has no registry.
+    assert agent.stop_all(request) == {"stopped": []}
+
+    root = tmp_path / "elsewindow-persistent"
+    root.mkdir(mode=0o700)
+    editor = _recorded(root, "/usr/bin/editor", "~/.local/bin/xpra")
+    player = _recorded(root, "/usr/bin/player", "/home/user/.local/bin/xpra")
+    other = _recorded(root, "/usr/bin/other", "/opt/xpra/xpra")
+    ended = _recorded(root, "/usr/bin/ended", "~/.local/bin/xpra")
+    states = {
+        record["key"]: {"Description": agent.description(record)}
+        for record in (editor, player, other)
+    }
+    monkeypatch.setattr(agent, "unit_state", lambda key: states.get(key, {}))
+    commands: list[tuple[str, ...]] = []
+    status = 0
+
+    def run(*argv: str) -> subprocess.CompletedProcess[str]:
+        commands.append(argv)
+        return subprocess.CompletedProcess(argv, status, "", "")
+
+    monkeypatch.setattr(agent, "run", run)
+    assert set(agent.list_sessions(request)["running"]) == {"editor", "player"}
+    assert commands == []
+    # A session on another Xpra is no obstacle, whatever its unit looks like.
+    states[other["key"]] = {"Description": "someone else's service"}
+    assert set(agent.stop_all(request)["stopped"]) == {"editor", "player"}
+    assert commands[0][:3] == ("/usr/bin/systemctl", "--user", "stop")
+    assert set(commands[0][3:]) == {
+        agent.unit_name(record["key"]) for record in (editor, player)
+    }
+    assert ended["key"] not in str(commands)
+
+    status = 1
+    with pytest.raises(agent.AgentError) as raised:
+        agent.stop_all(request)
+    assert raised.value.code == "persistent_stop_failed"
+    # A unit that is not the recorded one is never touched.
+    states[editor["key"]] = {"Description": "someone else's service"}
+    commands.clear()
+    with pytest.raises(agent.AgentError, match="does not match"):
+        agent.stop_all(request)
+    assert commands == []
+
+
+def test_a_linked_directory_is_the_same_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real, link = tmp_path / "real", tmp_path / "link"
+    real.mkdir()
+    link.symlink_to(real)
+    assert agent.xpra_place(f"{link}/xpra") == agent.xpra_place(f"{real}/xpra")
+    # The file itself may be a link, which a replacement does not follow.
+    (real / "xpra").symlink_to(tmp_path / "elsewhere")
+    assert agent.xpra_place(f"{link}/xpra") == real / "xpra"
+
+
+def test_the_client_accepts_only_a_list_of_stopped_applications() -> None:
+    replies = iter(({"stopped": ["editor"]}, {"stopped": "editor"}, {"stopped": [1]}))
+
+    async def mux(command: str, _timeout: float) -> tuple[int, bytes, bytes]:
+        request = json.loads(base64.b64decode(shlex.split(command)[-1]))
+        assert request["xpra"] == "/opt/xpra/xpra"
+        return 0, json.dumps(next(replies)).encode(), b""
+
+    async def interactive(_command: str) -> None:
+        pytest.fail("stopping needs no terminal")
+
+    async def scenario() -> None:
+        sessions = persistent.PersistentSession(mux, interactive, 1)
+        assert await sessions.stop_all("/opt/xpra/xpra") == ("editor",)
+        for _reply in range(2):
+            with pytest.raises(SSHError, match="stopped sessions"):
+                await sessions.stop_all("/opt/xpra/xpra")
+        replies_running = {"running": ["editor"]}, {"running": ["\x1b"]}
+        nonlocal replies
+        replies = iter(replies_running)
+        assert await sessions.running("/opt/xpra/xpra") == ("editor",)
+        with pytest.raises(SSHError, match="running sessions"):
+            await sessions.running("/opt/xpra/xpra")
 
     asyncio.run(scenario())

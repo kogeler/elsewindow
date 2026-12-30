@@ -101,17 +101,35 @@ inert source with the other remote helpers.
    attach fails, the client removes its own secret on both hosts; the remote
    owner also drops a secret older than two minutes.
 
-Both hosts run the maintained fork's standalone Xpra from exactly
-`~/.local/bin/xpra`. Remote command templates carry that location unexpanded;
+## Xpra On Both Hosts
+
+Both hosts run one release of the maintained fork's standalone Xpra, by default
+from `~/.local/bin/xpra`. Remote command templates carry the location unexpanded;
 the remote helper resolves it in its own account just before it starts Xpra, so
 neither `PATH` nor another installed Xpra can change what runs. The Xpra client
 receives the same location for the SSH proxy command.
 
-`tools/install_xpra_release.py` is intentionally independent of the Python
-package and uses only the standard library. `tools/prepare_xpra_images.py`
-feeds a validated release build into the Ubuntu target and Debian client build
-contexts, verifies labels and the installed executable, and publishes immutable
+Three modules provide that release at the start of a session:
+
+- `xpra_host.py` acts on one host: it describes the system, the Xpra file and the
+  missing packages, and downloads, verifies and replaces the file. It imports only the
+  standard library and runs as a short process of its own on both hosts, on the
+  remote one as inert source over the owned mux.
+- `xpra_release.py` runs on the client alone. It resolves one canonical release
+  through the GitHub API and yields the exact address, size and digest of each file.
+- `provision.py` compares both hosts, asks for consent, and orders the steps: the question
+  about persistent sessions that an update would stop first, then packages, then both downloads, then the end of the persistent sessions that use the
+  remote file, and the replacement last.
+
+The version of a file is the build name in the manifest that the fork's launcher
+keeps at the end of the executable, so neither a start nor a request is needed.
+
+`tools/prepare_xpra_images.py` uses the same modules: it
+feeds a verified build into the Ubuntu target and Debian client build
+contexts, verifies the executable and its packages, and publishes immutable
 image IDs to a private atomic descriptor.
+
+## Dependencies And Launchers
 
 No application code is imported from another project tree. `pyproject.toml`
 declares the one exact runtime pin and the lower-bounded maintainer dependency
@@ -128,6 +146,8 @@ The repository launcher `bin/elsewindow` starts the standalone executable that
 `make standalone` built from the checkout. It compares the recorded source
 digest first and refuses a missing or stale build instead of running the
 sources.
+
+## Server Command And Desktop Helpers
 
 Production session startup, attach, and the live harness's auxiliary Xpra
 commands share the package's strict YAML assembler. Auxiliary command builders
@@ -146,7 +166,7 @@ and a transient permission store after Xpra supplies its display environment.
 These foreground processes share the owned remote process group or cgroup. Their
 absence or startup failure disables portal functionality with package guidance;
 the helper still starts the application and preserves its arguments and exit
-status. No desktop helper adopts another session's bus or installs packages.
+status. No desktop helper adopts another session's bus.
 The remote owner also supplies a private one-use application lock. Repeated or
 concurrent child-start requests launch neither a second application nor a second
 portal owner. This scope remains available without D-Bus and is removed with
