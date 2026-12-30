@@ -118,6 +118,8 @@ class Box:
                 "--systemd=false",
                 "--init",
                 f"--user={ACCOUNT_ID}",
+                # Podman would otherwise add an entry of its own for this number.
+                "--passwd=false",
                 "--pids-limit=2048",
                 "--memory=2g",
                 base_image(SYSTEMS[self.system], self.system),
