@@ -117,8 +117,8 @@ Three modules provide that release at the start of a session:
   remote one as inert source over the owned mux.
 - `xpra_release.py` runs on the client alone. It resolves one canonical release
   through the GitHub API and yields the exact address, size and digest of each file.
-- `provision.py` compares both hosts, asks for consent, and orders the steps: packages
-  first, then both downloads, then the end of the persistent sessions that use the
+- `provision.py` compares both hosts, asks for consent, and orders the steps: the question
+  about persistent sessions that an update would stop first, then packages, then both downloads, then the end of the persistent sessions that use the
   remote file, and the replacement last.
 
 The version of a file is the build name in the manifest that the fork's launcher

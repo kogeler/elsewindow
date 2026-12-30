@@ -204,12 +204,14 @@ source. The client accepts a release whose marker, tag, target commit and versio
 agree and whose tag points directly at that commit. It passes the exact address, size
 and SHA-256 digest of one file to each host, over the owned master to the remote
 one. A host downloads only over verified HTTPS from GitHub's own names, also after a
-redirect, and publishes nothing with another digest. The fork does not sign its
+redirect, and publishes nothing with another digest. An installed file is compared with
+the digests in its own manifest at every start, which finds damage, not a forgery. The fork does not sign its
 executables, so this trust ends at GitHub's release state. An unsupported system is
 refused before any request.
 
 The download is written with the account's own rights beside its destination and
-replaces it atomically once both hosts are ready. A file that is not the wanted
+replaces it atomically once both hosts are ready, and never after the client has
+stopped waiting for it. A file that is not the wanted
 release is replaced without a question, whatever it is; the directory options exist
 for accounts that keep something else there. A link is replaced, not followed.
 
@@ -221,11 +223,12 @@ the terminal itself, on the remote host through the owned master. Elsewindow add
 APT source and never removes a package.
 
 `GITHUB_TOKEN` is an optional environment input that raises the API request limit.
-The client sends it to `api.github.com` alone, never to the remote host.
+The client sends it to `api.github.com` alone, also after a redirect, and never to the remote host.
 
 Before the remote file changes, the account's persistent sessions that run from it
-are stopped through their verified user services. A service that does not match its
-record stops the update instead.
+are stopped through their verified user services, without `--xpra-upgrade` only after
+consent in the terminal. Such a service that does not match its record stops the update
+instead.
 
 Project container contexts and fixtures cross stdin/stdout only through the
 validated bounded tar helper. Bind mounts, named data volumes, and `podman cp`

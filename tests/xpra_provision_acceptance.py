@@ -17,6 +17,7 @@ import errno
 import os
 import pty
 import re
+import secrets
 import selectors
 import subprocess
 import sys
@@ -64,7 +65,9 @@ ELSEWINDOW: Final = f"{HOME}/elsewindow"
 XPRA: Final = f"{HOME}/.local/bin/xpra"
 BACKUP: Final = f"{HOME}/backup-xpra"
 RAN: Final = "/tmp/elsewindow-provision-ran"
-PROMPT: Final = b"with APT now? [y/N] "
+# Every question of Elsewindow, and sudo's own one on either distribution.
+PROMPT: Final = b"[y/N] "
+PASSWORD_PROMPT: Final = re.compile(rb"password[^\r\n]*: ?", re.IGNORECASE)
 COMMAND_TIMEOUT: Final = 1800
 MAX_OUTPUT: Final = 8 * 1024 * 1024
 CONFINEMENT: Final = (
@@ -150,9 +153,15 @@ def build_image(podman: str, system: str) -> str:
 
 
 def drive(
-    arguments: Sequence[str], answers: Sequence[bytes], *, until: bytes | None = None
+    arguments: Sequence[str],
+    answers: Sequence[bytes],
+    *,
+    password: str = "",
+    until: bytes | None = None,
 ) -> tuple[int, str]:
     """Run one command in a pseudoterminal and answer each prompt in order.
+
+    Sudo gets the password whenever it asks for one.
 
     With ``until``, interrupt the command like Ctrl-C once this text appears.
     """
@@ -162,7 +171,7 @@ def drive(
     )
     os.close(slave)
     output = bytearray()
-    searched = 0
+    searched = asked = 0
     remaining = list(answers)
     deadline = time.monotonic() + COMMAND_TIMEOUT
     try:
@@ -186,6 +195,9 @@ def drive(
                         searched = found + len(PROMPT)
                         require(bool(remaining), "an unexpected question was asked")
                         os.write(master, remaining.pop(0) + b"\n")
+                    while found_password := PASSWORD_PROMPT.search(output, asked):
+                        asked = found_password.end()
+                        os.write(master, password.encode() + b"\n")
                     if until is not None and until in output:
                         until = None
                         os.write(master, b"\x03")
@@ -211,6 +223,7 @@ class Hosts:
         self.resources = resources
         self.standalone = standalone
         self.names: dict[str, str] = {}
+        self.password = secrets.token_hex(16)
 
     def start(self, images: dict[str, str]) -> None:
         network = unique_name("elsewindow-e2e-net")
@@ -256,6 +269,14 @@ class Hosts:
         for system in self.names:
             wait_for_sshd(self.resources, self.names[system], 22)
             self.root(system, "loginctl", "enable-linger", ACCOUNT)
+            self.root(
+                system,
+                "sh",
+                "-c",
+                'umask 077; echo "$1" > /etc/elsewindow-password',
+                "host",
+                self.password,
+            )
             self.shell(system, "ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519")
             self.shell(
                 system,
@@ -348,16 +369,49 @@ class Hosts:
         return drive(
             [
                 *self.account(client, "--interactive", "--tty"),
-                ELSEWINDOW,
-                f"--host={server}",
-                f"--user={ACCOUNT}",
-                *options,
-                "--",
-                *application,
+                *self.command(server, *options, application=application),
             ],
             answers,
+            password=self.password,
             until=until,
         )
+
+    @staticmethod
+    def command(
+        server: str, *options: str, application: tuple[str, ...]
+    ) -> tuple[str, ...]:
+        target = (f"--host={server}", f"--user={ACCOUNT}")
+        return (ELSEWINDOW, *target, *options, "--", *application)
+
+    def run_without_terminal(
+        self, client: str, server: str, *options: str
+    ) -> tuple[int, str]:
+        completed = run_process(
+            [
+                *self.account(client),
+                *self.command(server, *options, application=("true",)),
+            ],
+            capture_output=True,
+        )
+        return completed.returncode, completed.stderr.decode(errors="replace")
+
+    def persistent(
+        self, client: str, server: str, marker: str, *options: str, **changes: object
+    ) -> tuple[str, str]:
+        """Attach to one persistent session, leave it, and return its process."""
+        _status, output = self.run(
+            client,
+            server,
+            "--persistent",
+            "--log-level=info",
+            *options,
+            application=("/bin/sh", "-c", f"echo $$ > {marker}; exec sleep 3600"),
+            until=b"Xpra client attached",
+            **changes,  # type: ignore[arg-type]
+        )
+        pid = self.shell(server, f"cat {marker}").decode().strip()
+        self.shell(server, 'kill -0 "$1"', pid)
+        return pid, output
 
     def session(
         self, client: str, server: str, *options: str, **changes: object
@@ -390,7 +444,10 @@ class Hosts:
 
 
 def accept(
-    hosts: Hosts, pinned: xpra_release.ForkRelease, newest: xpra_release.ForkRelease
+    hosts: Hosts,
+    pinned: xpra_release.ForkRelease,
+    newest: xpra_release.ForkRelease,
+    older: xpra_release.ForkRelease | None,
 ) -> None:
     debian, ubuntu = hosts.names
     architecture = standalone_architecture()
@@ -398,6 +455,25 @@ def accept(
         system: pinned.executable(system, architecture).sha256 for system in hosts.names
     }
     upgrade = f"--xpra-upgrade={pinned.version}"
+
+    say("a system without a build is refused")
+    hosts.root(ubuntu, "sh", "-c", "mv /etc/os-release /etc/os-release.kept")
+    hosts.root(
+        ubuntu, "sh", "-c", "printf 'ID=debian\\nVERSION_ID=12\\n' > /etc/os-release"
+    )
+    status, output = hosts.run(debian, ubuntu, upgrade)
+    hosts.root(ubuntu, "mv", "/etc/os-release.kept", "/etc/os-release")
+    require(
+        status == 1 and "xpra_unsupported_system" in output,
+        f"the unsupported system was not refused:\n{output[-4096:]}",
+    )
+
+    say("without a terminal nothing is installed")
+    status, output = hosts.run_without_terminal(debian, ubuntu, upgrade)
+    require(
+        status == 1 and "needs an answer from a terminal" in output,
+        f"the start without a terminal was not refused:\n{output[-4096:]}",
+    )
 
     say("declining the packages changes nothing")
     before = {system: hosts.packages(system) for system in hosts.names}
@@ -422,8 +498,28 @@ def accept(
     for system in hosts.names:
         hosts.shell(system, f"test ! -e {XPRA}")
 
-    say("both hosts get the pinned release, each by its own download")
-    hosts.session(debian, ubuntu, upgrade, answers=(b"y", b"y"))
+    say("an interrupted download replaces nothing and leaves no part behind")
+    hosts.run(debian, ubuntu, upgrade, answers=(b"y", b"y"), until=b"; downloading ")
+    for system in hosts.names:
+        # A preparation that was complete already may stay for the next start.
+        hosts.shell(
+            system,
+            f"test ! -e {XPRA}; cd {HOME}/.local/bin 2>/dev/null || exit 0; "
+            'for try in $(seq 60); do test -e "$1" || exit 0; '
+            'echo "$2  $1" | sha256sum --check --status && exit 0; sleep 1; done; '
+            "exit 1",
+            xpra_host.STAGED_NAME,
+            expected[system],
+        )
+
+    say("two starts at once provide the pinned release, each host by its own download")
+    hosts.shell(ubuntu, f"rm -f {RAN}")
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        starts = [executor.submit(hosts.run, debian, ubuntu, upgrade) for _ in range(2)]
+        for start in starts:
+            status, output = start.result()
+            require(status == 0, f"a parallel start failed:\n{output[-6000:]}")
+    hosts.shell(ubuntu, f'test "$(wc -l < {RAN})" = 2')
     for system in hosts.names:
         require(hosts.digest(system) == expected[system], f"{system} has another Xpra")
         hosts.shell(system, f"cp {XPRA} {BACKUP}")
@@ -444,16 +540,7 @@ def accept(
 
     say("a damaged server build is replaced and its persistent session stops")
     marker = "/tmp/elsewindow-provision-persistent"
-    status, output = hosts.run(
-        ubuntu,
-        debian,
-        "--persistent",
-        "--log-level=info",
-        application=("/bin/sh", "-c", f"echo $$ > {marker}; exec sleep 3600"),
-        until=b"Xpra client attached",
-    )
-    pid = hosts.shell(debian, f"cat {marker}").decode().strip()
-    hosts.shell(debian, 'kill -0 "$1"', pid)
+    pid, _output = hosts.persistent(ubuntu, debian, marker)
     hosts.shell(debian, f"echo damage > {XPRA}")
     hosts.seed(debian)
     # An installation offers the client its optional packages too.
@@ -465,6 +552,38 @@ def accept(
     hosts.shell(debian, '! kill -0 "$1" 2>/dev/null', pid)
     require(hosts.digest(debian) == expected[debian], "the damaged build remained")
     require(hosts.identity(ubuntu) == identities[ubuntu], "the good build was replaced")
+
+    if older is None:
+        say("the fork keeps no older release; different releases stay untested")
+    else:
+        say("a persistent session on an older release ends only with consent")
+        old = ("--server-xpra-dir=~/older/bin",)
+        hosts.session(
+            ubuntu,
+            debian,
+            f"--xpra-upgrade={older.version}",
+            "--client-xpra-dir=~/older/bin",
+            *old,
+        )
+        marker = "/tmp/elsewindow-provision-older"
+        pid, _output = hosts.persistent(
+            ubuntu, debian, marker, *old, "--client-xpra-dir=~/older/bin"
+        )
+        again, output = hosts.persistent(ubuntu, debian, marker, *old, answers=(b"n",))
+        require(
+            again == pid and "not guaranteed to work" in output,
+            f"the older session was not resumed:\n{output[-4096:]}",
+        )
+        old_file = f"{HOME}/older/bin/xpra"
+        old_digest = older.executable(debian, architecture).sha256
+        require(hosts.digest(debian, old_file) == old_digest, "it was replaced")
+        hosts.session(ubuntu, debian, *old, answers=(b"y",))
+        hosts.shell(debian, '! kill -0 "$1" 2>/dev/null', pid)
+        require(
+            hosts.digest(debian, old_file)
+            == newest.executable(debian, architecture).sha256,
+            "the older release was not updated",
+        )
 
     say("a client without Xpra brings the newest release to both hosts")
     hosts.shell(ubuntu, f"rm {XPRA}")
@@ -509,6 +628,18 @@ def main() -> int:
         api = xpra_release.GitHubApi(token=os.environ.get("GITHUB_TOKEN") or None)
         pinned = xpra_release.resolve_release(api, pinned_release_name())
         newest = xpra_release.resolve_release(api)
+        previous = [
+            item
+            for item in api.releases()
+            if xpra_release.is_standalone(item)
+            and xpra_release.release_order(item)[0]
+            < xpra_release.release_order({"tag_name": pinned.tag})[0]
+        ]
+        older = (
+            xpra_release.parse_release(max(previous, key=xpra_release.release_order))
+            if previous
+            else None
+        )
         say("building the two bare hosts")
         with ThreadPoolExecutor(max_workers=len(SYSTEMS)) as executor:
             images = dict(
@@ -523,7 +654,7 @@ def main() -> int:
         hosts = Hosts(resources, arguments.standalone)
         hosts.start(images)
         try:
-            accept(hosts, pinned, newest)
+            accept(hosts, pinned, newest, older)
         except Exception:
             for system, name in hosts.names.items():
                 journal = run_process(

@@ -22,6 +22,16 @@ def test_each_question_gets_its_own_answer() -> None:
     assert "first y\n" in output and "second n\n" in output
 
 
+def test_sudo_gets_the_password_besides_the_answers() -> None:
+    ask_sudo = "secret = input('[sudo] password for box: ')"
+    status, output = acceptance.drive(
+        _script(ASK, ask_sudo, "print(answer, secret == 'pass')"),
+        (b"y",),
+        password="pass",
+    )
+    assert status == 0 and "y True\n" in output
+
+
 def test_unexpected_and_missing_questions_fail() -> None:
     with pytest.raises(acceptance.LiveFailure, match="unexpected question"):
         acceptance.drive(_script(ASK), ())

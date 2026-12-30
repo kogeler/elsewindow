@@ -285,6 +285,7 @@ Providing [Xpra on both hosts](cli.md#xpra-on-both-hosts) adds:
 | `xpra_unsupported_system` | A host has no usable Xpra, and the fork has no build for its system. |
 | `xpra_release_unavailable` | GitHub cannot be reached, or the release does not exist or is not canonical. |
 | `xpra_setup_failed` | A host could not download, verify, or replace its Xpra; the message names the host and the reason. |
+| `xpra_update_declined` | The remote Xpra is not usable, and it was not replaced because that stops persistent sessions. |
 | `persistent_stop_failed` | A persistent session on the Xpra to replace could not be stopped; nothing was replaced. |
 
 The [QUIC transport](cli.md#quic-listener) adds:

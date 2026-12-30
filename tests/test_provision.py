@@ -115,6 +115,7 @@ class Pair:
         self.requests = 0
         self.answer: bool | None = True
         self.stopped_at: list[str | None] = []
+        self.running: tuple[str, ...] = ()
         self.offline = False
 
         def api(**_options: Any) -> Api:
@@ -134,6 +135,9 @@ class Pair:
         monkeypatch.setattr(provision.xpra_release, "GitHubApi", api)
         monkeypatch.setattr(provision, "confirm", confirm)
 
+    async def sessions(self) -> tuple[str, ...]:
+        return self.running
+
     async def stop(self) -> None:
         self.stopped_at.append(self.server.version)
 
@@ -145,6 +149,7 @@ class Pair:
                 upgrade=upgrade,
                 say=self.said.append,
                 warn=self.warned.append,
+                running_sessions=self.sessions,
                 stop_sessions=self.stop,
             ).run()
         )
@@ -230,6 +235,60 @@ def test_a_build_for_another_system_or_another_program_is_replaced(
     assert provision.usable_build(state | {"build": build}) is None
 
 
+def test_running_sessions_end_only_with_consent(pair: MakePair) -> None:
+    hosts = pair(PINNED, OLD)
+    hosts.running = ("editor", "player")
+    hosts.run()
+    (question,) = hosts.questions
+    for part in (f"local: {PINNED}", f"remote: {OLD}", NEWEST, "editor, player"):
+        assert part in question
+    assert hosts.versions == (NEWEST, NEWEST) and hosts.stopped_at == [OLD]
+    assert hosts.requests == 1
+
+
+@pytest.mark.parametrize("answer", (False, None))
+def test_without_consent_the_session_tries_the_different_releases(
+    answer: bool | None, pair: MakePair
+) -> None:
+    hosts = pair(PINNED, OLD)
+    hosts.running, hosts.answer = ("editor",), answer
+    hosts.client.optional = ["libyuv0"]
+    hosts.run()
+    assert hosts.versions == (PINNED, OLD) and hosts.stopped_at == []
+    # Nothing is installed, so optional packages are no question either.
+    assert len(hosts.questions) == 1 and "not guaranteed" in hosts.warned[0]
+    assert set(hosts.client.actions + hosts.server.actions) == {"state"}
+
+    # A client without any Xpra still needs one; the remote host stays as it is.
+    hosts = pair(None, OLD)
+    hosts.running, hosts.answer = ("editor",), answer
+    hosts.run()
+    assert hosts.versions == (NEWEST, OLD) and hosts.stopped_at == []
+    assert "installed on the local host" in hosts.said[-1]
+
+    # There is nothing to connect to without a usable remote one.
+    hosts = pair(PINNED, None)
+    hosts.running, hosts.answer = ("editor",), answer
+    with pytest.raises(SSHError, match="--xpra-upgrade") as raised:
+        hosts.run()
+    assert raised.value.code == "xpra_update_declined"
+    assert hosts.versions == (PINNED, None) and hosts.stopped_at == []
+
+
+def test_no_question_when_no_session_would_end(pair: MakePair) -> None:
+    # Only the client is behind.
+    hosts = pair(OLD, NEWEST)
+    hosts.running = ("editor",)
+    hosts.run()
+    assert hosts.versions == (NEWEST, NEWEST)
+    # An explicit upgrade is the consent.
+    other = pair(OLD, OLD)
+    other.running = ("editor",)
+    other.run("latest")
+    assert other.versions == (NEWEST, NEWEST) and other.stopped_at == [OLD]
+    assert hosts.questions == other.questions == []
+
+
 @pytest.mark.parametrize("side", ("client", "server"))
 def test_a_failed_download_changes_no_host(side: str, pair: MakePair) -> None:
     hosts = pair(OLD, PINNED)
@@ -256,7 +315,9 @@ def test_an_unsupported_system_runs_equal_builds_but_gets_none(pair: MakePair) -
     hosts.client.system = None
     hosts.run()
     hosts.server.version = None
-    with pytest.raises(SSHError, match="local host has no usable Xpra") as raised:
+    with pytest.raises(
+        SSHError, match="cannot install Xpra on the local host"
+    ) as raised:
         hosts.run()
     assert raised.value.code == "xpra_unsupported_system"
     assert hosts.requests == 0
@@ -270,7 +331,12 @@ def test_missing_packages_are_installed_with_consent(pair: MakePair) -> None:
     hosts.server.missing = ["libgles2", "--unknown"]
     hosts.server.optional = ["libyuv0"]
     hosts.run()
-    assert "libgles2 libyuv0" in hosts.questions[0]
+    # What the session cannot do without is told apart from what it can.
+    assert "system packages: libgles2;" in hosts.questions[0]
+    assert (
+        "features need more packages on the remote host: libyuv0"
+        in (hosts.questions[0])
+    )
     install = hosts.server.commands[1]
     # Only names of our own list ever reach a command.
     assert install[0] == xpra_host.SUDO and install[-2:] == ("libgles2", "libyuv0")

@@ -167,11 +167,13 @@ amd64 and arm64, and the two hosts may differ in both.
 
 `VERSION` is a release of the fork such as `8.0-r44374-7`, or its exact tag. Put the
 option before the `--` that starts the application. The alias
-`ELSEWINDOW_XPRA_UPGRADE` takes `latest` or a version; exporting `latest` asks
+`ELSEWINDOW_XPRA_UPGRADE` takes `latest`, `off` or a version, and
+`--xpra-upgrade=off` overrides an exported one; exporting `latest` asks
 GitHub at every start and updates both hosts whenever the fork publishes a release.
-The fork keeps only its newest releases, so an old version may not exist any more.
+The newest release is the one with the highest version. The fork keeps only its newest releases, so an old version may not exist any more.
 
-Elsewindow reads the release from the file itself, without starting it. Files for
+Elsewindow reads the release from the file itself, without starting it, and compares
+its parts with the digests that the file carries. Files for
 equal systems must also have equal SHA-256 digests. A damaged file, a build for
 another system, and any other program in this place count as a missing Xpra **and are
 replaced**.
@@ -184,9 +186,20 @@ network is repeated up to three times. If the anonymous request limit of the Git
 API is used up, set `GITHUB_TOKEN`: the client sends it to `api.github.com` only.
 
 Replacing the remote file **stops the account's running
-[persistent sessions](#persistent) that use it, together with their applications**,
-and names them. Save your work before you use `--xpra-upgrade`, or before you delete
-the client's Xpra. Ordinary sessions of other clients keep running on the old release.
+[persistent sessions](#persistent) that use it, together with their applications**.
+What happens then depends on how the replacement came about:
+
+- With `--xpra-upgrade` it is your request: the sessions are stopped and named. Save
+  your work first.
+- Without it, when the releases differ or one is missing, Elsewindow names the
+  sessions and asks in the terminal whether to update both hosts. After `y` or `yes` it
+  does. After another answer, or without a terminal, the remote Xpra and its sessions
+  stay, and Elsewindow tries to connect with different releases, which is **not
+  guaranteed to work**. A client without a usable Xpra gets the newest release then. A
+  remote host without one ends the start with `xpra_update_declined`.
+- When no persistent session uses the file, both hosts are updated without a question.
+
+Ordinary sessions of other clients keep running on the old release.
 
 ### Directories
 

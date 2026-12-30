@@ -1121,6 +1121,7 @@ async def test_xpra_is_provided_with_the_session_policy(
             server_xpra_directory="/opt/remote",
             xpra_upgrade="latest",
             persistent=True,
+            log_level="info",
         )
     )
     stopped: list[str] = []
@@ -1128,6 +1129,10 @@ async def test_xpra_is_provided_with_the_session_policy(
     class Sessions:
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
             pass
+
+        async def running(self, xpra: str) -> tuple[str, ...]:
+            assert xpra == "/opt/remote/xpra"
+            return ("editor",)
 
         async def stop_all(self, xpra: str) -> tuple[str, ...]:
             stopped.append(xpra)
@@ -1141,6 +1146,7 @@ async def test_xpra_is_provided_with_the_session_policy(
 
         async def run(self) -> None:
             self.options["say"]("installing")
+            assert await self.options["running_sessions"]() == ("editor",)
             await self.options["stop_sessions"]()
 
     monkeypatch.setattr(session_module, "PersistentSession", Sessions)
@@ -1150,3 +1156,6 @@ async def test_xpra_is_provided_with_the_session_policy(
     # A persistent session holds its records back, but not these messages.
     output = capsys.readouterr().err
     assert "elsewindow: installing" in output and "editor" in output
+    # The records follow later, but the terminal does not repeat them.
+    session.journal.flush()
+    assert "installing" not in capsys.readouterr().err

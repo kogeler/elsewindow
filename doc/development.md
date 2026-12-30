@@ -88,9 +88,12 @@ It starts one bare Debian 13 and one bare Ubuntu 26.04 host in a network of thei
 with an SSH server and `sudo` but without the libraries of Xpra. The built standalone
 Elsewindow then runs in a pseudoterminal, each host once as the client and
 once as the server, and uses the real `sudo`, APT, SSH and downloads of the
-[pinned Xpra test release](#pinned-xpra-test-release). The cases cover a declined
-installation, a server without `sudo`, the complete installation, equal releases that
-stay untouched, a damaged file whose replacement stops a persistent session, a client
+[pinned Xpra test release](#pinned-xpra-test-release); `sudo` asks for a password on
+either host. The cases cover an unsupported system, a start without a terminal, a declined
+installation, a server without `sudo`, an interrupted download, the complete installation
+by two starts at once, equal releases that stay untouched, a damaged file whose
+replacement stops a persistent session, a session on an older release that is kept
+without consent and updated with it, a client
 without Xpra that brings the newest release to both hosts, and other directories. A
 program in the place of an old system package proves that `PATH` is not used. The test
 never changes the machine it runs on. Later cases reuse the first downloads.

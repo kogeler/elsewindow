@@ -273,7 +273,7 @@ def build_parser() -> argparse.ArgumentParser:
         const=LATEST,
         type=_checked(parse_upgrade, "Xpra release"),
         metavar="VERSION",
-        help="put this Xpra release on both hosts; without a version, the newest one",
+        help="put this Xpra release on both hosts; without a version, the newest one; off overrides the environment",
     )
     parser.add_argument(
         "--persistent",

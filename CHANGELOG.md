@@ -18,7 +18,8 @@ All notable changes to Elsewindow are documented here.
   are ready.
 - Add `--xpra-upgrade` to put the newest release on both hosts, or a certain one with
   `--xpra-upgrade=VERSION`. Replacing the remote Xpra stops the account's persistent
-  sessions that use it, with their applications.
+  sessions that use it, with their applications. Without this option Elsewindow asks
+  before it stops them, and otherwise tries to connect with different releases.
 - Add `--client-xpra-dir` and `--server-xpra-dir` for another directory than
   `~/.local/bin`.
 - Offer to install missing system packages of either host with APT and `sudo`. Without

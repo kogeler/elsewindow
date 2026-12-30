@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import fcntl
 import hashlib
@@ -16,6 +17,7 @@ import ssl
 import subprocess
 import sys
 import urllib.error
+import urllib.request
 from email.message import Message
 from pathlib import Path
 from typing import Any, Self
@@ -101,6 +103,41 @@ def test_a_build_is_identified_by_its_own_bytes(tmp_path: Path) -> None:
         "architecture": "arm64",
         "sha256": hashlib.sha256(content).hexdigest(),
     }
+
+
+def test_a_build_with_damaged_parts_is_no_build(tmp_path: Path) -> None:
+    path = tmp_path / "xpra"
+    launcher, payload = b"launcher", b"payload" * 100
+    scie = {
+        "jump": {
+            "size": len(launcher),
+            "hash": hashlib.sha256(launcher).hexdigest(),
+        },
+        "lift": {
+            "name": "xpra-8.0-r1-1-debian-13-amd64",
+            "files": [
+                {"name": "inner", "hash": "0" * 64},
+                {
+                    "name": "payload",
+                    "size": len(payload),
+                    "hash": hashlib.sha256(payload).hexdigest(),
+                },
+            ],
+        },
+    }
+    manifest = json.dumps({"scie": scie}, separators=(",", ":")).encode()
+    path.write_bytes(launcher + payload + manifest)
+    path.chmod(0o700)
+    build = xpra_host.read_build(path)
+    assert build is not None and build["version"] == "8.0-r1-1"
+    for damaged in (launcher + b"P" + payload[1:], b"L" + launcher[1:] + payload):
+        path.write_bytes(damaged + manifest)
+        assert xpra_host.read_build(path) is None
+
+
+def test_an_old_python_can_compile_the_source() -> None:
+    source = Path(xpra_host.__file__).read_text(encoding="utf-8")
+    ast.parse(source, feature_version=(3, 8))
 
 
 def test_other_files_are_no_build(tmp_path: Path) -> None:
@@ -285,11 +322,15 @@ def test_addresses_never_leave_https_and_the_known_hosts(tmp_path: Path) -> None
             xpra_host.safe_url(url, xpra_host.DOWNLOAD_HOSTS)
     with pytest.raises(xpra_host.HostError, match="allowed HTTPS hosts"):
         fetch(Opener(b"build", url="https://example.invalid/x"), tmp_path / "xpra")
-    handler = xpra_host._RestrictedRedirect()
-    with pytest.raises(xpra_host.HostError):
-        handler.redirect_request(  # type: ignore[call-arg]
-            None, None, 302, "", None, "https://example.invalid/x"
-        )
+    handler = xpra_host._RestrictedRedirect(frozenset({"api.github.com"}))
+    # A download host is no place for the token of an API request.
+    for url in ("https://example.invalid/x", "https://github.com/x"):
+        with pytest.raises(xpra_host.HostError):
+            handler.redirect_request(None, None, 302, "", None, url)  # type: ignore[arg-type]
+    request = urllib.request.Request("https://api.github.com/repos/a/b")
+    moved = "https://api.github.com/repositories/1"
+    followed = handler.redirect_request(request, None, 301, "", Message(), moved)  # type: ignore[arg-type]
+    assert followed is not None and followed.full_url == moved
 
 
 # Replacement -------------------------------------------------------------------
@@ -372,6 +413,29 @@ def test_only_one_elsewindow_changes_a_directory_at_a_time(
             xpra_host.stage(str(tmp_path), asset(b"build"))
     finally:
         os.close(holder)
+
+
+def test_nothing_is_replaced_for_a_client_that_gave_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content = write_build(tmp_path / xpra_host.STAGED_NAME)
+    sha256 = asset(content)["sha256"]
+
+    def gone() -> None:
+        raise xpra_host.HostError("ended")
+
+    with pytest.raises(xpra_host.HostError, match="ended"):
+        xpra_host.commit(str(tmp_path), sha256, check_caller=gone)
+    monkeypatch.setattr(xpra_host, "COMMIT_LOCK_SECONDS", 0.0)
+    holder = os.open(tmp_path, os.O_RDONLY)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        for action in (xpra_host.commit, xpra_host.discard):
+            with pytest.raises(xpra_host.HostError, match="another Elsewindow"):
+                action(str(tmp_path), sha256)
+    finally:
+        os.close(holder)
+    assert not (tmp_path / "xpra").exists()
 
 
 def test_a_download_ends_when_nobody_waits_for_it(tmp_path: Path) -> None:

@@ -24,7 +24,7 @@ from .journal import (
     xpra_directory,
     xpra_path,
 )
-from .xpra_release import LATEST, release_version
+from .xpra_release import LATEST, OFF, release_version
 
 DEFAULT_CONNECT_TIMEOUT = 120.0
 DEFAULT_READY_TIMEOUT = 45.0
@@ -55,8 +55,8 @@ def _bounded_float(name: str, value: float, minimum: float = MIN_TIMEOUT) -> flo
 
 
 def parse_upgrade(value: str) -> str:
-    """Accept the newest release or the version of one release."""
-    return value if value == LATEST else release_version(value)
+    """Accept the newest release, the version of one release, or no upgrade."""
+    return value if value in {LATEST, OFF} else release_version(value)
 
 
 def _application_environment(entries: list[str] | None) -> tuple[tuple[str, str], ...]:
@@ -197,7 +197,9 @@ class XpraConfig:
             client_xpra = xpra_directory(args.client_xpra_dir)
             server_xpra = xpra_directory(args.server_xpra_dir)
             xpra_upgrade = (
-                None if args.xpra_upgrade is None else parse_upgrade(args.xpra_upgrade)
+                None
+                if args.xpra_upgrade in {None, OFF}
+                else parse_upgrade(args.xpra_upgrade)
             )
             local_executable = xpra_path(f"{client_xpra}/{XPRA_NAME}")
         except (ValueError, OSError) as error:

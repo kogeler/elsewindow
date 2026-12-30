@@ -167,7 +167,9 @@ alone.
   build, and no file is replaced before both hosts are ready. Launchers never build
   anything, and Elsewindow never updates itself.
 - Before the remote Xpra is replaced, stop exactly the account's verified persistent
-  services that run from it, and name their applications.
+  services that run from it, and name their applications. Without `--xpra-upgrade` ask
+  first; without consent leave the remote Xpra alone, warn, and try to connect with
+  different releases.
 - Run Xpra only as the fork's standalone executable, `xpra` in `~/.local/bin` or in
   the directory of `--client-xpra-dir` and `--server-xpra-dir`. Never search `PATH`
   for it, fall back to, change or remove a system Xpra, or build a Python environment for

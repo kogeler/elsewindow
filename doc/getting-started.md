@@ -39,7 +39,8 @@ release, other directories, and what happens to running sessions.
 Generic upstream packages are not a supported substitute. See [why the
 maintained fork is required](xpra.md#why-the-maintained-xpra-fork-is-required).
 Packages of an earlier Xpra may stay installed: Elsewindow neither uses nor
-changes them.
+changes them. The Python environment of Elsewindow releases before 0.4.0 in
+`~/.local/share/elsewindow/` is no longer used and can be deleted.
 
 The first start of each release unpacks about 270 MB into `~/.cache/xpra/`. A
 running session keeps its version; a later start removes one that nobody has

@@ -13,6 +13,8 @@ COPY containers/live-target/sshd.conf /etc/ssh/sshd_config.d/99-elsewindow-e2e.c
 COPY --chmod=0755 containers/live-target/entrypoint.sh /usr/local/sbin/elsewindow-e2e-entrypoint
 COPY containers/live-target/sshd.service /etc/systemd/system/elsewindow-sshd.service
 
+# Sudo asks for the password that the test writes for the account. PAM's own helper
+# cannot verify one in a rootless container, so a script compares it.
 # Xvfb is only the display of the client; it replaces the operator's desktop.
 RUN chmod 0644 /etc/ssh/sshd_config.d/99-elsewindow-e2e.conf \
     && systemctl enable elsewindow-sshd.service \
@@ -21,9 +23,16 @@ RUN chmod 0644 /etc/ssh/sshd_config.d/99-elsewindow-e2e.conf \
     && apt-get update \
     && apt-get install --yes --no-install-recommends openssh-client python3 xvfb \
     && rm -rf /var/lib/apt/lists/* \
-    && printf '%s\n' 'xpra-test ALL=(ALL:ALL) NOPASSWD: ALL' \
+    && printf '%s\n' 'xpra-test ALL=(ALL:ALL) ALL' \
         > /etc/sudoers.d/xpra-test \
     && chmod 0440 /etc/sudoers.d/xpra-test \
+    && printf '%s\n' '#!/bin/sh' \
+        'test "$(tr -d "\000")" = "$(cat /etc/elsewindow-password)"' \
+        > /usr/local/sbin/check-password \
+    && chmod 0755 /usr/local/sbin/check-password \
+    && sed -i 's|^@include common-auth$|auth required pam_exec.so quiet seteuid expose_authtok /usr/local/sbin/check-password|' \
+        /etc/pam.d/sudo \
+    && grep -F check-password /etc/pam.d/sudo \
     && printf '%s\n' 'APT::Sandbox::User "root";' \
         > /etc/apt/apt.conf.d/99-rootless-container-sandbox
 

@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from elsewindow import xpra_host
 from elsewindow import xpra_release as releases
 
 VERSION = "8.0-r1-1"
@@ -94,6 +95,17 @@ def test_the_newest_release_or_the_named_one_is_selected() -> None:
         releases.resolve_release(api, "8.0-r1-9")
     with pytest.raises(releases.ReleaseError, match="no standalone release;"):
         releases.resolve_release(Api())
+
+
+def test_the_version_decides_and_not_the_date() -> None:
+    api = Api(
+        release_value("8.0-r44374-10", "2026-08-01T00:00:00Z"),
+        release_value("8.0-r44374-9", "2026-08-02T00:00:00Z"),
+        release_value("7.12-r50000-1", "2026-08-03T00:00:00Z"),
+        release_value("8.0-r44374-11", "2026-08-04T00:00:00Z")
+        | {"tag_name": "standalone-next"},
+    )
+    assert releases.resolve_release(api).version == "8.0-r44374-10"
 
 
 def test_other_releases_never_hide_the_selected_one() -> None:
@@ -191,6 +203,16 @@ def test_the_token_goes_only_to_the_api() -> None:
     with pytest.raises(releases.ReleaseError, match="allowed HTTPS hosts"):
         api.get_json("https://github.com/x")
     assert len(opener.requests) == 1
+
+
+def test_a_refused_redirect_is_a_release_error() -> None:
+    class Redirecting:
+        def open(self, _request: object, *, timeout: float) -> None:
+            xpra_host.safe_url("https://github.com/x", releases.API_HOSTS)
+
+    api = releases.GitHubApi(opener=Redirecting())  # type: ignore[arg-type]
+    with pytest.raises(releases.ReleaseError, match="allowed HTTPS hosts"):
+        api.releases()
 
 
 @pytest.mark.parametrize(

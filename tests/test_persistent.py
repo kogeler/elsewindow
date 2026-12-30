@@ -1188,6 +1188,10 @@ def test_only_owned_sessions_on_the_replaced_xpra_are_stopped(
         return subprocess.CompletedProcess(argv, status, "", "")
 
     monkeypatch.setattr(agent, "run", run)
+    assert set(agent.list_sessions(request)["running"]) == {"editor", "player"}
+    assert commands == []
+    # A session on another Xpra is no obstacle, whatever its unit looks like.
+    states[other["key"]] = {"Description": "someone else's service"}
     assert set(agent.stop_all(request)["stopped"]) == {"editor", "player"}
     assert commands[0][:3] == ("/usr/bin/systemctl", "--user", "stop")
     assert set(commands[0][3:]) == {
@@ -1207,6 +1211,18 @@ def test_only_owned_sessions_on_the_replaced_xpra_are_stopped(
     assert commands == []
 
 
+def test_a_linked_directory_is_the_same_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real, link = tmp_path / "real", tmp_path / "link"
+    real.mkdir()
+    link.symlink_to(real)
+    assert agent.xpra_place(f"{link}/xpra") == agent.xpra_place(f"{real}/xpra")
+    # The file itself may be a link, which a replacement does not follow.
+    (real / "xpra").symlink_to(tmp_path / "elsewhere")
+    assert agent.xpra_place(f"{link}/xpra") == real / "xpra"
+
+
 def test_the_client_accepts_only_a_list_of_stopped_applications() -> None:
     replies = iter(({"stopped": ["editor"]}, {"stopped": "editor"}, {"stopped": [1]}))
 
@@ -1224,5 +1240,11 @@ def test_the_client_accepts_only_a_list_of_stopped_applications() -> None:
         for _reply in range(2):
             with pytest.raises(SSHError, match="stopped sessions"):
                 await sessions.stop_all("/opt/xpra/xpra")
+        replies_running = {"running": ["editor"]}, {"running": ["\x1b"]}
+        nonlocal replies
+        replies = iter(replies_running)
+        assert await sessions.running("/opt/xpra/xpra") == ("editor",)
+        with pytest.raises(SSHError, match="running sessions"):
+            await sessions.running("/opt/xpra/xpra")
 
     asyncio.run(scenario())

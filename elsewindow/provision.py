@@ -208,19 +208,29 @@ def _known_packages(host: Host, state: Mapping[str, Any], name: str) -> tuple[st
     )
 
 
-def _need(host: Host, missing: tuple[str, ...]) -> str:
+def _need(host: Host, missing: tuple[str, ...], optional: tuple[str, ...]) -> str:
+    """Name the packages of a host, and what is lost without each kind."""
+    needs = []
     if missing:
-        return f"Xpra cannot run on the {host.label} host without these system packages"
-    return f"some Elsewindow features need more packages on the {host.label} host"
+        needs.append(
+            f"Xpra cannot run on the {host.label} host without these system "
+            f"packages: {' '.join(missing)}"
+        )
+    if optional:
+        needs.append(
+            f"some Elsewindow features need more packages on the {host.label} host: "
+            f"{' '.join(optional)}"
+        )
+    return "; ".join(needs)
 
 
 def _refusal(
-    host: Host, names: tuple[str, ...], missing: tuple[str, ...], reason: str
+    host: Host, missing: tuple[str, ...], optional: tuple[str, ...], reason: str
 ) -> str:
     """Say why packages are not installed, with the command that installs them."""
     return (
-        f"{_need(host, missing)}; {reason}: apt-get install --no-install-recommends "
-        f"{' '.join(names)} (as root)"
+        f"{_need(host, missing, optional)}; {reason}: apt-get install "
+        f"--no-install-recommends {' '.join((*missing, *optional))} (as root)"
     )
 
 
@@ -267,13 +277,16 @@ class Provisioner:
         upgrade: str | None,
         say: Callable[[str], None],
         warn: Callable[[str], None],
+        running_sessions: Callable[[], Awaitable[tuple[str, ...]]],
         stop_sessions: Callable[[], Awaitable[None]],
     ) -> None:
         self.hosts = (local, remote)
         self.upgrade = upgrade
         self.say = say
         self.warn = warn
+        self.running_sessions = running_sessions
         self.stop_sessions = stop_sessions
+        self._release: xpra_release.ForkRelease | None = None
 
     async def run(self) -> None:
         states = [
@@ -290,21 +303,60 @@ class Provisioner:
                 if state.get("system") is None or state.get("architecture") is None:
                     raise SSHError(
                         "xpra_unsupported_system",
-                        f"the {host.label} host has no usable Xpra, and Elsewindow "
-                        f"provides it only for {SUPPORTED}",
+                        f"Elsewindow cannot install Xpra on the {host.label} host: it "
+                        f"supports only {SUPPORTED}",
                     )
         # Nor is a question about one host when the other one cannot be helped.
         for host, state in zip(self.hosts, states, strict=True):
             missing = _known_packages(host, state, "missing")
             if missing and state.get("privilege") == "none":
-                names = (*missing, *_known_packages(host, state, "optional"))
+                optional = _known_packages(host, state, "optional")
                 raise SSHError(
-                    "xpra_packages_missing", _refusal(host, names, missing, NO_SUDO)
+                    "xpra_packages_missing", _refusal(host, missing, optional, NO_SUDO)
                 )
+        # Before any other question: the answer decides what gets installed.
+        targets = [] if current else await self._targets(states)
         for host, state in zip(self.hosts, states, strict=True):
-            await self._provide_packages(host, state, installing=not current)
-        if not current:
-            await self._install(states)
+            await self._provide_packages(host, state, installing=host in targets)
+        if targets:
+            await self._install(states, targets)
+
+    async def _targets(self, states: list[Mapping[str, Any]]) -> list[Host]:
+        """Return the hosts to update; running sessions are not ended unasked."""
+        everything = list(self.hosts)
+        if self.upgrade is not None:
+            return everything
+        running = await self.running_sessions()
+        if not running:
+            return everything
+        assets = await self._assets(states)
+        local, remote = states
+        if (usable_build(remote) or {}).get("sha256") == assets[1].sha256:
+            return everything  # only the client changes
+        assert self._release is not None
+        versions = f"(local: {_describe(local)}; remote: {_describe(remote)})"
+        names = ", ".join(running)
+        if await confirm(
+            f"elsewindow: the Xpra releases of both hosts differ {versions}, and a "
+            "session between different releases is not guaranteed to work.\n"
+            f"The update of both to {self._release.version} stops the persistent "
+            f"sessions on the remote host, with their applications: {names}\n"
+            "Update now? Otherwise Elsewindow tries to connect as they are. [y/N] "
+        ):
+            return everything
+        if usable_build(remote) is None:
+            raise SSHError(
+                "xpra_update_declined",
+                "the remote host has no usable Xpra to connect to, and it was not "
+                f"replaced because that stops the persistent sessions: {names}; "
+                "answer y in a terminal, or pass --xpra-upgrade",
+            )
+        self.warn(
+            f"the Xpra releases of both hosts differ {versions}; the remote one stays "
+            f"because of the persistent sessions: {names}. This session is not "
+            "guaranteed to work; --xpra-upgrade updates both hosts."
+        )
+        return [] if usable_build(local) is not None else [self.hosts[0]]
 
     async def _provide_packages(
         self, host: Host, state: Mapping[str, Any], *, installing: bool
@@ -313,13 +365,12 @@ class Provisioner:
         optional = _known_packages(host, state, "optional")
         if not missing and not (optional and installing):
             return
-        names = (*missing, *optional)
         refusal = None
         if state.get("privilege") == "none":
             refusal = NO_SUDO
         else:
             answer = await confirm(
-                f"elsewindow: {_need(host, missing)}: {' '.join(names)}\n"
+                f"elsewindow: {_need(host, missing, optional)}\n"
                 f"Install them on the {host.label} host with APT now? [y/N] "
             )
             if answer is None:
@@ -331,7 +382,9 @@ class Provisioner:
                 refusal = "their installation was declined; to install them, run"
         if refusal is None:
             await host.run_in_terminal(
-                xpra_host.package_commands(names, root=state.get("privilege") == "root")
+                xpra_host.package_commands(
+                    (*missing, *optional), root=state.get("privilege") == "root"
+                )
             )
             # APT's own status says less than what is installed afterwards.
             after = await call(host, "state", STATE_TIMEOUT, role=host.role)
@@ -340,27 +393,38 @@ class Provisioner:
             if not missing and not optional:
                 self.say(f"installed the system packages of the {host.label} host")
                 return
-            names = (*missing, *optional)
             refusal = "APT did not install all of them; run"
-        message = _refusal(host, names, missing, refusal)
+        message = _refusal(host, missing, optional, refusal)
         if missing:
             raise SSHError("xpra_packages_missing", message)
         self.warn(f"{message}. The session continues without these features.")
 
-    async def _install(self, states: list[Mapping[str, Any]]) -> None:
-        local, remote = states
+    async def _assets(
+        self, states: list[Mapping[str, Any]]
+    ) -> list[xpra_release.ReleaseAsset]:
+        """Return the files of the wanted release, which is resolved only once."""
         try:
-            release = await _in_background(self._resolve)
-            assets = [
-                release.executable(state["system"], state["architecture"])
+            if self._release is None:
+                self._release = await _in_background(self._resolve)
+            return [
+                self._release.executable(state["system"], state["architecture"])
                 for state in states
             ]
         except xpra_release.ReleaseError as error:
             raise SSHError("xpra_release_unavailable", str(error)) from error
+
+    async def _install(
+        self, states: list[Mapping[str, Any]], targets: list[Host]
+    ) -> None:
+        local, remote = states
+        assets = await self._assets(states)
+        release = self._release
+        assert release is not None
         pending = [
             (host, asset)
             for host, state, asset in zip(self.hosts, states, assets, strict=True)
-            if (usable_build(state) or {}).get("sha256") != asset.sha256
+            if host in targets
+            and (usable_build(state) or {}).get("sha256") != asset.sha256
         ]
         if not pending:
             return
@@ -385,7 +449,10 @@ class Provisioner:
                 except SSHError:
                     pass  # the first failure says what happened
             raise
-        self.say(f"Xpra {release.version} is installed on both hosts")
+        self.say(
+            f"Xpra {release.version} is installed on the "
+            f"{' and the '.join(host.label for host in targets)} host"
+        )
 
     def _resolve(self) -> xpra_release.ForkRelease:
         api = xpra_release.GitHubApi(token=os.environ.get("GITHUB_TOKEN") or None)

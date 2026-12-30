@@ -30,11 +30,11 @@ import urllib.request
 import zlib
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
-from importlib.resources import files
 from pathlib import Path
 from typing import IO, Any, TypeVar
 
-# No newer syntax: an older system must still be able to say what it is.
+# Python 3.8 has to compile this source and run ``state``: an older system must
+# still be able to say what it is.
 Result = TypeVar("Result")
 EXECUTABLE_NAME = "xpra"
 STAGED_NAME = ".xpra.new"
@@ -65,6 +65,8 @@ HTTP_ATTEMPTS = 4
 HTTP_RETRY_SECONDS = 2.0
 TRANSIENT_STATUSES = frozenset({500, 502, 503, 504})
 LOCK_SECONDS = 1800.0
+# Less than the client waits for a replacement, which must never happen after it.
+COMMIT_LOCK_SECONDS = 30.0
 DPKG_QUERY = "/usr/bin/dpkg-query"
 APT_GET = "/usr/bin/apt-get"
 SUDO = "/usr/bin/sudo"
@@ -212,7 +214,34 @@ def expand(directory: str) -> Path:
 
 def file_sha256(path: Path) -> str:
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        return _stream_sha256(stream, None)
+
+
+def _stream_sha256(stream: IO[bytes], size: int | None) -> str:
+    """Digest the next bytes of a stream, or all that follow."""
+    digest = hashlib.sha256()
+    while size is None or size > 0:
+        block = stream.read(1024 * 1024 if size is None else min(size, 1024 * 1024))
+        if not block:
+            break
+        digest.update(block)
+        if size is not None:
+            size -= len(block)
+    return digest.hexdigest()
+
+
+def _intact(path: Path, scie: Mapping[str, Any]) -> bool:
+    """Compare the parts of a build with the digests in its own manifest."""
+    with path.open("rb") as stream:
+        for part in (scie.get("jump", {}), *scie["lift"].get("files", ())):
+            # A part without a size of its own lies inside another one.
+            if (
+                "size" in part
+                and "hash" in part
+                and _stream_sha256(stream, part["size"]) != part["hash"]
+            ):
+                return False
+    return True
 
 
 def read_build(path: Path) -> dict[str, str] | None:
@@ -224,12 +253,12 @@ def read_build(path: Path) -> dict[str, str] | None:
             size = stream.seek(0, os.SEEK_END)
             stream.seek(max(0, size - MANIFEST_BYTES))
             tail = stream.read()
-        name = json.loads(tail[tail.rindex(MANIFEST_START) :])["scie"]["lift"]["name"]
-        match = BUILD_NAME.fullmatch(name)
-        if match is None:
+        scie = json.loads(tail[tail.rindex(MANIFEST_START) :])["scie"]
+        match = BUILD_NAME.fullmatch(scie["lift"]["name"])
+        if match is None or not _intact(path, scie):
             return None
         return {**match.groupdict(), "sha256": file_sha256(path)}
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 
 
@@ -293,6 +322,9 @@ def safe_url(value: Any, hosts: frozenset[str]) -> str:
 
 
 class _RestrictedRedirect(urllib.request.HTTPRedirectHandler):
+    def __init__(self, hosts: frozenset[str]) -> None:
+        self.hosts = hosts
+
     def redirect_request(
         self,
         request: urllib.request.Request,
@@ -302,19 +334,21 @@ class _RestrictedRedirect(urllib.request.HTTPRedirectHandler):
         headers: http.client.HTTPMessage,
         new_url: str,
     ) -> urllib.request.Request | None:
-        safe_url(new_url, DOWNLOAD_HOSTS)
+        safe_url(new_url, self.hosts)
         return super().redirect_request(
             request, file_pointer, code, message, headers, new_url
         )
 
 
-def default_opener() -> urllib.request.OpenerDirector:
-    """Build the strict HTTPS opener used for public GitHub data."""
+def default_opener(
+    hosts: frozenset[str] = DOWNLOAD_HOSTS,
+) -> urllib.request.OpenerDirector:
+    """Build a strict HTTPS opener whose redirects stay on the named hosts."""
     context = ssl.create_default_context()
     if os.path.isfile(SYSTEM_CERTIFICATES):
         context.load_verify_locations(SYSTEM_CERTIFICATES)
     return urllib.request.build_opener(
-        urllib.request.HTTPSHandler(context=context), _RestrictedRedirect()
+        urllib.request.HTTPSHandler(context=context), _RestrictedRedirect(hosts)
     )
 
 
@@ -403,10 +437,8 @@ def _receive(
     )
     complete = False
     try:
-        with (
-            os.fdopen(descriptor, "wb") as output,
-            opener.open(request, timeout=HTTP_TIMEOUT) as response,
-        ):
+        output = os.fdopen(descriptor, "wb")
+        with output, opener.open(request, timeout=HTTP_TIMEOUT) as response:
             safe_url(response.geturl(), DOWNLOAD_HOSTS)
             digest = hashlib.sha256()
             received = 0
@@ -453,11 +485,13 @@ def caller_check() -> Callable[[], None]:
 
 
 @contextmanager
-def locked(directory: Path, check_caller: Callable[[], None]) -> Iterator[None]:
+def locked(
+    directory: Path, check_caller: Callable[[], None], seconds: float | None = None
+) -> Iterator[None]:
     """Let one Elsewindow at a time change this directory's Xpra."""
     descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        deadline = time.monotonic() + LOCK_SECONDS
+        deadline = time.monotonic() + (LOCK_SECONDS if seconds is None else seconds)
         while True:
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -471,6 +505,8 @@ def locked(directory: Path, check_caller: Callable[[], None]) -> Iterator[None]:
                 time.sleep(0.2)
             except OSError:
                 break  # a network file system without locks for directories
+        # The caller may have given up while this process waited.
+        check_caller()
         yield
     finally:
         os.close(descriptor)
@@ -511,16 +547,19 @@ def stage(
     return {"changed": True}
 
 
-def commit(directory: str, sha256: str) -> dict[str, bool]:
+def commit(
+    directory: str, sha256: str, *, check_caller: Callable[[], None] = _nobody_waits
+) -> dict[str, bool]:
     """Publish the staged build atomically; a running Xpra keeps its files."""
     root = expand(directory)
     destination, staged = root / EXECUTABLE_NAME, root / STAGED_NAME
-    with locked(root, _nobody_waits):
+    with locked(root, check_caller, COMMIT_LOCK_SECONDS):
         if is_current(destination, sha256):
             staged.unlink(missing_ok=True)
             return {"changed": False}
         if staged.is_symlink() or not is_current(staged, sha256):
             raise HostError("another Elsewindow replaced the prepared Xpra; retry")
+        check_caller()
         staged.replace(destination)
         descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
@@ -534,7 +573,7 @@ def discard(directory: str, sha256: str) -> dict[str, bool]:
     """Remove a prepared build that will not be used."""
     root = expand(directory)
     staged = root / STAGED_NAME
-    with suppress(FileNotFoundError), locked(root, _nobody_waits):
+    with suppress(FileNotFoundError), locked(root, _nobody_waits, COMMIT_LOCK_SECONDS):
         if is_current(staged, sha256):
             staged.unlink()
     return {"changed": False}
@@ -545,6 +584,8 @@ def discard(directory: str, sha256: str) -> dict[str, bool]:
 
 def command(action: str, request: Mapping[str, Any]) -> tuple[str, ...]:
     """Return the interpreter arguments that run one action on either host."""
+    from importlib.resources import files  # the remote Python may lack it
+
     source = files("elsewindow").joinpath("xpra_host.py").read_bytes()
     return (
         "-I",
@@ -563,7 +604,7 @@ def perform(action: str, request: Mapping[str, Any]) -> dict[str, Any]:
     if action == "stage":
         return stage(directory, request["asset"], check_caller=caller_check())
     if action == "commit":
-        return commit(directory, request["sha256"])
+        return commit(directory, request["sha256"], check_caller=caller_check())
     if action == "discard":
         return discard(directory, request["sha256"])
     raise ValueError("unknown action")

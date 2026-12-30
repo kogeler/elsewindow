@@ -170,15 +170,23 @@ class PersistentSession:
 
     async def stop_all(self, xpra: str) -> tuple[str, ...]:
         """Stop the account's sessions on one Xpra; return their applications."""
-        result = await self.call("stop-all", {"xpra": xpra})
-        stopped = result.get("stopped")
-        if not isinstance(stopped, list) or any(
-            not isinstance(name, str) or not name.isprintable() for name in stopped
+        return await self._applications("stop-all", "stopped", xpra)
+
+    async def running(self, xpra: str) -> tuple[str, ...]:
+        """Return the applications of the account's sessions on one Xpra."""
+        return await self._applications("list", "running", xpra)
+
+    async def _applications(
+        self, action: str, field: str, xpra: str
+    ) -> tuple[str, ...]:
+        names = (await self.call(action, {"xpra": xpra})).get(field)
+        if not isinstance(names, list) or any(
+            not isinstance(name, str) or not name.isprintable() for name in names
         ):
             raise SSHError(
-                "persistent_operation_failed", "invalid reply about stopped sessions"
+                "persistent_operation_failed", f"invalid reply about {field} sessions"
             )
-        return tuple(stopped)
+        return tuple(names)
 
     async def _probe_prerequisites(self) -> dict[str, Any]:
         probe = await self.call("probe", {})

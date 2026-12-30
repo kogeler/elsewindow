@@ -679,15 +679,20 @@ def status(request: dict[str, Any]) -> dict[str, Any]:
         return public_record(record) | {"ended": False}
 
 
-def stop_all(request: dict[str, Any]) -> dict[str, list[str]]:
-    """Stop every owned service that runs the Xpra whose file is replaced."""
-    executable = xpra_path(request["xpra"])
+def xpra_place(location: str) -> Path:
+    """Resolve links to the directory; a link in the file's place is the file."""
+    path = xpra_path(location)
+    return Path(os.path.realpath(path.parent)) / path.name
+
+
+def sessions_on(location: str) -> list[tuple[str, str]]:
+    """Return the unit and application of each owned service on this Xpra."""
+    executable = xpra_place(location)
     try:
         root = secure_directory(runtime_directory() / "elsewindow-persistent")
     except FileNotFoundError:
-        return {"stopped": []}
-    units: list[str] = []
-    applications: list[str] = []
+        return []
+    found: list[tuple[str, str]] = []
     for path in sorted(root.glob("*.json")):
         key = path.stem
         if IDENTITY.fullmatch(key) is None:
@@ -697,17 +702,29 @@ def stop_all(request: dict[str, Any]) -> dict[str, list[str]]:
             state = unit_state(key) if record is not None else {}
             if record is None or not state:
                 continue
-            verify_unit(record, state)
             index = xpra_index(record["server"])
-            if index is not None and xpra_path(record["server"][index]) == executable:
-                units.append(unit_name(key))
-                applications.append(Path(record["application"][0]).name)
+            if index is None or xpra_place(record["server"][index]) != executable:
+                continue  # whatever is wrong with it, this Xpra is not its own
+            verify_unit(record, state)
+            found.append((unit_name(key), Path(record["application"][0]).name))
+    return found
+
+
+def list_sessions(request: dict[str, Any]) -> dict[str, list[str]]:
+    """Name the applications that would end with this Xpra."""
+    return {"running": [name for _unit, name in sessions_on(request["xpra"])]}
+
+
+def stop_all(request: dict[str, Any]) -> dict[str, list[str]]:
+    """Stop every owned service that runs the Xpra whose file is replaced."""
+    found = sessions_on(request["xpra"])
+    units = [unit for unit, _name in found]
     # The service takes its own lock to remove its record while it stops.
     if units and run("/usr/bin/systemctl", "--user", "stop", *units).returncode:
         raise AgentError(
             "persistent_stop_failed", "could not stop the persistent sessions"
         )
-    return {"stopped": applications}
+    return {"stopped": [name for _unit, name in found]}
 
 
 def serve(request: dict[str, Any]) -> None:
@@ -927,6 +944,7 @@ def main(arguments: list[str]) -> int:
             "enable-linger",
             "ensure",
             "status",
+            "list",
             "stop-all",
             "serve",
         }:
@@ -959,6 +977,8 @@ def main(arguments: list[str]) -> int:
                 journal.emit(PRIORITIES["info"], "persistent session selected")
         elif action == "status":
             result = status(request)
+        elif action == "list":
+            result = list_sessions(request)
         elif action == "stop-all":
             result = stop_all(request)
         elif action == "serve":

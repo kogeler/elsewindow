@@ -30,6 +30,8 @@ MARKER_PATTERN: Final = re.compile(
 )
 MARKER_KEYS: Final = frozenset({"commit", "owner", "run_id", "schema", "tag"})
 VERSION_PATTERN: Final = re.compile(r"[0-9]+(?:\.[0-9]+)+-r[0-9]+-[0-9]+")
+OFF: Final = "off"
+API_HOSTS: Final = frozenset({"api.github.com"})
 COMMIT_PATTERN: Final = re.compile(r"[0-9a-f]{40}")
 MAX_RELEASE_PAGES: Final = 100
 RELEASES_PER_PAGE: Final = 100
@@ -106,6 +108,20 @@ def release_version(value: str) -> str:
             "must be a release version of the Xpra fork, such as 8.0-r44374-7"
         )
     return version
+
+
+def release_order(release: Mapping[str, Any]) -> tuple[tuple[int, ...], str]:
+    """Order releases by version; a tag that is no version comes before all.
+
+    The date decides only between equals: a fix of an older version can be
+    published last. GitHub's UTC times sort as text.
+    """
+    version = str(release.get("tag_name")).removeprefix(TAG_PREFIX)
+    numbers: tuple[int, ...] = ()
+    if VERSION_PATTERN.fullmatch(version) is not None:
+        upstream, revision, fork = version.split("-")
+        numbers = (*map(int, upstream.split(".")), int(revision[1:]), int(fork))
+    return numbers, str(release.get("published_at") or "")
 
 
 def is_standalone(release: Mapping[str, Any]) -> bool:
@@ -200,11 +216,11 @@ class GitHubApi:
         opener: urllib.request.OpenerDirector | None = None,
     ) -> None:
         self._token = token
-        self._opener = opener or xpra_host.default_opener()
+        self._opener = opener or xpra_host.default_opener(API_HOSTS)
 
     def get_json(self, url: str) -> Any:
         try:
-            xpra_host.safe_url(url, frozenset({"api.github.com"}))
+            xpra_host.safe_url(url, API_HOSTS)
         except xpra_host.HostError as error:
             raise ReleaseError(str(error)) from error
         headers = {
@@ -232,6 +248,8 @@ class GitHubApi:
             raise ReleaseError(
                 f"the GitHub API request failed with status {error.code}{hint}"
             ) from error
+        except xpra_host.HostError as error:  # a refused redirect
+            raise ReleaseError(str(error)) from error
         except (OSError, ValueError, http.client.HTTPException) as error:
             raise ReleaseError(f"cannot reach the GitHub API: {error}") from error
         if len(payload) > MAX_JSON_BYTES:
@@ -285,9 +303,7 @@ def resolve_release(api: GitHubApi, selector: str = LATEST) -> ForkRelease:
             f"newest ones, see https://github.com/{REPOSITORY}/releases"
         )
     # Only the selected release has to be canonical: one that this version does
-    # not understand must not hide the others. GitHub's UTC times sort as text.
-    release = parse_release(
-        max(candidates, key=lambda item: str(item.get("published_at") or ""))
-    )
+    # not understand must not hide the others.
+    release = parse_release(max(candidates, key=release_order))
     api.verify_tag(release)
     return release

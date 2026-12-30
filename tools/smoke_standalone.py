@@ -27,7 +27,7 @@ class StandaloneSmokeError(RuntimeError):
 
 
 def _run(
-    command: list[str], *, cwd: Path, environment: dict[str, str], expected: int | None
+    command: list[str], *, cwd: Path, environment: dict[str, str], expected: int
 ) -> subprocess.CompletedProcess[str]:
     completed = subprocess.run(
         command,
@@ -38,7 +38,7 @@ def _run(
         text=True,
         timeout=120,
     )
-    if expected is not None and completed.returncode != expected:
+    if completed.returncode != expected:
         detail = completed.stderr.strip() or completed.stdout.strip() or "no diagnostic"
         raise StandaloneSmokeError(
             f"command returned {completed.returncode}, expected {expected}: {detail}"
@@ -172,12 +172,14 @@ def _smoke_children(
     long_ago = time.time() - 365 * 24 * 3600
     for release in (unused, foreign):
         os.utime(release, (long_ago, long_ago))
+    # The machine of this test may lack system packages of Xpra, which alone is a
+    # reason to fail; an unsupported one has no list of them.
+    missing = xpra_host.state("client", str(xpra.parent))["missing"]
     diagnosis = _run(
         [str(artifact), "--diagnose"],
         cwd=temporary,
         environment=environment,
-        # The machine of this test does not need the system packages of Xpra.
-        expected=None,
+        expected=int(bool(missing)),
     )
     if "xpra-version: xpra v1.0-fixture" not in diagnosis.stdout.splitlines():
         raise StandaloneSmokeError("diagnosis did not start the installed Xpra")

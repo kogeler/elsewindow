@@ -190,7 +190,7 @@ class Journal:
         self.terminal_open = side == "client"
         self.publisher = Publisher() if side == "server" else None
         self.deferred = deferred
-        self.pending: list[tuple[int, bytes, bool, str, int, str]] = []
+        self.pending: list[tuple[int, bytes, bool, str, int, str, bool]] = []
         self.pending_bytes = 0
         self.dropped = 0
 
@@ -203,9 +203,15 @@ class Journal:
         self.deferred = False
         pending, self.pending = self.pending, []
         self.pending_bytes = 0
-        for priority, data, xpra, category, pid, origin in pending:
+        for priority, data, xpra, category, pid, origin, shown in pending:
             self.emit(
-                priority, data, xpra=xpra, category=category, pid=pid, origin=origin
+                priority,
+                data,
+                xpra=xpra,
+                category=category,
+                pid=pid,
+                origin=origin,
+                shown=shown,
             )
         dropped, self.dropped = self.dropped, 0
         if dropped:
@@ -286,7 +292,9 @@ class Journal:
         pid: int = 0,
         origin: str | None = None,
         session: str | None = None,
+        shown: bool = False,
     ) -> None:
+        """Record one message; ``shown`` keeps it from the terminal, which has it."""
         origin = self.side if origin is None else origin
         if origin not in {"client", "server"} or (
             self.side == "server" and origin != "server"
@@ -310,7 +318,7 @@ class Journal:
             size = len(data) + len(category) + 256
             if self.pending_bytes + size <= MAX_QUEUE:
                 self.pending.append(
-                    (priority, data, xpra, category, pid or os.getpid(), origin)
+                    (priority, data, xpra, category, pid or os.getpid(), origin, shown)
                 )
                 self.pending_bytes += size
             else:
@@ -327,7 +335,7 @@ class Journal:
             )
         data = f"[session={session}] ".encode() + data
         label = source_label(origin, xpra)
-        if self.terminal_open:
+        if self.terminal_open and not shown:
             output = sys.stderr if priority <= PRIORITIES["warning"] else sys.stdout
             try:
                 for line in terminal_lines(label, data):

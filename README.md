@@ -76,6 +76,7 @@ at the start of a session, on Debian 13 and Ubuntu 26.04, amd64 and arm64:
 
 - equal releases on both hosts stay as they are, without a request to GitHub;
 - if one host has none, or the two differ, both get the newest release;
+  if that would stop persistent sessions, Elsewindow asks first;
 - `--xpra-upgrade` puts the newest release on both hosts, and
   `--xpra-upgrade=VERSION` a certain one;
 - missing system libraries are installed with APT and `sudo` after your consent;

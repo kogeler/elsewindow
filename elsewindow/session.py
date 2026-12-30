@@ -739,21 +739,28 @@ class XpraSession:
         which can be after a long download.
         """
         limit = PRIORITIES.get(self.config.log_level, PRIORITIES["warning"])
-        if self.journal.deferred or limit < PRIORITIES["info"]:
+        shown = self.journal.deferred or limit < PRIORITIES["info"]
+        if shown:
             with contextlib.suppress(OSError, ValueError):
                 print(f"elsewindow: {message}", file=sys.stderr, flush=True)
-        self.journal.emit(PRIORITIES["info"], message)
+        self.journal.emit(PRIORITIES["info"], message, shown=shown)
 
-    async def _stop_replaced_sessions(self) -> None:
-        """Stop the persistent sessions whose Xpra is about to be replaced."""
-        sessions = PersistentSession(
+    def _account_sessions(self) -> PersistentSession:
+        return PersistentSession(
             self._run_mux,
             self._enable_linger,
             self.config.poll_interval,
             log_level=self.config.log_level,
             journal=self.journal,
         )
-        stopped = await sessions.stop_all(self.config.server_xpra)
+
+    async def _replaced_sessions(self) -> tuple[str, ...]:
+        """Name the persistent sessions that a replacement would stop."""
+        return await self._account_sessions().running(self.config.server_xpra)
+
+    async def _stop_replaced_sessions(self) -> None:
+        """Stop the persistent sessions whose Xpra is about to be replaced."""
+        stopped = await self._account_sessions().stop_all(self.config.server_xpra)
         if stopped:
             self._say(
                 "stopped the persistent sessions that used the replaced remote "
@@ -772,6 +779,7 @@ class XpraSession:
             upgrade=self.config.xpra_upgrade,
             say=self._say,
             warn=lambda message: self.journal.emit(PRIORITIES["warning"], message),
+            running_sessions=self._replaced_sessions,
             stop_sessions=self._stop_replaced_sessions,
         ).run()
 

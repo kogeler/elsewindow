@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from ssh_wrapper.errors import SSHError
 
-from elsewindow.cli import build_parser
+from elsewindow.cli import build_parser, parse_arguments
 from elsewindow.config import (
     DEFAULT_CLIPBOARD_POLICY,
     DEFAULT_ENCODING_PROFILE,
@@ -273,6 +273,13 @@ def test_each_host_has_its_own_xpra_directory_and_one_release(
     )
     assert (config.xpra_upgrade, config.application) == ("latest", ("xterm",))
     assert config.server_xpra == "~/.local/bin/xpra"
+    # The command line can take back what the environment asks for.
+    args, _explicit = parse_arguments(
+        parser,
+        [*base, "--xpra-upgrade=off", "--", "xterm"],
+        {"ELSEWINDOW_XPRA_UPGRADE": "latest"},
+    )
+    assert XpraConfig.from_namespace(args).xpra_upgrade is None
 
 
 @pytest.mark.parametrize(
