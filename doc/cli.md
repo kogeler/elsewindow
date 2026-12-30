@@ -236,7 +236,8 @@ or server, and its architecture:
   Without `sudo`, without a terminal, or after another answer the session ends with
   `xpra_packages_missing` and the complete command.
 - **Only optional packages are missing.** They are offered together with an
-  installation or update of Xpra, not at every start. Without them the session runs,
+  installation or update of Xpra, not at every start; [`--audio`](#sound) alone always asks for
+  its own one. Without them the session runs,
   and the [affected features](#optional-desktop-features) are disabled.
 
 APT can only add packages here: an installation that would remove one is refused.
@@ -288,8 +289,9 @@ elsewindow --lxc workstation --user app -- xterm
   updates, but not for later sessions.
 - **Account.** `--user` names an account of the container. Without it, Podman's
   configured user of the container applies, and root for LXD. Root is refused with
-  `container_account_required`, because Xpra treats a server of root as a system service;
-  create an ordinary account, for example with `useradd --create-home app`.
+  `container_account_required`, because Xpra treats a server of root as a system service.
+  The message names the ordinary accounts of the container and the command that creates
+  one.
 - **Packages.** Elsewindow asks before it installs [missing packages](#system-packages),
   as for any host, and does that as the container's root, without `sudo`. A bare container
   often lacks `python3` too, which is a question of its own before. The packages are lost
@@ -303,7 +305,8 @@ elsewindow --lxc workstation --user app -- xterm
   `lxc exec`. `--transport=quic` and `--port` are refused.
 
 An application that supports both X11 and Wayland may need its own option for Wayland, as
-on every remote host, because the session has no X11 display.
+on every remote host, because the session has no X11 display. If an application fails within
+ten seconds after its start, Elsewindow reminds you of that.
 [`--audio`](#sound) works here as with an SSH host. If the container stops, the session ends with `connection_lost`.
 
 ## Profiles And Clipboard
@@ -546,6 +549,9 @@ other preparation.
   allow remote forwarding, which is the default of OpenSSH, and `DisableForwarding` must be
   off. OpenSSH applies the TCP setting to Unix sockets too. Otherwise the session ends with
   `audio_failed` before the application starts.
+- **Remote library.** Many applications load PulseAudio's client library only when they play, and
+  stay silent without it. If `libpulse0` is missing, Elsewindow offers to install it, like the other
+  [system packages](#system-packages).
 - **Application.** It gets `PULSE_SERVER`, and `PULSE_CLIENTCONFIG` with a file that turns
   off shared memory, which cannot cross hosts, and the start of another sound server. These
   two names cannot be given with `--env` together with `--audio`. The application must

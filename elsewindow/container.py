@@ -44,11 +44,19 @@ GREETING = "elsewindow-container"
 # Xpra treats a server of root as a system service with other rules, so root is refused.
 KEEPER = f"""\
 set -eu
-entry=$(getent passwd "$1") || exit {NO_ACCOUNT}
+refuse() {{
+    getent passwd | while IFS=: read -r name _ uid _; do
+        if test "$uid" -ge 1000 && test "$uid" -lt 60000; then
+            echo "{GREETING}-account $name" >&2
+        fi
+    done
+    exit "$1"
+}}
+entry=$(getent passwd "$1") || refuse {NO_ACCOUNT}
 IFS=: read -r _ _ uid gid _ <<END
 $entry
 END
-test "$uid" != 0 || exit {ROOT_ACCOUNT}
+test "$uid" != 0 || refuse {ROOT_ACCOUNT}
 umask 022
 mkdir -p /run/elsewindow
 runtime=/run/elsewindow/$uid
@@ -316,13 +324,12 @@ class ContainerMaster:
             if status == NO_ACCOUNT:
                 raise SSHError(
                     "container_account_missing",
-                    f"{self._name()} has no account {user}",
+                    f"{self._name()} has no account {user}; {self._advice(user)}",
                 )
             if status == ROOT_ACCOUNT:
                 raise SSHError(
                     "container_account_required",
-                    f"Xpra cannot run applications of root; name another account of "
-                    f"{self._name()} with --user",
+                    f"Xpra cannot run applications of root; {self._advice('app')}",
                 )
             raise self._failure(self._stderr.data)
         greeting = parse_greeting(line)
@@ -361,6 +368,25 @@ class ContainerMaster:
     def _name(self) -> str:
         return f"the {self.spec.runtime} container {self.spec.name}"
 
+    def _advice(self, user: str) -> str:
+        """Name the accounts that would do, and how to create one."""
+        found = re.findall(
+            rf"^{GREETING}-account (\S+)$", self._stderr.text(), re.MULTILINE
+        )
+        accounts = [name for name in found if name.isprintable()][:8]
+        enter = (
+            f"podman exec --user 0 {self.spec.name}"
+            if self.spec.runtime == PODMAN
+            else f"lxc exec {self.spec.name} --"
+        )
+        create = f"{enter} useradd --create-home {shlex.quote(user)}"
+        if accounts:
+            return (
+                f"select one of its accounts with --user ({', '.join(accounts)}), or "
+                f"create one: {create}"
+            )
+        return f"create an account and select it with --user {user}: {create}"
+
     def _failure(self, stderr: bytes) -> SSHError:
         lines = stderr.decode("utf-8", errors="replace").split("\n")
         detail = " ".join(
@@ -368,6 +394,15 @@ class ContainerMaster:
             for line in lines
             if line.strip()
         )[-512:]
+        if self.spec.runtime == LXC and re.search(
+            "permission denied|not accessible", detail, re.IGNORECASE
+        ):
+            return SSHError(
+                "container_unavailable",
+                f"your account cannot use LXD: {detail}. Join its group with "
+                "'sudo usermod --append --groups lxd \"$USER\"' and log in again; this "
+                "group is equivalent to root on this machine",
+            )
         return SSHError(
             "container_unavailable",
             f"cannot enter {self._name()}; it must exist and run already"

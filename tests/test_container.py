@@ -46,8 +46,10 @@ for last; do :; done
 case $last in
 *{GREETING}*)
     test ! -e "$FAKE_HOME/stopped" || {{ echo "not running" >&2; exit 125; }}
-    test ! -e "$FAKE_HOME/no-account" || exit {NO_ACCOUNT}
-    test ! -e "$FAKE_HOME/root" || exit {ROOT_ACCOUNT}
+    for refusal in no-account:{NO_ACCOUNT} root:{ROOT_ACCOUNT}; do
+        test ! -e "$FAKE_HOME/${{refusal%%:*}}" || {{
+            cat "$FAKE_HOME/${{refusal%%:*}}" >&2; exit "${{refusal#*:}}"; }}
+    done
     test ! -e "$FAKE_HOME/silent" || exec sleep 60
     # Podman's channels use the extra descriptors.
     if test "${{0##*/}}" = podman; then exec <&3 >&4 3<&- 4>&-; fi
@@ -235,6 +237,44 @@ def test_a_container_that_cannot_be_entered_is_reported(
     assert caught.value.code == code
     assert text in caught.value.message
     assert calls()
+
+
+@pytest.mark.parametrize(
+    ("runtime", "marker", "accounts", "texts"),
+    [
+        (LXC, "root", ("me", "ubuntu"), ("(me, ubuntu)", "useradd --create-home app")),
+        (LXC, "root", (), ("lxc exec box -- useradd --create-home app",)),
+        (
+            PODMAN,
+            "no-account",
+            (),
+            ("podman exec --user 0 box useradd --create-home app",),
+        ),
+    ],
+)
+def test_a_refused_account_comes_with_the_next_step(
+    runtime: str,
+    marker: str,
+    accounts: tuple[str, ...],
+    texts: tuple[str, ...],
+    calls: Callable[[], list[str]],
+    tmp_path: Path,
+) -> None:
+    (tmp_path / marker).write_text(
+        "".join(f"{GREETING}-account {name}\n" for name in accounts)
+    )
+    with pytest.raises(SSHError) as caught:
+        opened(runtime, nothing)
+    for text in texts:
+        assert text in caught.value.message
+    assert calls()
+
+
+def test_a_missing_permission_for_lxd_names_its_group() -> None:
+    master = ContainerMaster(ContainerSpec(LXC, "box"), connect_timeout=1)
+    denied = b"Error: dial unix /x/unix.socket: connect: permission denied\n"
+    assert "--groups lxd" in master._failure(denied).message
+    assert "--groups lxd" not in master._failure(b"Error: not found").message
 
 
 def test_a_missing_runtime_is_named(monkeypatch: pytest.MonkeyPatch) -> None:

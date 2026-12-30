@@ -321,6 +321,7 @@ class Provisioner:
         warn: Callable[[str], None],
         running_sessions: Callable[[], Awaitable[tuple[str, ...]]],
         stop_sessions: Callable[[], Awaitable[None]],
+        audio: bool = False,
     ) -> None:
         self.hosts = (local, remote)
         self.upgrade = upgrade
@@ -328,6 +329,7 @@ class Provisioner:
         self.warn = warn
         self.running_sessions = running_sessions
         self.stop_sessions = stop_sessions
+        self.audio = audio
         self._release: xpra_release.ForkRelease | None = None
 
     async def run(self) -> None:
@@ -402,7 +404,11 @@ class Provisioner:
     ) -> None:
         missing = _known_packages(host, state, "missing")
         optional = _known_packages(host, state, "optional")
-        if not missing and not (optional and installing):
+        if not installing and not missing:
+            # Sound was asked for now, unlike the other optional features.
+            wanted = (xpra_host.AUDIO_PACKAGE,) if self.audio else ()
+            optional = tuple(name for name in optional if name in wanted)
+        if not missing and not optional:
             return
         refusal = None
         if state.get("privilege") == "none":
@@ -428,7 +434,11 @@ class Provisioner:
             # APT's own status says less than what is installed afterwards.
             after = await describe_host(host)
             missing = _known_packages(host, after, "missing")
-            optional = _known_packages(host, after, "optional")
+            optional = tuple(
+                name
+                for name in _known_packages(host, after, "optional")
+                if name in optional
+            )
             if not missing and not optional:
                 self.say(f"installed the system packages of the {host.label} host")
                 return

@@ -15,7 +15,9 @@ import socket
 import struct
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -290,6 +292,44 @@ def test_the_relay_names_the_sender_and_keeps_every_byte(
 
     assert asyncio.run(run()) == data
     assert set(server.credentials) == {(os.getpid(), os.getuid(), os.getgid())}
+
+
+def test_a_sound_server_with_a_full_queue_loses_nobody(short: Path) -> None:
+    """PulseAudio lets only five connections wait, and more can come at once."""
+    path = short / "busy"
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(str(path))
+    listener.listen(1)
+    count = 12
+
+    def accept() -> None:
+        time.sleep(0.3)
+        for _ in range(count + 1):
+            connection, _address = listener.accept()
+            with connection, suppress(OSError):
+                connection.sendall(connection.recv(16))
+
+    async def exchange(relay: Path) -> bytes:
+        reader, writer = await asyncio.open_unix_connection(relay)
+        writer.write(b"hello")
+        received = await reader.read(16)
+        writer.close()
+        return received
+
+    async def run() -> list[bytes]:
+        relay = audio.AudioRelay(path)
+        local = await relay.start(short)
+        try:
+            return await asyncio.gather(*(exchange(local) for _ in range(count)))
+        finally:
+            await relay.close()
+
+    with listener:
+        worker = threading.Thread(target=accept, daemon=True)
+        worker.start()
+        assert asyncio.run(run()) == [b"hello"] * count
+        assert audio.answers(path)
+        worker.join(5)
 
 
 def test_the_relay_closes_when_the_sound_server_is_gone(short: Path) -> None:

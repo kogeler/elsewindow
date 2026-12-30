@@ -318,7 +318,12 @@ class Acceptance:
         output = self.refused("--user=nobody-here")
         require("container_account_missing" in output, output)
         output = self.refused()
-        require("container_account_required" in output, output)
+        require(
+            "container_account_required" in output
+            and f"({ACCOUNT}" in output.replace("(ubuntu, ", "(")
+            and "useradd" in output,
+            output,
+        )
 
         self.say("the first start brings everything a bare container lacks")
         python = self.box.root("command -v python3 || true")
@@ -354,6 +359,10 @@ class Acceptance:
         require(status == 0, f"the window session failed ({status}):\n{tail(log)}")
         require(self.box.root(f"cat {RAN}") == "clicked", "the click got lost")
         self.nothing_left()
+
+        self.say("an application that gives up at once is explained")
+        _status, output = self.run(user, application=("/bin/sh", "-c", "exit 3"))
+        require("has a Wayland display and no X11" in output, output[-6000:])
 
         self.persistence(user)
         asyncio.run(self.sound(log))

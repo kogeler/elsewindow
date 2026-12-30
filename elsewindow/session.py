@@ -837,6 +837,7 @@ class XpraSession:
             warn=lambda message: self.journal.emit(PRIORITIES["warning"], message),
             running_sessions=self._replaced_sessions,
             stop_sessions=self._stop_replaced_sessions,
+            audio=self.config.audio,
         ).run()
 
     async def _check_local_capabilities(self) -> None:
@@ -1397,7 +1398,7 @@ class XpraSession:
         path = relay.path
         assert path is not None
         channel = audio.Multiplexer(
-            process.stdout, process.stdin, lambda: asyncio.open_unix_connection(path)
+            process.stdout, process.stdin, lambda: audio.connect_streams(path)
         )
         self._audio_service = asyncio.create_task(self._watch_audio(channel))
         if (await self._audio_call("check")).get("listening") is not True:

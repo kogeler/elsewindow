@@ -37,6 +37,7 @@ NOTIFICATION_PACKAGES = "dbus-daemon python3-dbus python3-gi"
 # The Xpra fork builds its hardware video codecs only for these machines.
 VIDEO_MACHINES = frozenset({"x86_64"})
 SERVICE_TIMEOUT = 5.0
+EARLY_EXIT_SECONDS = 10.0
 SERVICE_CPUS = 2
 MAX_APPLICATION_ENVIRONMENT_VARIABLES = 128
 MAX_APPLICATION_ENVIRONMENT_BYTES = 8 * 1024
@@ -254,6 +255,11 @@ def notice(feature: str, reason: str, packages: str = PORTAL_PACKAGES) -> None:
         f"On Debian/Ubuntu, install on the remote host: {packages}. "
         "The application will continue without this feature."
     )
+    warn(message)
+
+
+def warn(message: str) -> None:
+    """Send one line that both journals and the terminal show as a warning."""
     try:
         print(FEATURE_PREFIX + message, file=sys.stderr, flush=True)
     except (OSError, ValueError):
@@ -442,6 +448,16 @@ def application_lock() -> tuple[int | None, bool]:
         raise
 
 
+def early_exit(application: str, status: int) -> str:
+    """Explain the usual reason why an application gives up at its start."""
+    return (
+        f"{Path(application).name} ended right after its start with status {status}. The "
+        "remote session has a Wayland display and no X11: an application may need its own "
+        "option for that, such as --ozone-platform=wayland for Spotify and other "
+        "Chromium or Electron applications."
+    )
+
+
 def application_main(arguments: list[str]) -> int:
     """Start desktop helpers after Xpra supplies the display; preserve app argv."""
     payload = json.loads(base64.b64decode(arguments[0], validate=True))
@@ -479,6 +495,7 @@ def application_main(arguments: list[str]) -> int:
         services.start(arguments[1] == "1")
         if stopping is not None:
             return 143
+        started = time.monotonic()
         process = subprocess.Popen(application, env=os.environ | overrides)
         while process.poll() is None:
             # The whole group stops together, so an ending service is no fault then.
@@ -487,6 +504,12 @@ def application_main(arguments: list[str]) -> int:
             if stopping is not None and time.monotonic() - stopping > 5:
                 process.kill()
             time.sleep(0.05)
+        if (
+            process.returncode
+            and stopping is None
+            and time.monotonic() - started < EARLY_EXIT_SECONDS
+        ):
+            warn(early_exit(application[0], process.returncode))
         return (
             process.returncode if process.returncode >= 0 else 128 - process.returncode
         )

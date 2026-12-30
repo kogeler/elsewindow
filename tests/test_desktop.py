@@ -347,3 +347,27 @@ def test_start_timeout_closes_a_real_foreground_process(
         assert process.poll() is not None
     finally:
         services.close()
+
+
+@pytest.mark.parametrize(
+    ("script", "warned"),
+    [("exit 3", True), ("exit 0", False), ("sleep 0.3; exit 3", False)],
+)
+def test_an_application_that_gives_up_at_once_is_explained(
+    script: str,
+    warned: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    class Services:
+        def start(self, _notifications: bool) -> None: ...
+        def check(self) -> None: ...
+        def close(self) -> None: ...
+
+    monkeypatch.setattr(desktop, "EARLY_EXIT_SECONDS", 0.2)
+    monkeypatch.setattr(desktop, "application_lock", lambda: (None, True))
+    monkeypatch.setattr(desktop, "DesktopServices", Services)
+    monkeypatch.setattr(desktop.signal, "signal", lambda *_a: None)
+    argv = desktop.application_argv(("/bin/sh", "-c", script))
+    desktop.application_main(list(argv[-2:]))
+    assert ("no X11" in capfd.readouterr().err) is warned

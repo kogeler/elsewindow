@@ -88,6 +88,8 @@ COMMON_PACKAGES = (
     "libxres1",
     "libxtst6",
 )
+# Many applications load it only when they play, and stay silent without it.
+AUDIO_PACKAGE = "libpulse0"
 REQUIRED_PACKAGES = {
     "client": (
         *COMMON_PACKAGES,
@@ -111,7 +113,7 @@ REQUIRED_PACKAGES = {
     ),
 }
 # Without these a session runs, but lacks H.264, notifications, the file dialogs
-# of the desktop portal, or the user manager of persistent sessions.
+# of the desktop portal, sound, or the user manager of persistent sessions.
 OPTIONAL_PACKAGES = {
     "client": (
         "gir1.2-ayatanaappindicator3-0.1",
@@ -124,6 +126,7 @@ OPTIONAL_PACKAGES = {
         "dbus-daemon",
         "dbus-user-session",
         "libpam-systemd",
+        AUDIO_PACKAGE,
         "libyuv0",
         "python3-dbus",
         "python3-gi",

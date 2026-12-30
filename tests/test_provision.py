@@ -118,6 +118,7 @@ class Pair:
         self.stopped_at: list[str | None] = []
         self.running: tuple[str, ...] = ()
         self.offline = False
+        self.audio = False
 
         def api(**_options: Any) -> Api:
             self.requests += 1
@@ -152,6 +153,7 @@ class Pair:
                 warn=self.warned.append,
                 running_sessions=self.sessions,
                 stop_sessions=self.stop,
+                audio=self.audio,
             ).run()
         )
 
@@ -408,6 +410,22 @@ def test_optional_packages_are_offered_only_together_with_xpra(pair: MakePair) -
     assert len(hosts.questions) == 1
     assert "continues without these features" in hosts.warned[0]
     assert hosts.versions == (NEWEST, NEWEST)
+
+
+def test_sound_offers_only_its_own_package_to_equal_hosts(pair: MakePair) -> None:
+    hosts = pair(OLD, OLD)
+    hosts.server.optional = ["libpulse0", "libyuv0"]
+    hosts.run()
+    assert hosts.questions == []
+    hosts.audio, hosts.answer = True, False
+    hosts.run()
+    assert "libpulse0" in hosts.questions[0] and "libyuv0" not in hosts.questions[0]
+    assert "libpulse0" in hosts.warned[0]
+    hosts.answer = True
+    hosts.run()
+    assert hosts.server.commands[-1][-1] == "libpulse0"
+    hosts.run()
+    assert len(hosts.questions) == 2
 
 
 # Hosts -------------------------------------------------------------------------

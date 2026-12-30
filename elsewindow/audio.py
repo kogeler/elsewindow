@@ -41,6 +41,7 @@ SESSION_CHARACTERS = 32
 # Linux limits a socket path to 107 bytes and a terminator.
 MAX_SOCKET_PATH = 107
 CONNECT_TIMEOUT = 5.0
+CONNECT_RETRY = 0.01
 # A forwarding without a working local end closes a new connection at once.
 REFUSAL_SECONDS = 0.3
 BLOCK = 64 * 1024
@@ -71,10 +72,39 @@ def environment(place: Path) -> dict[str, str]:
     }
 
 
+async def connect(path: Path) -> socket.socket:
+    """Connect to a Unix socket, waiting while the server's queue is full.
+
+    PulseAudio lets five connections wait. The kernel answers EAGAIN to the next one, and
+    asyncio would take that for a connection in progress, which it never is here.
+    """
+    connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        connection.setblocking(False)
+        async with asyncio.timeout(CONNECT_TIMEOUT):
+            while True:
+                try:
+                    connection.connect(str(path))
+                    return connection
+                except BlockingIOError:
+                    await asyncio.sleep(CONNECT_RETRY)
+    except BaseException:
+        connection.close()
+        raise
+
+
+async def connect_streams(
+    path: Path,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    return await asyncio.open_unix_connection(sock=await connect(path))
+
+
 def answers(path: Path, patience: float = REFUSAL_SECONDS) -> bool:
     """Whether a server accepts a connection here and keeps it."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.settimeout(CONNECT_TIMEOUT)
+        # A blocking call waits for a place in a full queue; this limits the wait.
+        limit = struct.pack("ll", int(CONNECT_TIMEOUT), 0)
+        connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, limit)
         try:
             connection.connect(str(path))
             connection.settimeout(patience)
@@ -359,10 +389,7 @@ class AudioRelay:
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         loop = asyncio.get_running_loop()
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
-            server.setblocking(False)
-            async with asyncio.timeout(CONNECT_TIMEOUT):
-                await loop.sock_connect(server, str(self.server))
+        with await connect(self.server) as server:
 
             async def outward() -> None:
                 while data := await reader.read(BLOCK):
