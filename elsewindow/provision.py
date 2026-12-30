@@ -27,7 +27,11 @@ STATE_TIMEOUT = 60.0
 # A slow line needs many minutes for a build; a stalled one ends much earlier.
 DOWNLOAD_TIMEOUT = 3600.0
 MAX_REPLY = 64 * 1024
-NO_SUDO = "there is no sudo to install them; ask its administrator to run"
+# Why Elsewindow cannot install packages on a host, whatever the answer would be.
+UNPRIVILEGED = {
+    "none": "there is no sudo to install them; ask its administrator to run",
+    "denied": "this account may not use sudo there; ask its administrator to run",
+}
 SUPPORTED = "Debian 13 and Ubuntu 26.04 on amd64 and arm64"
 
 
@@ -200,9 +204,18 @@ async def call(host: Host, action: str, timeout: float, **request: Any) -> Any:
 
 
 async def describe_host(host: Host) -> Any:
-    """Return the state of a host, with the way its packages get installed."""
-    state = await call(host, "state", STATE_TIMEOUT, role=host.role)
-    return {**state, "privilege": "root"} if host.root else state
+    return await call(host, "state", STATE_TIMEOUT, role=host.role)
+
+
+async def find_privilege(host: Host) -> str:
+    """Return how packages get installed there: as root, with sudo, or not at all."""
+    if host.root:
+        return "root"
+    reply = await call(host, "privilege", STATE_TIMEOUT)
+    value = reply.get("privilege")
+    if value not in {"root", "sudo", *UNPRIVILEGED}:
+        raise SSHError("xpra_setup_failed", f"invalid state of the {host.label} host")
+    return str(value)
 
 
 async def provide_python(
@@ -331,6 +344,7 @@ class Provisioner:
         self.stop_sessions = stop_sessions
         self.audio = audio
         self._release: xpra_release.ForkRelease | None = None
+        self._privileges: dict[str, str] = {}
 
     async def run(self) -> None:
         states = [await describe_host(host) for host in self.hosts]
@@ -350,10 +364,10 @@ class Provisioner:
         # Nor is a question about one host when the other one cannot be helped.
         for host, state in zip(self.hosts, states, strict=True):
             missing = _known_packages(host, state, "missing")
-            if missing and state.get("privilege") == "none":
+            if missing and (reason := UNPRIVILEGED.get(await self._privilege(host))):
                 optional = _known_packages(host, state, "optional")
                 raise SSHError(
-                    "xpra_packages_missing", _refusal(host, missing, optional, NO_SUDO)
+                    "xpra_packages_missing", _refusal(host, missing, optional, reason)
                 )
         # Before any other question: the answer decides what gets installed.
         targets = [] if current else await self._targets(states)
@@ -361,6 +375,12 @@ class Provisioner:
             await self._provide_packages(host, state, installing=host in targets)
         if targets:
             await self._install(states, targets)
+
+    async def _privilege(self, host: Host) -> str:
+        """Ask a host only when it lacks something: a refusing sudo may log that."""
+        if host.label not in self._privileges:
+            self._privileges[host.label] = await find_privilege(host)
+        return self._privileges[host.label]
 
     async def _targets(self, states: list[Mapping[str, Any]]) -> list[Host]:
         """Return the hosts to update; running sessions are not ended unasked."""
@@ -410,10 +430,9 @@ class Provisioner:
             optional = tuple(name for name in optional if name in wanted)
         if not missing and not optional:
             return
-        refusal = None
-        if state.get("privilege") == "none":
-            refusal = NO_SUDO
-        else:
+        privilege = await self._privilege(host)
+        refusal = UNPRIVILEGED.get(privilege)
+        if refusal is None:
             answer = await confirm(
                 f"elsewindow: {_need(host, missing, optional)}\n"
                 f"Install them on the {host.label} host with APT now? [y/N] "
@@ -428,7 +447,7 @@ class Provisioner:
         if refusal is None:
             await host.run_in_terminal(
                 xpra_host.package_commands(
-                    (*missing, *optional), root=state.get("privilege") == "root"
+                    (*missing, *optional), root=privilege == "root"
                 )
             )
             # APT's own status says less than what is installed afterwards.

@@ -81,8 +81,9 @@ class FakeHost:
                 },
                 "missing": self.missing,
                 "optional": self.optional,
-                "privilege": self.privilege,
             }
+        elif action == "privilege":
+            reply = {"privilege": self.privilege}
         elif action == "stage":
             self.staged = request["asset"]["sha256"]
         elif action == "commit":
@@ -347,11 +348,16 @@ def test_missing_packages_are_installed_with_consent(pair: MakePair) -> None:
     assert hosts.client.commands == []
 
 
-def test_root_needs_no_sudo(pair: MakePair) -> None:
+@pytest.mark.parametrize("container", [False, True])
+def test_root_needs_no_sudo(container: bool, pair: MakePair) -> None:
     hosts = pair(OLD, OLD)
     hosts.server.missing = ["libgles2"]
-    hosts.server.privilege = "root"
+    # The account of a container has no rights, and does not need any.
+    hosts.server.root = container
+    hosts.server.privilege = "none" if container else "root"
     hosts.run()
+    assert hosts.server.commands
+    assert ("privilege" in hosts.server.actions) is not container
     assert all(xpra_host.SUDO not in command for command in hosts.server.commands)
 
 
@@ -359,6 +365,7 @@ def test_root_needs_no_sudo(pair: MakePair) -> None:
     ("privilege", "answer", "reason"),
     (
         ("none", True, "there is no sudo"),
+        ("denied", True, "may not use sudo"),
         ("sudo", False, "declined"),
         ("sudo", None, "answer from a terminal"),
     ),
@@ -382,14 +389,40 @@ def test_without_required_packages_the_start_is_refused_with_the_list(
     assert hosts.requests == 0 and hosts.versions == (None, None)
 
 
-def test_a_server_without_sudo_is_refused_before_any_question(pair: MakePair) -> None:
+@pytest.mark.parametrize(
+    ("privilege", "reason"), [("none", "no sudo"), ("denied", "may not use sudo")]
+)
+def test_a_server_without_sudo_is_refused_before_any_question(
+    privilege: str, reason: str, pair: MakePair
+) -> None:
     hosts = pair(None, None)
     hosts.client.missing = ["libgl1"]
     hosts.server.missing = ["libgles2"]
-    hosts.server.privilege = "none"
-    with pytest.raises(SSHError, match="remote host.*no sudo.*libgles2"):
+    hosts.server.privilege = privilege
+    with pytest.raises(SSHError, match=f"remote host.*{reason}.*libgles2"):
         hosts.run()
     assert hosts.questions == [] and hosts.client.commands == []
+
+
+def test_optional_packages_are_not_offered_without_the_right_to_install_them(
+    pair: MakePair,
+) -> None:
+    hosts = pair(OLD, OLD)
+    hosts.server.optional = ["libyuv0"]
+    hosts.server.privilege = "denied"
+    hosts.run("latest")
+    assert hosts.questions == [] and hosts.server.commands == []
+    assert "may not use sudo" in hosts.warned[0] and "libyuv0" in hosts.warned[0]
+    assert hosts.versions == (NEWEST, NEWEST)
+
+
+def test_an_unknown_privilege_is_refused(pair: MakePair) -> None:
+    hosts = pair(OLD, OLD)
+    hosts.server.missing = ["libgles2"]
+    hosts.server.privilege = "anything"
+    with pytest.raises(SSHError, match="invalid state"):
+        hosts.run()
+    assert hosts.questions == []
 
 
 def test_a_failed_apt_run_names_what_is_still_missing(pair: MakePair) -> None:
