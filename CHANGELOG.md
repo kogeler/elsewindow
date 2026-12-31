@@ -42,6 +42,8 @@ All notable changes to Elsewindow are documented here.
   so a session of 0.5.0 keeps running but is refused with `persistent_configuration_mismatch`.
 - `libpulse0` is now an optional package of the remote host. Like the others, it is offered
   together with an installation or update of Xpra, and with `--audio` at any start.
+- The default `rgb` profile compresses its pixels with lz4 on both peers. The picture stays
+  exact, while large windows need less bandwidth and CPU time.
 
 ### Fixed
 
@@ -52,6 +54,12 @@ All notable changes to Elsewindow are documented here.
 - Windows of Chromium, Electron, Qt, and other applications that leave their frame to the
   desktop have a title bar and can be closed with it. This needs the fork's Xpra
   `8.0-r44876-7` or newer on the remote host, which `--xpra-upgrade` brings to both hosts.
+- Large windows, such as a maximized one on a 4K screen, are drawn faster while their content
+  scrolls. This needs the fork's Xpra `8.0-r44916-7` or newer on the remote host. It no longer
+  copies large updates again and again in the `rgb` profile, and no longer selects the slowest
+  H.264 preset of AMD graphics.
+- The client no longer loses its connection when an update of a large window exceeds 16 MB. This
+  needs the same release on the local host.
 
 ## [0.5.0] - 2026-12-30
 

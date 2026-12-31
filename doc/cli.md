@@ -350,7 +350,9 @@ The default is `rgb`.
 <!-- END GENERATED XPRA ENCODING PROFILES -->
 
 The strict RGB policy disables video codecs and CSC and uses the non-OpenGL
-client path. The adaptive-alpha H.264 policy selects native libva H.264,
+client path. Its pixels are exact, and fast lz4 compression reduces the data and the CPU
+load of the transport. A large window with many pictures still needs far more bandwidth
+than H.264. The adaptive-alpha H.264 policy selects native libva H.264,
 server-side libyuv, and native client OpenGL while retaining the canonical
 alpha-capable and lossless alternatives declared by the fork.
 
