@@ -46,6 +46,10 @@ def test_mirrors_drive_every_production_block_without_option_copies() -> None:
                 *transport["common"],
                 *transport["policies"][policy],
             )
+            accelerated = live_config.OPENGL_POLICIES.get(public_name, policy)
+            assert live_config.production_transport_options(
+                role, public_name, opengl=True
+            ) == (*transport["common"], *transport["policies"][accelerated])
 
 
 def test_mirrored_configuration_parser_fails_closed_generically(tmp_path: Path) -> None:

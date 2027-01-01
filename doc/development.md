@@ -461,7 +461,7 @@ Before changing production Xpra arguments, compare
 [`elsewindow/live-cli.yml`](../elsewindow/live-cli.yml) and
 [`elsewindow/profiles.yml`](../elsewindow/profiles.yml) byte-for-byte with
 the current `fork-maintenance/` files on the live `kogeler/xpra:develop`
-branch. Synchronize drift first. Do not restate canonical option or numeric
+branch. Synchronize drift first; [one difference](xpra.md#reviewed-xpra-profiles) is deliberate. Do not restate canonical option or numeric
 values in Python or tests.
 
 Update user and maintainer documentation in the same change as behavior. Run a

@@ -63,6 +63,7 @@ CAPABILITY_TIMEOUT = 15.0
 # The first start of an Xpra release unpacks it into the account's cache.
 XPRA_START_TIMEOUT = 60.0
 OPENGL_CAPABILITY_TIMEOUT = 45.0
+RGB_OPENGL_TIMEOUT = 10.0
 CLIENT_DIAGNOSTIC_LINES = 8
 CLIENT_DIAGNOSTIC_CHARACTERS = 2 * 1024
 CLIENT_DIAGNOSTIC_MARKERS = (
@@ -585,6 +586,7 @@ class XpraSession:
         self.remote_notifications = True
         self.client_encoding_profile = config.encoding_profile
         self.server_encoding_profile = config.encoding_profile
+        self.client_opengl = False
         self.quic_host: str | None = None
         self.quic_binds: tuple[str, ...] = ()
         self.quic_ports: tuple[int, ...] = config.quic_ports
@@ -853,43 +855,65 @@ class XpraSession:
         ).run()
 
     async def _check_local_capabilities(self) -> None:
-        help_status, stdout, stderr = await self._run_local(
-            [str(self.config.xpra_path), "attach", "--help"], XPRA_START_TIMEOUT
-        )
+        # Both start the whole Xpra, so they run at the same time.
+        opengl = asyncio.create_task(self._check_local_opengl())
+        try:
+            help_status, stdout, stderr = await self._run_local(
+                [str(self.config.xpra_path), "attach", "--help"], XPRA_START_TIMEOUT
+            )
+            opengl_error = await opengl
+        finally:
+            opengl.cancel()
+            await asyncio.gather(opengl, return_exceptions=True)
         if help_status != 0:
             raise SSHError("xpra_incompatible", "local Xpra capability probe failed")
         self._require_options(stdout + stderr, self._local_required_options(), "local")
-        if production_encoding(self.client_encoding_profile) == "h264":
-            try:
-                opengl_status, stdout, _stderr = await self._run_local(
-                    [str(self.config.xpra_path), "opengl"],
-                    OPENGL_CAPABILITY_TIMEOUT,
-                )
-            except SSHError as error:
-                if error.code not in {"xpra_probe_timeout", "xpra_start_failed"}:
-                    raise
-                opengl_status, stdout = 1, b""
-            properties = {}
-            for line in stdout.decode("utf-8", errors="replace").splitlines():
-                key, separator, value = line.partition("=")
-                if separator:
-                    properties[key.strip()] = value.strip()
-            if (
-                opengl_status != 0
-                or properties.get("success", "").lower() != "true"
-                or properties.get("safe", "").lower() != "true"
-            ):
-                reason = "the public Xpra OpenGL check failed"
-                diagnostic = properties.get("error") or properties.get("message", "")
-                diagnostic = " ".join(
-                    "".join(
-                        character if character.isprintable() else " "
-                        for character in diagnostic
-                    ).split()
-                )[:256]
-                if diagnostic:
-                    reason += f": {diagnostic}"
-                self._disable_video("local", reason)
+        if (
+            opengl_error is not None
+            and production_encoding(self.client_encoding_profile) == "h264"
+        ):
+            self._disable_video("local", opengl_error)
+
+    async def _check_local_opengl(self) -> str | None:
+        """Run the public Xpra OpenGL check and return why it failed.
+
+        RGB windows also need a real GPU and the native backend: software OpenGL
+        costs more than painting without it. They can do without, so they wait less.
+        """
+        video = production_encoding(self.client_encoding_profile) == "h264"
+        try:
+            status, stdout, _stderr = await self._run_local(
+                [str(self.config.xpra_path), "opengl"],
+                OPENGL_CAPABILITY_TIMEOUT if video else RGB_OPENGL_TIMEOUT,
+            )
+        except SSHError as error:
+            if error.code not in {"xpra_probe_timeout", "xpra_start_failed"}:
+                raise
+            status, stdout = 1, b""
+        properties = {}
+        for line in stdout.decode("utf-8", errors="replace").splitlines():
+            key, separator, value = line.partition("=")
+            if separator:
+                properties[key.strip()] = value.strip()
+        if (
+            status == 0
+            and properties.get("success", "").lower() == "true"
+            and properties.get("safe", "").lower() == "true"
+        ):
+            self.client_opengl = (
+                properties.get("enable", "true").lower() == "true"
+                and properties.get("module", "native") == "native"
+            )
+            return None
+        reason = "the public Xpra OpenGL check failed"
+        diagnostic = properties.get("error") or properties.get("message", "")
+        diagnostic = " ".join(
+            "".join(
+                character if character.isprintable() else " "
+                for character in diagnostic
+            ).split()
+        )[:256]
+        return f"{reason}: {diagnostic}" if diagnostic else reason
 
     def _disable_video(self, side: str, reason: str, *, fixable: bool = True) -> None:
         self.client_encoding_profile = DEFAULT_ENCODING_PROFILE
@@ -1099,7 +1123,9 @@ class XpraSession:
             *target,
             *static_cli_options("client", "base"),
             *network_profile(self.config.network_profile).client_options(),
-            *production_transport_options("client", self.client_encoding_profile),
+            *production_transport_options(
+                "client", self.client_encoding_profile, opengl=self.client_opengl
+            ),
             *clipboard_options(self.config.clipboard),
             *gui_options(
                 "client", self.local_notifications and self.remote_notifications

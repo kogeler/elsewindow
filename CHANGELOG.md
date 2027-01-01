@@ -44,6 +44,8 @@ All notable changes to Elsewindow are documented here.
   together with an installation or update of Xpra, and with `--audio` at any start.
 - The default `rgb` profile compresses its pixels with lz4 on both peers. The picture stays
   exact, while large windows need less bandwidth and CPU time.
+- The client of the `rgb` profile paints its windows with OpenGL when the local Xpra check finds a
+  working GPU, which takes much less CPU time for large windows. Without one it paints as before.
 
 ### Fixed
 

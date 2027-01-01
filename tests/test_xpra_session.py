@@ -565,7 +565,10 @@ async def test_capability_checks_use_public_cli_instead_of_version_numbers(
     monkeypatch.setattr(session, "_run_mux", remote)
     await session._check_remote_capabilities()
 
-    assert local_calls == [[str(session.config.xpra_path), "attach", "--help"]]
+    assert local_calls == [
+        [str(session.config.xpra_path), "attach", "--help"],
+        [str(session.config.xpra_path), "opengl"],
+    ]
     assert_remote_capability_probe(remote_calls)
 
 
@@ -674,6 +677,81 @@ async def test_native_video_local_opengl_failure_falls_back_without_changing_ser
     warning = capsys.readouterr().err
     assert "H.264 acceleration disabled" in warning
     assert "libva-drm2" in warning and "private diagnostic" not in warning
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("probe_output", "opengl"),
+    (
+        (b"success=True\nsafe=True\nmodule=native\n", True),
+        (b"success=True\nsafe=True\nenable=True\nmodule=native\n", True),
+        # software rendering, and the backend of a Wayland desktop:
+        (b"success=True\nsafe=True\nenable=False\nmodule=native\n", False),
+        (b"success=True\nsafe=True\nmodule=glarea\n", False),
+        (b"success=True\nsafe=False\nmodule=native\n", False),
+        (b"error=no display\nsuccess=False\n", False),
+        (b"timeout", False),
+    ),
+)
+async def test_rgb_client_uses_opengl_only_after_its_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    probe_output: bytes,
+    opengl: bool,
+) -> None:
+    session = XpraSession(_config(tmp_path))
+    session._wrapper = Path("/private/xpra-ssh")
+    session._remote_display = "wayland-3"
+    server = session.server_argv()
+    plain = session.attach_argv()
+    responses = iter(
+        (
+            (0, " ".join(session._local_required_options()).encode(), b""),
+            (0, probe_output, b""),
+        )
+    )
+
+    async def local(_argv: list[str], _timeout: float) -> tuple[int, bytes, bytes]:
+        result = next(responses)
+        if result[1] == b"timeout":
+            raise SSHError("xpra_probe_timeout", "optional OpenGL timed out")
+        return result
+
+    monkeypatch.setattr(session, "_run_local", local)
+    await session._check_local_capabilities()
+
+    options = production_transport_options(
+        "client", DEFAULT_ENCODING_PROFILE, opengl=opengl
+    )
+    attach = session.attach_argv()
+    assert set(options) <= set(attach)
+    assert (attach == plain) is not opengl
+    assert session.server_argv() == server
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.asyncio
+async def test_failed_local_capability_probe_ends_the_opengl_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = XpraSession(_config(tmp_path))
+    ended: list[bool] = []
+
+    async def local(argv: list[str], _timeout: float) -> tuple[int, bytes, bytes]:
+        if argv[-1] != "opengl":
+            await asyncio.sleep(0)
+            raise SSHError("xpra_start_failed", "no Xpra")
+        try:
+            await asyncio.sleep(60)
+        finally:
+            ended.append(True)
+        raise AssertionError("the check must not finish")
+
+    monkeypatch.setattr(session, "_run_local", local)
+    with pytest.raises(SSHError, match="no Xpra"):
+        await session._check_local_capabilities()
+    assert ended == [True]
 
 
 @pytest.mark.asyncio

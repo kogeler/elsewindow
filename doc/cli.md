@@ -349,8 +349,9 @@ The default is `rgb`.
 | `h264` | `h264.adaptive-alpha` |
 <!-- END GENERATED XPRA ENCODING PROFILES -->
 
-The strict RGB policy disables video codecs and CSC and uses the non-OpenGL
-client path. Its pixels are exact, and fast lz4 compression reduces the data and the CPU
+The strict RGB policy disables video codecs and CSC. The client paints its windows with
+OpenGL (`rgb.strict-opengl`) when the local `xpra opengl` check finds a working GPU, and
+without it otherwise. Its pixels are exact, and fast lz4 compression reduces the data and the CPU
 load of the transport. A large window with many pictures still needs far more bandwidth
 than H.264. The adaptive-alpha H.264 policy selects native libva H.264,
 server-side libyuv, and native client OpenGL while retaining the canonical
