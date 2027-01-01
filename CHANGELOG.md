@@ -10,16 +10,17 @@ All notable changes to Elsewindow are documented here.
 
 ### Added
 
-- Pass the pixels of local Podman and LXD containers through shared memory instead of a
-  compressed stream through pipes. Large windows that change often need much less CPU time, and
-  no GPU or encoding profile is needed for that. It is on by default; `--no-shared-memory` or
-  `ELSEWINDOW_SHARED_MEMORY=no` turns it off. SSH hosts are not affected.
+- Pass the pixels of local Podman and LXD containers through shared memory, without any encoding.
+  The picture is exact, and large windows that change often need much less CPU time. It is on by
+  default, and no encoding profile applies then, not even an explicit `h264`.
+  `--no-shared-memory` or `ELSEWINDOW_SHARED_MEMORY=no` brings back the encoded way. SSH hosts
+  are not affected.
   - Each attached session takes 256 MB of memory.
   - Podman hands the memory over as an open file, without a change of the container.
   - LXD attaches one file, never a directory, as a disk device and detaches it as soon as a process in the
     container has opened it, before a window appears. The device is removed also if Elsewindow is
     killed meanwhile. After a power failure at that moment the next session removes it.
-  - If shared memory is not available, the session warns and works as before.
+  - If shared memory is not available, the session warns and uses the encoding profile.
 
 ### Changed
 

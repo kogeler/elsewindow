@@ -51,7 +51,7 @@ are checked against the current CLI parser by the test suite.
 | `--user` | `ELSEWINDOW_USER` | — | Select the remote login user for `--host`, or the account inside a container. |
 | `--port` | `ELSEWINDOW_PORT` | `22` | Select the direct SSH port; alias ports come from OpenSSH configuration. |
 | `--env` | `ELSEWINDOW_ENV` | — | Set an application variable with `NAME=VALUE`, or copy a named local variable; repeat as needed. |
-| `--encoding-profile` | `ELSEWINDOW_ENCODING_PROFILE` | `rgb` | Select a reviewed pixel transport profile. |
+| `--encoding-profile` | `ELSEWINDOW_ENCODING_PROFILE` | `rgb` | Select a reviewed pixel transport profile. A container with [shared memory](#shared-memory) needs none. |
 | `--network-profile` | `ELSEWINDOW_NETWORK_PROFILE` | `gigabit_lan` | Select the attaching client's quality and network policy. |
 | `--clipboard` | `ELSEWINDOW_CLIPBOARD` | `both` | Select clipboard synchronization on both peers. |
 | `--transport` | `ELSEWINDOW_TRANSPORT` | `ssh` | Select the Xpra data transport: the owned SSH master or a QUIC listener. |
@@ -278,8 +278,7 @@ See the [security model](security.md) for the fixed SSH isolation policy.
 `--podman CONTAINER` and `--lxc CONTAINER` run an application of a container on this
 machine and show its windows here. The container must exist and run already; Elsewindow
 neither creates, starts nor stops it. It needs no SSH server, open port, shared socket, or
-mounted directory. Only for the [shared memory](#shared-memory) of its pixels an LXD container
-gets a device for a moment:
+mounted directory:
 
 ```bash
 elsewindow --podman toolbox --user app -- xterm
@@ -305,11 +304,12 @@ elsewindow --lxc workstation --user app -- xterm
   often lacks `python3` too, which is a question of its own before. The packages are lost
   when the container is created anew from its image.
 - **Changes.** Apart from these packages and Xpra, a session creates only the private
-  directory `/run/elsewindow/UID`, which serves as `XDG_RUNTIME_DIR` of the application.
+  directory `/run/elsewindow/UID`, which serves as `XDG_RUNTIME_DIR` of the application. An LXD
+  container also gets a device for a moment at the start, for the [shared memory](#shared-memory).
 - **Persistence.** [`--persistent`](#persistent) needs a systemd user manager in the
   container. LXD containers usually run systemd. Most Podman containers do not; there the
   session warns and becomes an ordinary one.
-- **Transport.** The pixels travel through [shared memory](#shared-memory), everything else
+- **Transport.** The pixels go through [shared memory](#shared-memory), everything else
   through the standard streams of `podman exec` or `lxc exec`. `--transport=quic` and `--port`
   are refused.
 
@@ -326,30 +326,30 @@ If the container stops, the session ends with `connection_lost`.
 
 ### Shared Memory
 
-Without it, every pixel of a container is compressed, copied through pipes, for LXD also through
-its daemon, and decompressed again. By default both Xpra peers use one area of shared memory
-instead. In a test with a 4K window that changed completely 25 times a second, Xpra then needed
-less than half of the CPU time. The picture is exact with every
-[encoding profile](#encoding-profile), and no profile or GPU is needed for that.
+The container and your desktop are on the same machine, so its windows need no network encoding. By
+default Xpra in the container puts the finished pixels into memory that both sides share, and
+the local Xpra draws them from there. Nothing is compressed, and the picture is exact. In a test
+with a changing 4K window this took less than half of the CPU time of the compressed way.
 
-Each session takes 256 MB of memory for it while it is attached. The container sees nothing of this
-machine but this area, and the area holds nothing but pixels that come from the container itself:
+**No encoding profile applies then**, not even an explicit `--encoding-profile h264`.
+`--no-shared-memory` turns shared memory off, and the pixels go through the `exec` channel as the
+[encoding profile](#encoding-profile) says. The same happens, with a warning, if shared memory is not
+available, for example because a restricted LXD project forbids disk devices.
 
-- **Podman.** The open memory is handed to one process of the account. The container's
-  configuration stays as it is.
-- **LXD.** Its `exec` cannot hand over an open file, so Elsewindow attaches **one file**, not a
-  directory, as a disk device named `elsewindow-` and a random number. A process in the container
-  opens the file, and the device and the file's name are removed at once, before a window appears.
-  For that moment only the container's root can reach the file.
-- **Removal.** A separate process removes the device, also if Elsewindow is killed in that moment. If
-  this machine loses its power just then, the device stays in the container's configuration. It is
-  optional, so the container starts nevertheless, and the next session removes it. If LXD refuses to
-  remove it, a warning names the command.
+Each attached session takes 256 MB of memory. Of this machine the container gets only this area, which
+holds nothing but the pixels of its own windows:
 
-If the area cannot be created, for example because a restricted LXD project forbids disk devices or
-memory is short, the session warns and sends the pixels through the pipes. `--no-shared-memory` does
-that without an attempt. A persistent application gets a new area with each client, and each
-client can decide anew.
+- **Podman** receives it as an open file. The configuration of the container does not change.
+- **LXD** has no such way. Elsewindow attaches one file, never a directory, as a disk device named
+  `elsewindow-` and a random number. As soon as a process in the container has opened the file, before a
+  window appears, the device and the file's name are removed; an open file works without them.
+
+The device is removed even if Elsewindow is killed at that moment. Only a power failure just then can leave
+it in the container's configuration. It does not keep the container from starting, and the next
+session removes it. If LXD refuses the removal, a warning names the command for it.
+
+The [architecture](architecture.md#shared-memory-of-the-pixels) and the
+[security model](security.md) explain the details.
 
 ## Profiles And Clipboard
 
@@ -370,7 +370,8 @@ zoom or extra Elsewindow CLI switch for these ordinary GUI features. See the
 ### Encoding Profile
 
 `--encoding-profile PROFILE` selects the pixel transport used by both peers.
-The default is `rgb`.
+The default is `rgb`. It applies to SSH hosts, and to a local container only without
+[shared memory](#shared-memory).
 
 <!-- BEGIN GENERATED XPRA ENCODING PROFILES -->
 | CLI value | Canonical transport and policy |

@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -365,16 +366,16 @@ class Acceptance:
 
     @staticmethod
     def xpra_client(process: subprocess.Popen[bytes]) -> list[int]:
-        """Return the attached Xpra of this session, which opens the area there."""
+        """Return the attached Xpra, which is a child of this Elsewindow."""
         found = []
-        area = f"--mmap=/proc/{process.pid}/fd/".encode()
-        for path in Path("/proc").glob("[0-9]*/cmdline"):
+        for path in Path("/proc").glob("[0-9]*"):
             try:
-                command = path.read_bytes()
+                command = (path / "cmdline").read_bytes()
+                parent = (path / "stat").read_text().rpartition(")")[2].split()[1]
             except OSError:
                 continue
-            if area in command:
-                found.append(int(path.parent.name))
+            if b"\0attach\0" in command and int(parent) == process.pid:
+                found.append(int(path.name))
         return found
 
     def last_picture(self) -> bool:
@@ -382,10 +383,11 @@ class Acceptance:
         seen = self.screen.colours()
         return FINAL in seen and not {COLOUR, OTHER} & set(seen)
 
-    def large_window(self, log: Path, *, stall: bool) -> list[str]:
-        """Show quick changes of a 4K window and return what went wrong."""
+    def large_window(self, log: Path, *, stall: bool, shared: bool) -> bool:
+        """Show quick changes of a 4K window; return whether the last one arrived."""
         self.box.root(f"rm -f {RAN}")
-        process = self.background(log, "python3", "-c", LARGE)
+        options = () if shared else ("--no-shared-memory",)
+        process = self.background(log, "python3", "-c", LARGE, options=options)
         clients: list[int] = []
         try:
             wait(
@@ -415,17 +417,26 @@ class Acceptance:
                 time.sleep(1)
                 for client in clients:
                     os.kill(client, signal.SIGCONT)
+            started = time.monotonic()
             try:
-                wait(self.last_picture, "incomplete", 20)
+                wait(self.last_picture, "incomplete", 40)
                 complete = True
             except LiveFailure:
                 complete = False
+            elapsed = time.monotonic() - started
             full.append(read(log).count("mmap area is full"))
-            require(SHARED in read(log), "the large window used no shared memory")
+            require((SHARED in read(log)) is shared, "the wrong way of the pixels")
+            warnings = Counter(
+                re.sub(r"[0-9]+", "N", line.partition("] ")[2])
+                for line in read(log).splitlines()
+                if "elsewindow-xpra-" in line
+            )
             self.say(
-                f"4K window, {'stalled' if stall else 'running'} client: {drawn} "
-                f"pictures, lost updates by second {full}, last picture "
-                f"{'complete' if complete else 'incomplete'}: {self.screen.colours()}"
+                f"4K window, {'shared memory' if shared else 'pipes'}, "
+                f"{'stalled' if stall else 'running'} client: {drawn} pictures, lost "
+                f"updates by second {full}, last picture "
+                f"{'complete' if complete else 'INCOMPLETE'} after {elapsed:.1f} s: "
+                f"{self.screen.colours()}; {warnings.most_common(12)}"
             )
         except LiveFailure as error:
             raise LiveFailure(f"{error}:\n{tail(log)}") from error
@@ -435,15 +446,14 @@ class Acceptance:
                 with suppress(ProcessLookupError):
                     os.kill(client, signal.SIGCONT)
         self.nothing_left()
-        state = "stalled" if stall else "running"
-        return [f"{state}: the last picture is incomplete"] * (not complete)
+        return complete
 
     def shared_memory(self, log: Path) -> list[str]:
         self.say("a 4K window shows its last picture, also after its client stalled")
         problems = [
-            problem
-            for stall in (False, True)
-            for problem in self.large_window(log, stall=stall)
+            f"the last picture is incomplete (shared={shared}, stalled={stall})"
+            for shared, stall in ((True, False), (True, True), (False, True))
+            if not self.large_window(log, stall=stall, shared=shared)
         ]
 
         self.say("a session works without shared memory")

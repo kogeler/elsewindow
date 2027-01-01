@@ -279,7 +279,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--shared-memory",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="give the pixels of a local container shared memory, which saves much CPU time; LXD attaches one file for a moment (default: on)",
+        help="pass the pixels of a local container through shared memory, without the encoding profile; LXD attaches one file for a moment (default: on)",
     )
     parser.add_argument(
         "--client-xpra-dir",

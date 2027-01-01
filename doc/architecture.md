@@ -151,7 +151,7 @@ attach work unchanged on top of it:
   gets a private wrapper in the place of `ssh` and runs `xpra _proxy` through it.
 - `podman exec` copies standard streams through conmon and Podman itself. The channel
   passes its two pipes as extra descriptors (`--preserve-fds`) instead, so the
-  application's pixels go from process to process without a copy in between. `lxc exec`
+  data goes from process to process without a copy in between. `lxc exec`
   has no such way: its streams pass the LXD daemon.
 - LXD starts a command without supplementary groups, so `setpriv` enters the account.
 - The runtime directory is `/run/elsewindow/UID`, because logind removes the account's
@@ -161,7 +161,9 @@ attach work unchanged on top of it:
 ### Shared Memory Of The Pixels
 
 `elsewindow.shared_memory` gives the two Xpra peers of a container one area of memory, which Xpra
-uses by its own `mmap` option. Each connection has a new one:
+uses by its own `mmap` option: the server writes raw pixels there and sends only their position
+through the `exec` channel. Xpra prefers the area to every encoding; only a window that is not rectangular
+still uses the encoding profile. Each connection has a new area:
 
 1. The client creates the area in its full size. A page that is missing later would kill the process
    that writes to it. For Podman the area is a sealed anonymous file (`memfd`), for LXD a file in a new
