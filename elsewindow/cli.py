@@ -276,6 +276,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="play the application's sound here; gives the remote account the whole local sound server, including the microphone",
     )
     parser.add_argument(
+        "--shared-memory",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="give the pixels of a local container shared memory, which saves much CPU time; LXD attaches one file for a moment (default: on)",
+    )
+    parser.add_argument(
         "--client-xpra-dir",
         type=_checked(xpra_directory, "Xpra directory"),
         metavar="DIRECTORY",

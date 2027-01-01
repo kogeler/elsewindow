@@ -76,6 +76,41 @@ window.connect("destroy", Gtk.main_quit)
 window.show_all()
 Gtk.main()
 """
+FINAL: Final = (171, 18, 96)
+# A 4K window that changes completely and as often as it can, then keeps one picture.
+LARGE: Final = f"""
+import time
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import GdkPixbuf, GLib, Gtk
+width, height = 3840, 2160
+def picture(colour):
+    return GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(bytes(colour) * (width * height)),
+        GdkPixbuf.Colorspace.RGB, False, 8, width, height, width * 3)
+pictures = [picture({COLOUR!r}), picture((96, 96, 18))]
+last = picture({FINAL!r})
+window, image = Gtk.Window(title="elsewindow-large"), Gtk.Image()
+window.add(image)
+window.connect("destroy", Gtk.main_quit)
+end = time.monotonic() + 10
+count = 0
+def draw():
+    global count
+    count += 1
+    if time.monotonic() > end:
+        image.set_from_pixbuf(last)
+        with open("{RAN}", "w") as stream:
+            stream.write(str(count))
+        return False
+    image.set_from_pixbuf(pictures[count % 2])
+    return True
+draw()
+window.show_all()
+GLib.timeout_add(20, draw)
+Gtk.main()
+"""
+# What Xpra's client says once both peers have verified the area.
+SHARED: Final = "enabled fast read mmap transfers"
 # Every process of a session names Xpra or the application in its command line.
 PROCESSES: Final = """
 import os
@@ -291,9 +326,9 @@ class Acceptance:
                 start_new_session=True,
             )
 
-    def window(self, log: Path) -> subprocess.Popen[bytes]:
+    def window(self, log: Path, *options: str) -> subprocess.Popen[bytes]:
         """Start the window and return once its pixels are on the screen."""
-        process = self.background(log, "python3", "-c", WINDOW)
+        process = self.background(log, "python3", "-c", WINDOW, options=options)
         try:
             wait(
                 lambda: (
@@ -312,6 +347,90 @@ class Acceptance:
         while left := self.box.processes():
             require(time.monotonic() < deadline, f"processes remained:\n{left}")
             time.sleep(0.5)
+        wait(lambda: not self.shared(), f"shared memory remained: {self.shared()}")
+
+    def shared(self) -> list[str]:
+        """Return every trace of shared memory outside open files."""
+        found = self.box.root(
+            "ls -d /run/elsewindow/shared-* /run/elsewindow/*/elsewindow-pixels-* "
+            "/run/user/*/elsewindow-pixels-* 2>/dev/null || true"
+        ).split()
+        if self.box.runtime == LXC:
+            devices = self.box.tool("config", "device", "list", self.box.name)
+            found += [name for name in devices.split() if "elsewindow-" in name]
+        return found
+
+    @staticmethod
+    def xpra_client(process: subprocess.Popen[bytes]) -> list[int]:
+        """Return the attached Xpra of this session, which opens the area there."""
+        found = []
+        area = f"--mmap=/proc/{process.pid}/fd/".encode()
+        for path in Path("/proc").glob("[0-9]*/cmdline"):
+            try:
+                command = path.read_bytes()
+            except OSError:
+                continue
+            if area in command:
+                found.append(int(path.parent.name))
+        return found
+
+    def shared_memory(self, log: Path) -> None:
+        self.say("a stalled client misses no update of a 4K window")
+        self.box.root(f"rm -f {RAN}")
+        process = self.background(log, "python3", "-c", LARGE)
+        try:
+            wait(
+                lambda: (
+                    process.poll() is not None or self.screen.find(COLOUR) is not None
+                ),
+                "the large window did not appear",
+            )
+            clients = self.xpra_client(process)
+            require(bool(clients), "the attached Xpra was not found")
+            for number, pause in ((signal.SIGSTOP, 3.0), (signal.SIGCONT, 0.0)):
+                for client in clients:
+                    os.kill(client, number)
+                time.sleep(pause)
+            wait(
+                lambda: bool(self.box.root(f"cat {RAN}", check=False)),
+                "the end of the updates",
+            )
+            wait(lambda: self.screen.filled(FINAL), "the last picture is incomplete")
+            output = log.read_text(encoding="utf-8", errors="replace")
+            require(SHARED in output, "the large window used no shared memory")
+            require("mmap area is full" not in output, "the area was too small")
+            drawn = self.box.root(f"cat {RAN}")
+            self.say(f"the large window drew {drawn} pictures in 10 seconds")
+        except LiveFailure as error:
+            raise LiveFailure(f"{error}:\n{tail(log)}") from error
+        finally:
+            kill(process)
+        self.nothing_left()
+
+        self.say("a session works without shared memory")
+        kill(self.window(log, "--no-shared-memory"))
+        require(
+            SHARED not in log.read_text(encoding="utf-8", errors="replace"),
+            "the option did not disable shared memory",
+        )
+        self.nothing_left()
+
+        if self.box.runtime == LXC:
+            self.say("the device of a lost session is removed, and no other")
+            lost = f"elsewindow-{'0' * 32}"
+            for name, source in (
+                (lost, "/nonexistent/elsewindow-shared-lost/pixels"),
+                ("other", "/etc/hostname"),
+            ):
+                self.box.tool(
+                    *("config", "device", "add", self.box.name, name, "disk"),
+                    *(f"source={source}", f"path=/mnt/{name}", "required=false"),
+                )
+            kill(self.window(log))
+            self.nothing_left()
+            devices = self.box.tool("config", "device", "list", self.box.name).split()
+            require("other" in devices, f"a foreign device was removed: {devices}")
+            self.box.tool("config", "device", "remove", self.box.name, "other")
 
     def accept(self) -> None:
         user = f"--user={ACCOUNT}"
@@ -358,6 +477,8 @@ class Acceptance:
         self.say("a window appears and takes a click")
         self.box.root(f"rm -f {RAN}")
         process = self.window(log)
+        text = log.read_text(encoding="utf-8", errors="replace")
+        require(SHARED in text, f"the pixels used no shared memory:\n{tail(log)}")
         spot = self.screen.find(COLOUR)
         assert spot is not None
         self.screen.click(*spot)
@@ -373,6 +494,8 @@ class Acceptance:
             self.box.root(f"stat --format=%a /run/elsewindow/{uid}") == "700",
             "the runtime directory did not become private again",
         )
+
+        self.shared_memory(log)
 
         self.say("an application that gives up at once is explained")
         # Podman's container names its own account, so nobody has to select it.

@@ -146,7 +146,8 @@ when changing the consumed Xpra version.
 | `audio`, `webcam`, `gstreamer`, `bell` | Keep disabled; no device forwarding or system bell. The opt-in [`--audio`](cli.md#sound) does not use Xpra: it forwards a PulseAudio socket through SSH. |
 | `xsettings`, `gsettings-sync` | Keep desktop-settings synchronization disabled; do not copy the local desktop's configuration into the remote account. |
 | `start-new-commands`, `mdns`, `ssl-upgrade`, `websocket-upgrade`, `ssh-upgrade`, `rfb-upgrade`, `rdp-upgrade` | Keep disabled; no extra command startup, discovery, or transport upgrades. |
-| `mmap`, `sharing`, `lock`, `remote-logging` | Keep the minimal policy; use the selected transport and the product's own labeled journal stream, without enabling Xpra sharing or extra session locking. |
+| `mmap` | Keep disabled for SSH hosts. For a local container give both peers one explicit path to the [shared memory](cli.md#shared-memory) of the connection; Xpra never chooses a file itself. |
+| `sharing`, `lock`, `remote-logging` | Keep the minimal policy; use the selected transport and the product's own labeled journal stream, without enabling Xpra sharing or extra session locking. |
 | `system-tray` | Load the client tray helper required by the current notification presenter; explicitly disable application tray forwarding on the server. |
 | `tray`, `splash`, `headerbar`, `border` | Keep Xpra's extra UI disabled. Native window decorations are unaffected. |
 | `key-shortcut`, `keyboard-raw` | Keep Xpra hotkeys and raw keycodes disabled, preserving application shortcuts and translated keyboard input. |

@@ -53,6 +53,7 @@ from .log_transport import LogTransportError, RemoteLogChannel
 from .persistent import ERRORS as PERSISTENT_ERRORS
 from .persistent import PersistentSession
 from .provision import LocalHost, MuxHost, Provisioner, provide_python, terminal
+from .shared_memory import SharedMemoryError, SharedPixels
 
 LOCAL_PROCESS_STOP_TIMEOUT = 5.0
 # A stopping container ends all its processes, but not in a fixed order.
@@ -302,6 +303,7 @@ def build_server_argv(
     application_environment: tuple[tuple[str, str], ...] = (),
     xpra: str = XPRA_LOCATION,
     sound: dict[str, str] | None = None,
+    pixels: str | None = None,
 ) -> tuple[str, ...]:
     """Build one production Wayland server command from the mirrored profile."""
     child = application_argv(
@@ -323,6 +325,7 @@ def build_server_argv(
         *clipboard_options(clipboard),
         *gui_options("server", notifications),
         *SERVER_SECURITY_OPTIONS,
+        *(() if pixels is None else (f"--mmap={pixels}",)),
     )
 
 
@@ -604,6 +607,7 @@ class XpraSession:
         self._audio_forwarded = False
         self._audio_channel: asyncio.subprocess.Process | None = None
         self._audio_service: asyncio.Task[None] | None = None
+        self._pixels: SharedPixels | None = None
 
     @property
     def quic(self) -> bool:
@@ -1029,7 +1033,45 @@ class XpraSession:
             application_environment=self.config.application_environment,
             xpra=self.config.server_xpra,
             sound=self._audio_environment,
+            pixels=self._pixels_link(),
         )
+
+    def _pixels_link(self) -> str | None:
+        """Return where a container's server looks for the area of its client.
+
+        It is there also for a client without an area, because a later one of a
+        persistent server may have one.
+        """
+        if self.container is None:
+            return None
+        return f"{self.container.xdg_runtime_dir}/elsewindow-pixels-{self.session_id}"
+
+    async def _open_shared_memory(self) -> None:
+        """Give a container's pixels a shared area; without one they take the pipe."""
+        link = self._pixels_link()
+        if link is None or not self.config.shared_memory:
+            return
+        assert self.container is not None
+        self._pixels = SharedPixels(self.container, link, _private_runtime())
+        try:
+            await self._pixels.open()
+        except SharedMemoryError as error:
+            self.journal.emit(
+                PRIORITIES["warning"],
+                f"Shared memory is not available: {error}. The session continues "
+                "without it and needs more CPU time; --no-shared-memory avoids the "
+                "attempt.",
+            )
+            await self._close_shared_memory()
+        else:
+            self.journal.emit(
+                PRIORITIES["info"], "the pixels of the container use shared memory"
+            )
+
+    async def _close_shared_memory(self) -> None:
+        pixels, self._pixels = self._pixels, None
+        if pixels is not None and (warning := await pixels.close()) is not None:
+            self.journal.emit(PRIORITIES["warning"], warning)
 
     def _capture_remote_display(self) -> None:
         """Capture the selected display published by Xpra."""
@@ -1131,6 +1173,7 @@ class XpraSession:
                 "client", self.local_notifications and self.remote_notifications
             ),
             *CLIENT_SECURITY_OPTIONS,
+            *(() if self._pixels is None else (f"--mmap={self._pixels.client_path}",)),
             *transport,
         ]
 
@@ -1334,6 +1377,7 @@ class XpraSession:
                     persistent=True,
                     application_environment=self.config.application_environment,
                     xpra=self.config.server_xpra,
+                    pixels=self._pixels_link(),
                 ),
                 server_features=features,
                 quic_listener=None
@@ -2135,6 +2179,7 @@ class XpraSession:
                 await self._prepare_quic_attach()
             elif self.persistent is not None and self.persistent.record.get("quic"):
                 self._resume_notices(self.persistent.record["quic"])
+            await self._open_shared_memory()
             await self._start_client()
             if self.quic:
                 await self._confirm_quic_attach()
@@ -2154,6 +2199,7 @@ class XpraSession:
         finally:
             await _terminate_local(self.client)
             await self._finish_client_drains()
+            await self._close_shared_memory()
             if self.remote is not None:
                 await self.remote.close()
             if self.quic:

@@ -3,8 +3,9 @@
 
 """Existing local Podman and LXD containers in the place of an SSH host.
 
-Every channel is one ``podman exec`` or ``lxc exec`` process. Nothing listens, no
-socket is shared, and the configuration of the container stays as it is.
+Every channel is one ``podman exec`` or ``lxc exec`` process. Nothing listens and no
+socket is shared. Only ``shared_memory`` touches the configuration of an LXD container,
+for one moment.
 """
 
 from __future__ import annotations
@@ -75,6 +76,10 @@ exec cat >/dev/null
 # Extra descriptors reach the container directly, so the channel uses those.
 OUTSIDE = 'exec 3<&0 4>&1 </dev/null >/dev/null; exec "$@"'
 INSIDE = 'exec <&3 >&4 3<&- 4>&-; exec /bin/sh -c "$1"'
+# The same with one open file of this process, which becomes descriptor 5.
+OUTSIDE_WITH_FILE = (
+    'exec 3<&0 4>&1 5<>"/dev/fd/$1" </dev/null >/dev/null; shift; exec "$@"'
+)
 
 
 def validate_container(runtime: str, value: str) -> str:
@@ -169,7 +174,7 @@ class ContainerMaster:
         self.system = ""
         self.python = False
         self.xdg_runtime_dir = ""
-        self._program = Path(spec.runtime)
+        self.program = Path(spec.runtime)
         # Podman's ID replaces the name, which could move to another container.
         self._target = spec.name
         self._stderr = BoundedTail()
@@ -190,7 +195,7 @@ class ContainerMaster:
 
     def _exec(self, *options: str, root: bool) -> list[str]:
         """Enter the container as its root or as the session's account."""
-        argv = [str(self._program), "exec", *options]
+        argv = [str(self.program), "exec", *options]
         if root:
             user = ["--user", "0"]
             return [*argv, *(user if self.spec.runtime == PODMAN else ())]
@@ -207,14 +212,14 @@ class ContainerMaster:
         """Return what follows the options up to the shell inside."""
         if self.spec.runtime == PODMAN:
             return [self._target]
-        if root:
-            return [self._target, "--"]
+        return [self._target, "--", *(() if root else self.account_argv())]
+
+    def account_argv(self) -> list[str]:
+        """Return what turns a command of the container's root into the account's."""
         account = self.account
         assert account is not None
         # LXD itself would leave the account without its supplementary groups.
         return [
-            self._target,
-            "--",
             "/usr/bin/setpriv",
             f"--reuid={account.uid}",
             f"--regid={account.gid}",
@@ -247,6 +252,18 @@ class ContainerMaster:
     def command_argv(self, remote_program: str) -> list[str]:
         """Run one program as the account."""
         return [*self._channel(root=False), remote_program]
+
+    def descriptor_argv(self, descriptor: int, program: str) -> list[str]:
+        """Run one program as Podman's account with this open file as descriptor 5.
+
+        The started process has to inherit the descriptor under its own number.
+        """
+        return [
+            *("/bin/sh", "-c", OUTSIDE_WITH_FILE, "elsewindow", str(descriptor)),
+            *self._exec("--preserve-fds=3", root=False),
+            *self._command(root=False),
+            *("/bin/sh", "-c", INSIDE, "elsewindow", program),
+        ]
 
     def root_argv(self, program: str) -> list[str]:
         """Run one program as the container's root."""
@@ -292,7 +309,7 @@ class ContainerMaster:
 
     async def start(self) -> None:
         """Open the container once; it must exist and run already."""
-        self._program = find_runtime(self.spec.runtime)
+        self.program = find_runtime(self.spec.runtime)
         self.runtime_dir = Path(tempfile.mkdtemp(prefix="elsewindow-container-"))
         try:
             async with asyncio.timeout(self.connect_timeout):
@@ -344,7 +361,7 @@ class ContainerMaster:
     async def _inspect(self) -> tuple[str, str]:
         """Return the ID of a Podman container and the account of its image."""
         process = await asyncio.create_subprocess_exec(
-            str(self._program),
+            str(self.program),
             "container",
             "inspect",
             "--format",
@@ -358,7 +375,7 @@ class ContainerMaster:
         try:
             stdout, stderr = await process.communicate()
         finally:
-            await _stop(process)
+            await stop_process(process)
         identity, _separator, user = stdout.decode(errors="replace").partition(" ")
         if process.returncode or re.fullmatch(r"[0-9a-f]{64}", identity) is None:
             raise self._failure(stderr)
@@ -441,7 +458,7 @@ class ContainerMaster:
                 process.stdin.close()
             with suppress(TimeoutError):
                 await asyncio.wait_for(process.wait(), CLOSE_TIMEOUT)
-            await _stop(process)
+            await stop_process(process)
         if self._drain is not None:
             self._drain.cancel()
             await asyncio.gather(self._drain, return_exceptions=True)
@@ -449,7 +466,7 @@ class ContainerMaster:
             shutil.rmtree(self.runtime_dir, ignore_errors=True)
 
 
-async def _stop(process: asyncio.subprocess.Process) -> None:
+async def stop_process(process: asyncio.subprocess.Process) -> None:
     if process.returncode is None:
         with suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)

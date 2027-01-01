@@ -68,6 +68,9 @@ elsewindow --podman toolbox --user app -- xterm
 elsewindow --lxc workstation --user app -- xterm
 ```
 
+Their pixels use [shared memory](doc/cli.md#shared-memory) instead of a compressed stream, which saves
+much CPU time.
+
 Add [`--audio`](doc/cli.md#sound) to hear the application, of an SSH host or a container. The option
 gives the remote account the whole local sound server, including the microphone:
 

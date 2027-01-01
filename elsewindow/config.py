@@ -112,6 +112,8 @@ class XpraConfig:
     audio: bool = False
     # Whether only the environment asked for it, which is easily forgotten.
     audio_by_alias: bool = False
+    # Only for the pixels of a local container.
+    shared_memory: bool = True
 
     @classmethod
     def from_namespace(cls, args: argparse.Namespace) -> XpraConfig:
@@ -280,6 +282,7 @@ class XpraConfig:
             quic_binds=quic_binds,
             quic_host=quic_host,
             audio=args.audio,
+            shared_memory=args.shared_memory,
         )
 
     @property

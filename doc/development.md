@@ -115,6 +115,11 @@ session of LXD also after the client was killed. Further cases cover refused nam
 container, and persistence: LXD containers run systemd and keep the application, while
 the Podman ones do not and fall back to an ordinary session.
 
+The pixels have to use shared memory. A 4K window then changes as fast as it can while its client is
+stopped for three seconds, and its last picture has to be complete. After every session, also a killed one,
+no device, link or file of the area may remain, and a planted abandoned device has to
+disappear while a foreign one stays.
+
 Podman or LXD is a part of the tested path, so unlike the other gates this one uses the
 machine itself as the client. It needs Xvfb, PulseAudio, Xpra's client packages and the selected
 runtime, names missing packages, and changes nothing outside its own containers and a

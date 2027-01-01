@@ -59,6 +59,7 @@ are checked against the current CLI parser by the test suite.
 | `--quic-bind` | `ELSEWINDOW_QUIC_BIND` | — | Restrict a new QUIC listener to literal remote addresses; repeat as needed. Without it, every IPv4 and IPv6 address. |
 | `--quic-host` | `ELSEWINDOW_QUIC_HOST` | — | Select the host the client reaches over QUIC instead of the SSH host or alias `HostName`. |
 | `--audio`, `--no-audio` | `ELSEWINDOW_AUDIO` | disabled | [Play the application's sound](#sound) here. Gives the remote account the whole local sound server, including the microphone. |
+| `--shared-memory`, `--no-shared-memory` | `ELSEWINDOW_SHARED_MEMORY` | enabled | Pass the pixels of a local container through [shared memory](#shared-memory). Without effect for an SSH host. |
 | `--client-xpra-dir` | `ELSEWINDOW_CLIENT_XPRA_DIR` | `~/.local/bin` | [Directory](#directories) of the standalone Xpra on the client. |
 | `--server-xpra-dir` | `ELSEWINDOW_SERVER_XPRA_DIR` | `~/.local/bin` | [Directory](#directories) of the standalone Xpra on the remote host. |
 | `--xpra-upgrade` | `ELSEWINDOW_XPRA_UPGRADE` | — | Put the newest Xpra release, or the one named by the value, [on both hosts](#releases-and-updates). |
@@ -276,8 +277,9 @@ See the [security model](security.md) for the fixed SSH isolation policy.
 
 `--podman CONTAINER` and `--lxc CONTAINER` run an application of a container on this
 machine and show its windows here. The container must exist and run already; Elsewindow
-neither creates, starts, stops nor reconfigures it. It needs no SSH server, open port,
-shared socket, or mounted directory:
+neither creates, starts nor stops it. It needs no SSH server, open port, shared socket, or
+mounted directory. Only for the [shared memory](#shared-memory) of its pixels an LXD container
+gets a device for a moment:
 
 ```bash
 elsewindow --podman toolbox --user app -- xterm
@@ -307,8 +309,9 @@ elsewindow --lxc workstation --user app -- xterm
 - **Persistence.** [`--persistent`](#persistent) needs a systemd user manager in the
   container. LXD containers usually run systemd. Most Podman containers do not; there the
   session warns and becomes an ordinary one.
-- **Transport.** The Xpra data travels through the standard streams of `podman exec` or
-  `lxc exec`. `--transport=quic` and `--port` are refused.
+- **Transport.** The pixels travel through [shared memory](#shared-memory), everything else
+  through the standard streams of `podman exec` or `lxc exec`. `--transport=quic` and `--port`
+  are refused.
 
 [`--audio`](#sound) works here as with an SSH host. These errors belong to containers alone:
 
@@ -320,6 +323,33 @@ elsewindow --lxc workstation --user app -- xterm
 | `container_failed` | The container runs, but did not answer in time or could not prepare the session. |
 
 If the container stops, the session ends with `connection_lost`.
+
+### Shared Memory
+
+Without it, every pixel of a container is compressed, copied through pipes, for LXD also through
+its daemon, and decompressed again. By default both Xpra peers use one area of shared memory
+instead. In a test with a 4K window that changed completely 25 times a second, Xpra then needed
+less than half of the CPU time. The picture is exact with every
+[encoding profile](#encoding-profile), and no profile or GPU is needed for that.
+
+Each session takes 256 MB of memory for it while it is attached. The container sees nothing of this
+machine but this area, and the area holds nothing but pixels that come from the container itself:
+
+- **Podman.** The open memory is handed to one process of the account. The container's
+  configuration stays as it is.
+- **LXD.** Its `exec` cannot hand over an open file, so Elsewindow attaches **one file**, not a
+  directory, as a disk device named `elsewindow-` and a random number. A process in the container
+  opens the file, and the device and the file's name are removed at once, before a window appears.
+  For that moment only the container's root can reach the file.
+- **Removal.** A separate process removes the device, also if Elsewindow is killed in that moment. If
+  this machine loses its power just then, the device stays in the container's configuration. It is
+  optional, so the container starts nevertheless, and the next session removes it. If LXD refuses to
+  remove it, a warning names the command.
+
+If the area cannot be created, for example because a restricted LXD project forbids disk devices or
+memory is short, the session warns and sends the pixels through the pipes. `--no-shared-memory` does
+that without an attempt. A persistent application gets a new area with each client, and each
+client can decide anew.
 
 ## Profiles And Clipboard
 

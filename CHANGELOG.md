@@ -6,6 +6,27 @@ All notable changes to Elsewindow are documented here.
 
 ## Unreleased
 
+## [0.7.0] - 2027-01-01
+
+### Added
+
+- Pass the pixels of local Podman and LXD containers through shared memory instead of a
+  compressed stream through pipes. Large windows that change often need much less CPU time, and
+  no GPU or encoding profile is needed for that. It is on by default; `--no-shared-memory` or
+  `ELSEWINDOW_SHARED_MEMORY=no` turns it off. SSH hosts are not affected.
+  - Each attached session takes 256 MB of memory.
+  - Podman hands the memory over as an open file, without a change of the container.
+  - LXD attaches one file, never a directory, as a disk device and detaches it as soon as a process in the
+    container has opened it, before a window appears. The device is removed also if Elsewindow is
+    killed meanwhile. After a power failure at that moment the next session removes it.
+  - If shared memory is not available, the session warns and works as before.
+
+### Changed
+
+- Exit the applications of persistent sessions in containers before this update. Their server has
+  a new option, so a session of 0.6.0 keeps running but is refused with
+  `persistent_configuration_mismatch`. Persistent sessions of SSH hosts are not affected.
+
 ## [0.6.0] - 2026-12-30
 
 ### Added

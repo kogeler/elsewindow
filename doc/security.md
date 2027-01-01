@@ -14,13 +14,22 @@ upgrade, Xpra's audio, webcam, printing, file transfer, URL opening,
 and automatic reconnection are disabled.
 
 For a [local container](cli.md#local-containers) the authority is your existing access to
-Podman or LXD instead of SSH, and Elsewindow adds none. All data stays in pipes, and for
-LXD in its local socket. Elsewindow enters the container as its root for three
-purposes only: to prepare the account's runtime directory, to install packages after your
-consent, and to enable linger after your consent. The application runs as an ordinary
+Podman or LXD instead of SSH, and Elsewindow adds none. All data stays in pipes, for
+LXD in its local socket, and the pixels in [shared memory](cli.md#shared-memory). Elsewindow enters
+the container as its root for four purposes only: to prepare the account's runtime directory, to
+install packages after your consent, to enable linger after your consent, and to open the shared
+memory in LXD. The application runs as an ordinary
 account, never as root. The container cannot start anything on this machine, but its
 application can use the clipboard and notifications like that of any remote host, so a
 container isolates less while its windows are shown here.
+
+The shared memory is one new file for each connection. It has no name once both sides have opened it, and
+nobody can find it through a directory. Processes of the same account and the root of either side can
+reach it, as they can reach the windows' pixels anyway. It carries only pixels from the container to
+this machine. The container can write anything into it, so the worst outcome is a wrong picture in its
+own windows: Xpra checks every position it reads. The area of Podman cannot be shortened. LXD needs an
+ordinary file, which a hostile container could shorten; that ends its own client and nothing else.
+No directory of this machine is ever attached to a container.
 
 Application notifications and clipboard synchronization are the reviewed
 auxiliary data channels. Notifications are forwarded by default and can expose

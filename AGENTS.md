@@ -20,6 +20,8 @@ application's source tree.
   `quic.py` owns the opt-in QUIC data plane shared by both hosts: listener
   policy, TLS material, the one-time secret and the remote listener checks.
   `container.py` owns local Podman and LXD containers in the place of an SSH host.
+  `shared_memory.py` owns the shared area of a container's pixels, and with it the one
+  device that an LXD container gets for a moment.
   `audio.py` owns the opt-in sound path on both hosts: the relay, the one forwarding
   request, the container's channel, and the remote directory.
   `desktop.py` owns optional desktop prerequisites and foreground portal helpers.
@@ -127,10 +129,13 @@ alone, and `PULSE_SERVER`, which names the local sound server for `--audio`.
   a silent fallback to SSH. Control commands, logs, the heartbeat and
   persistent operations stay on the master in both transports.
 - A local container replaces the SSH host only through `ContainerMaster`, one `exec`
-  process for each channel. The container must exist and run. Never create, start, stop or
-  reconfigure it, mount anything, share a socket or open a port. Enter it as root only for the
-  runtime directory, consented packages and consented linger; the application never runs
-  as root. A container without systemd gets ordinary sessions only.
+  process for each channel. The container must exist and run. Never create, start or stop
+  it, share a socket or open a port. Its configuration stays untouched except for the shared memory
+  of its pixels: LXD gets one new file, never a directory, as an optional disk device, only
+  until a process inside has opened it, and a process that outlives Elsewindow removes it. Podman
+  gets an open descriptor and no mount. Without shared memory, warn and use the pipes. Enter it as
+  root only for the runtime directory, this file, consented packages and consented linger; the
+  application never runs as root. A container without systemd gets ordinary sessions only.
 - Forward sound only with `--audio`: one Unix socket through the owned master, never through
   Xpra, TCP or another connection. Only `audio.control_argv` may omit `ClearAllForwardings`,
   and only together with `-F none`, since the operator's configuration can name forwardings of

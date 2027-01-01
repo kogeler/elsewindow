@@ -44,6 +44,7 @@ PACKAGE_FILES = {
     "quic.py",
     "session.py",
     "session_bus.py",
+    "shared_memory.py",
     "terminal.py",
     "xpra_host.py",
     "xpra_release.py",

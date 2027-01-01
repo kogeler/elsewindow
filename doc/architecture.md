@@ -158,6 +158,30 @@ attach work unchanged on top of it:
   own one when its last login ends. Only a persistent session uses that one, which
   lingering keeps.
 
+### Shared Memory Of The Pixels
+
+`elsewindow.shared_memory` gives the two Xpra peers of a container one area of memory, which Xpra
+uses by its own `mmap` option. Each connection has a new one:
+
+1. The client creates the area in its full size. A page that is missing later would kill the process
+   that writes to it. For Podman the area is a sealed anonymous file (`memfd`), for LXD a file in a new
+   directory of the private runtime directory.
+2. A small process of the account, the holder, gets it as an open file. `podman exec` passes the
+   descriptor. For LXD a shell of the container's root waits until the file is attached as a disk device,
+   opens it, waits until the device is detached, and then becomes the holder.
+3. The holder points the link `elsewindow-pixels-SESSION` in the runtime directory to its descriptor.
+   The server's command line names this link, and Xpra opens it for each new client. So the
+   command line stays the same when a persistent server gets a new client with a new area.
+4. The local Xpra opens the same file through the descriptor of Elsewindow itself.
+
+LXD detaches a mount lazily, so a file that is already open stays usable. The device is therefore needed only
+during step 2. A guard process attaches and detaches it: it has a session of its own, ignores signals,
+and detaches when its input ends, so the death of Elsewindow triggers the removal. The guard
+also holds a lock on the file, by which the next session tells an abandoned device from one in use.
+
+Xpra drops an update for which it finds no room in the area. Its size therefore holds seven complete
+4K pictures, and the container gate stops a client during such updates and compares the last picture.
+
 ## Xpra On Both Hosts
 
 Both hosts run one release of the maintained fork's standalone Xpra, by default

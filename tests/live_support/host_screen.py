@@ -89,6 +89,14 @@ class HostScreen:
         ]
         return found[len(found) // 2] if len(found) >= 16 else None
 
+    def filled(self, colour: tuple[int, int, int]) -> bool:
+        """Whether the whole screen has exactly this colour."""
+        return all(
+            self.colour(x, y) == colour
+            for y in range(0, HEIGHT, 8)
+            for x in range(0, WIDTH, 8)
+        )
+
     def click(self, x: int, y: int) -> None:
         x11 = ctypes.CDLL("libX11.so.6")
         xtst = ctypes.CDLL("libXtst.so.6")
