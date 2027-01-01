@@ -385,10 +385,15 @@ class Acceptance:
         seen = self.screen.colours()
         return FINAL in seen and not {COLOUR, OTHER} & set(seen)
 
-    def large_window(self, log: Path, *, stall: bool, shared: bool) -> bool:
+    def large_window(
+        self, log: Path, *, stall: bool, shared: bool, debug: bool = False
+    ) -> bool:
         """Show quick changes of a 4K window; return whether the last one arrived."""
         self.box.root(f"rm -f {RAN}")
-        options = () if shared else ("--no-shared-memory",)
+        options = (
+            *(() if shared else ("--no-shared-memory",)),
+            *(("--log-level=debug",) if debug else ()),
+        )
         process = self.background(log, "python3", "-c", LARGE, options=options)
         clients: list[int] = []
         try:
@@ -420,6 +425,7 @@ class Acceptance:
                 for client in clients:
                     os.kill(client, signal.SIGCONT)
             started = time.monotonic()
+            resumed = log.stat().st_size
             try:
                 wait(self.last_picture, "incomplete", 40)
                 complete = True
@@ -431,8 +437,12 @@ class Acceptance:
             warnings = Counter(
                 re.sub(r"[0-9]+", "N", line.partition("] ")[2])
                 for line in read(log).splitlines()
-                if "elsewindow-xpra-" in line
+                if "elsewindow-xpra-" in line and re.search("Warning|Error", line)
             )
+            if debug and not complete:
+                with log.open("rb") as stream:
+                    stream.seek(resumed)
+                    evidence(stream.read().decode(errors="replace"))
             self.say(
                 f"4K window, {'shared memory' if shared else 'pipes'}, "
                 f"{'stalled' if stall else 'running'} client: {drawn} pictures, lost "
@@ -452,11 +462,18 @@ class Acceptance:
 
     def shared_memory(self, log: Path) -> list[str]:
         self.say("a 4K window shows its last picture, also after its client stalled")
-        problems = [
-            f"the last picture is incomplete (shared={shared}, stalled={stall})"
-            for shared, stall in ((True, False), (True, True), (False, True))
-            if not self.large_window(log, stall=stall, shared=shared)
-        ]
+        problems = []
+        for shared, stall in ((True, False), (True, True), (False, True)):
+            if self.large_window(log, stall=stall, shared=shared):
+                continue
+            problems.append(
+                f"the last picture is incomplete (shared={shared}, stalled={stall})"
+            )
+            # Again with every message of Xpra, until one run shows the reason.
+            any(
+                not self.large_window(log, stall=stall, shared=shared, debug=True)
+                for _attempt in range(3)
+            )
 
         self.say("a session works without shared memory")
         kill(self.window(log, "--no-shared-memory"))
@@ -679,6 +696,21 @@ def kill(process: subprocess.Popen[bytes]) -> None:
 
 def read(log: Path) -> str:
     return log.read_text(encoding="utf-8", errors="replace")
+
+
+def evidence(text: str) -> None:
+    """Print what both Xpra said about updates, from the start and the end."""
+    lines = [
+        re.sub(r"\[session=[0-9a-f]+\] ", "", line)[:300]
+        for line in text.splitlines()
+        if re.search(
+            "elsewindow-xpra-.*(delayed|backlog| ack|mmap|damage|draw|paint|"
+            "Warning|Error|cancel|suspend)",
+            line,
+        )
+    ]
+    shown = lines if len(lines) <= 400 else [*lines[:250], "...", *lines[-150:]]
+    print("container: evidence:\n" + "\n".join(shown), file=sys.stderr, flush=True)
 
 
 def tail(log: Path) -> str:
