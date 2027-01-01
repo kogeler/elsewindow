@@ -221,6 +221,51 @@ def test_package_commands_never_remove_and_use_sudo_only_for_an_account() -> Non
         assert install[-1] == "libgl1"
 
 
+@pytest.mark.parametrize(
+    ("answer", "groups", "expected"),
+    [
+        ("exit 0", (), "sudo"),
+        # sudo-rs knows the rules of an account before it asks for a password.
+        ("echo 'sudo: interactive authentication is required' >&2; exit 1", (), "sudo"),
+        ("echo 'sudo: Sorry, user x may not run sudo on y.' >&2; exit 1", (), "denied"),
+        # The original asks everybody first, so that only the groups can tell.
+        ("echo 'sudo: a password is required' >&2; exit 1", ("sudo",), "sudo"),
+        ("echo 'sudo: a password is required' >&2; exit 1", ("users",), "denied"),
+        ("exec sleep 60", ("users",), "denied"),
+        ("exec sleep 60", ("sudo",), "sudo"),
+    ],
+)
+def test_the_right_to_use_sudo_is_known_before_a_question(
+    answer: str,
+    groups: tuple[str, ...],
+    expected: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    called = tmp_path / "called"
+    sudo = tmp_path / "sudo"
+    sudo.write_text(f'#!/bin/sh\necho "$@" > {called}\n{answer}\n', encoding="utf-8")
+    sudo.chmod(0o755)
+    monkeypatch.setattr(xpra_host, "SUDO", str(sudo))
+    monkeypatch.setattr(xpra_host, "SUDO_TIMEOUT", 0.5)
+    monkeypatch.setattr(xpra_host.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(xpra_host, "_groups", lambda: frozenset(groups))
+    request = {"directory": "~/bin"}
+    assert xpra_host.perform("privilege", request) == {"privilege": expected}
+    # It only asks about the command, and can neither run it nor wait for a password.
+    assert {"--non-interactive", "--list"} <= set(called.read_text().split())
+
+
+def test_root_and_a_host_without_sudo_need_no_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(xpra_host, "SUDO", str(tmp_path / "absent"))
+    for user, expected in ((0, "root"), (1000, "none")):
+        monkeypatch.setattr(xpra_host.os, "geteuid", lambda user=user: user)
+        assert xpra_host.privilege() == expected
+    assert xpra_host._groups()
+
+
 def test_the_state_describes_the_whole_host(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

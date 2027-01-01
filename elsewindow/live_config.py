@@ -80,6 +80,8 @@ ENCODING_PROFILE_POLICIES = {
     "rgb": ("rgb", "strict"),
     "h264": ("h264", "adaptive-alpha"),
 }
+# The policies of a client whose OpenGL works; the other profiles have only one.
+OPENGL_POLICIES = {"rgb": "strict-opengl"}
 DEFAULT_ENCODING_PROFILE = next(iter(ENCODING_PROFILE_POLICIES))
 
 
@@ -458,12 +460,19 @@ def production_encoding(profile: str) -> str:
         ) from error
 
 
-def production_transport_options(role: str, profile: str) -> tuple[str, ...]:
-    """Render the reviewed strict RGB or universal adaptive-alpha H.264 profile."""
+def production_transport_options(
+    role: str, profile: str, *, opengl: bool = False
+) -> tuple[str, ...]:
+    """Render the reviewed strict RGB or universal adaptive-alpha H.264 profile.
+
+    `opengl` states that the OpenGL of the client has passed its check.
+    """
     try:
         encoding, policy = ENCODING_PROFILE_POLICIES[profile]
     except KeyError as error:
         raise LiveConfigError(
             f"unsupported production encoding profile: {profile}"
         ) from error
+    if opengl:
+        policy = OPENGL_POLICIES.get(profile, policy)
     return transport_options(role, encoding, policy)

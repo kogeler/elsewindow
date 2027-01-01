@@ -32,6 +32,7 @@ ERRORS = {
     "persistent_identity_mismatch": "the existing persistent service does not match its recorded ownership",
     "persistent_configuration_mismatch": "the existing session uses different server, clipboard or logging settings, or an older helper; use compatible settings or exit the application first",
     "persistent_environment_mismatch": "the existing session uses different application environment values; reconnect with its original --env values or exit the application first",
+    "persistent_audio_mismatch": "the existing session was started without --audio, and the environment of a running application cannot change; reconnect without --audio or exit the application first",
     "journal_unavailable": "the remote system journal is unavailable",
     "persistent_busy": "the persistent service is still starting or stopping; retry shortly",
     "persistent_stop_failed": "could not stop the persistent sessions that use the Xpra to replace; exit their applications first",
@@ -268,28 +269,37 @@ class PersistentSession:
         requested_server: tuple[str, ...] | None = None,
         server_features: dict[str, Any] | None = None,
         quic_listener: dict[str, Any] | None = None,
-    ) -> None:
-        """Create or select the service; a new one gets any requested listener."""
+        audio: bool = False,
+        existing: bool = False,
+    ) -> bool:
+        """Create or select the service; a new one gets any requested listener.
+
+        With ``existing`` nothing is created, and False says that none runs.
+        """
         if not self._prepared:
             await self._check_prerequisites()
-        self._record(
-            await self.call(
-                "ensure",
-                {
-                    "application": list(application),
-                    "application_environment": self.application_environment,
-                    "server": _server_template(server),
-                    "requested_server": _server_template(requested_server or server),
-                    "server_features": server_features,
-                    "quic": quic_listener,
-                },
-            )
+        result = await self.call(
+            "ensure",
+            {
+                "application": list(application),
+                "application_environment": self.application_environment,
+                "server": _server_template(server),
+                "requested_server": _server_template(requested_server or server),
+                "server_features": server_features,
+                "quic": quic_listener,
+            }
+            | ({"audio": True} if audio else {})
+            | ({"existing": True} if existing else {}),
         )
+        if existing and result == {"absent": True}:
+            return False
+        self._record(result)
         state = "started" if self.record["created"] else "resuming"
         self.journal.emit(
             PRIORITIES["info"],
             f"{state} persistent session; disconnecting will leave it running",
         )
+        return True
 
     def _record(self, result: dict[str, Any]) -> None:
         for name, pattern in (
@@ -313,6 +323,7 @@ class PersistentSession:
             )
             or result.get("session_name") != f"elsewindow-{result['key'][:16]}"
             or not isinstance(result.get("created"), bool)
+            or not isinstance(result.get("audio", False), bool)
             or not _valid_listener(result)
         ):
             raise SSHError(

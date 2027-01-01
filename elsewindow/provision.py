@@ -27,7 +27,11 @@ STATE_TIMEOUT = 60.0
 # A slow line needs many minutes for a build; a stalled one ends much earlier.
 DOWNLOAD_TIMEOUT = 3600.0
 MAX_REPLY = 64 * 1024
-NO_SUDO = "there is no sudo to install them; ask its administrator to run"
+# Why Elsewindow cannot install packages on a host, whatever the answer would be.
+UNPRIVILEGED = {
+    "none": "there is no sudo to install them; ask its administrator to run",
+    "denied": "this account may not use sudo there; ask its administrator to run",
+}
 SUPPORTED = "Debian 13 and Ubuntu 26.04 on amd64 and arm64"
 
 
@@ -37,6 +41,8 @@ class Host(Protocol):
     label: str
     role: str
     directory: str
+    # Whether run_in_terminal is root already and needs no sudo.
+    root: bool
 
     async def run(
         self, arguments: tuple[str, ...], timeout: float
@@ -62,6 +68,7 @@ class LocalHost:
 
     label = "local"
     role = "client"
+    root = False
 
     def __init__(self, directory: str) -> None:
         self.directory = directory
@@ -114,7 +121,7 @@ class LocalHost:
 
 
 class MuxHost:
-    """The remote account, through the owned SSH master."""
+    """The remote account, through the owned SSH master or the container."""
 
     label = "remote"
     role = "server"
@@ -124,8 +131,11 @@ class MuxHost:
         directory: str,
         mux: Callable[[str, float], Awaitable[tuple[int, bytes, bytes]]],
         interactive: Callable[[str], Awaitable[int]],
+        *,
+        root: bool = False,
     ) -> None:
         self.directory = directory
+        self.root = root
         self._mux = mux
         self._interactive = interactive
 
@@ -191,6 +201,51 @@ async def call(host: Host, action: str, timeout: float, **request: Any) -> Any:
         detail = "".join(item if item.isprintable() else " " for item in detail)
         raise SSHError("xpra_setup_failed", f"{host.label} host: {detail[:1024]}")
     return reply
+
+
+async def describe_host(host: Host) -> Any:
+    return await call(host, "state", STATE_TIMEOUT, role=host.role)
+
+
+async def find_privilege(host: Host) -> str:
+    """Return how packages get installed there: as root, with sudo, or not at all."""
+    if host.root:
+        return "root"
+    reply = await call(host, "privilege", STATE_TIMEOUT)
+    value = reply.get("privilege")
+    if value not in {"root", "sudo", *UNPRIVILEGED}:
+        raise SSHError("xpra_setup_failed", f"invalid state of the {host.label} host")
+    return str(value)
+
+
+async def provide_python(
+    system: str, run_in_terminal: Callable[[str], Awaitable[int]]
+) -> None:
+    """Install the Python of a bare container, which every later step needs."""
+    if system not in xpra_host.SYSTEMS.values():
+        raise SSHError(
+            "xpra_unsupported_system",
+            f"the container has no python3 and is not a supported system: Elsewindow "
+            f"supports only {SUPPORTED}",
+        )
+    commands = " && ".join(
+        map(shlex.join, xpra_host.package_commands(("python3",), root=True))
+    )
+    answer = await confirm(
+        "elsewindow: the container has no python3, which Elsewindow needs there\n"
+        "Install it in the container with APT now? [y/N] "
+    )
+    if not answer:
+        raise SSHError(
+            "missing_dependency",
+            "the container has no python3; install it there as root, or start "
+            "Elsewindow from a terminal and agree: apt-get install "
+            "--no-install-recommends python3",
+        )
+    if await run_in_terminal(commands) != 0:
+        raise SSHError(
+            "missing_dependency", "APT did not install python3 in the container"
+        )
 
 
 def _known_packages(host: Host, state: Mapping[str, Any], name: str) -> tuple[str, ...]:
@@ -279,6 +334,7 @@ class Provisioner:
         warn: Callable[[str], None],
         running_sessions: Callable[[], Awaitable[tuple[str, ...]]],
         stop_sessions: Callable[[], Awaitable[None]],
+        audio: bool = False,
     ) -> None:
         self.hosts = (local, remote)
         self.upgrade = upgrade
@@ -286,13 +342,12 @@ class Provisioner:
         self.warn = warn
         self.running_sessions = running_sessions
         self.stop_sessions = stop_sessions
+        self.audio = audio
         self._release: xpra_release.ForkRelease | None = None
+        self._privileges: dict[str, str] = {}
 
     async def run(self) -> None:
-        states = [
-            await call(host, "state", STATE_TIMEOUT, role=host.role)
-            for host in self.hosts
-        ]
+        states = [await describe_host(host) for host in self.hosts]
         current = equal_builds(*states) and (
             self.upgrade is None or self.upgrade == states[0]["build"]["version"]
         )
@@ -309,10 +364,10 @@ class Provisioner:
         # Nor is a question about one host when the other one cannot be helped.
         for host, state in zip(self.hosts, states, strict=True):
             missing = _known_packages(host, state, "missing")
-            if missing and state.get("privilege") == "none":
+            if missing and (reason := UNPRIVILEGED.get(await self._privilege(host))):
                 optional = _known_packages(host, state, "optional")
                 raise SSHError(
-                    "xpra_packages_missing", _refusal(host, missing, optional, NO_SUDO)
+                    "xpra_packages_missing", _refusal(host, missing, optional, reason)
                 )
         # Before any other question: the answer decides what gets installed.
         targets = [] if current else await self._targets(states)
@@ -320,6 +375,12 @@ class Provisioner:
             await self._provide_packages(host, state, installing=host in targets)
         if targets:
             await self._install(states, targets)
+
+    async def _privilege(self, host: Host) -> str:
+        """Ask a host only when it lacks something: a refusing sudo may log that."""
+        if host.label not in self._privileges:
+            self._privileges[host.label] = await find_privilege(host)
+        return self._privileges[host.label]
 
     async def _targets(self, states: list[Mapping[str, Any]]) -> list[Host]:
         """Return the hosts to update; running sessions are not ended unasked."""
@@ -363,12 +424,15 @@ class Provisioner:
     ) -> None:
         missing = _known_packages(host, state, "missing")
         optional = _known_packages(host, state, "optional")
-        if not missing and not (optional and installing):
+        if not installing and not missing:
+            # Sound was asked for now, unlike the other optional features.
+            wanted = (xpra_host.AUDIO_PACKAGE,) if self.audio else ()
+            optional = tuple(name for name in optional if name in wanted)
+        if not missing and not optional:
             return
-        refusal = None
-        if state.get("privilege") == "none":
-            refusal = NO_SUDO
-        else:
+        privilege = await self._privilege(host)
+        refusal = UNPRIVILEGED.get(privilege)
+        if refusal is None:
             answer = await confirm(
                 f"elsewindow: {_need(host, missing, optional)}\n"
                 f"Install them on the {host.label} host with APT now? [y/N] "
@@ -383,13 +447,17 @@ class Provisioner:
         if refusal is None:
             await host.run_in_terminal(
                 xpra_host.package_commands(
-                    (*missing, *optional), root=state.get("privilege") == "root"
+                    (*missing, *optional), root=privilege == "root"
                 )
             )
             # APT's own status says less than what is installed afterwards.
-            after = await call(host, "state", STATE_TIMEOUT, role=host.role)
+            after = await describe_host(host)
             missing = _known_packages(host, after, "missing")
-            optional = _known_packages(host, after, "optional")
+            optional = tuple(
+                name
+                for name in _known_packages(host, after, "optional")
+                if name in optional
+            )
             if not missing and not optional:
                 self.say(f"installed the system packages of the {host.label} host")
                 return

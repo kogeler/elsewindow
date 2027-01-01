@@ -37,7 +37,7 @@ RUN = re.compile(r"^(\s*)(?:-\s+)?run:\s*(.*)$")
 MAKE_RUN = re.compile(r"make(?: [A-Za-z0-9._=/-]+)+")
 TOKEN = "GITHUB_TOKEN: ${{ github.token }}"
 TOKEN_RUN = re.compile(
-    r"make (?:github-[a-z-]+|xpra-provision-test|xpra-pin-check|live-test)(?: .*)?"
+    r"make (?:github-[a-z-]+|xpra-provision-test|xpra-pin-check|live-test|container-test)(?: .*)?"
 )
 FILTER = re.compile(
     r"^ {4}(paths|paths-ignore|branches|branches-ignore):", re.MULTILINE

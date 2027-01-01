@@ -6,6 +6,63 @@ All notable changes to Elsewindow are documented here.
 
 ## Unreleased
 
+## [0.6.0] - 2026-12-30
+
+### Added
+
+- Add `--podman CONTAINER` and `--lxc CONTAINER`, which run an application of a running
+  Podman or LXD container on the same machine and show its windows, without SSH. The
+  container needs no preparation: no SSH server, port, shared socket, or mount.
+  - The container runs Debian 13 or Ubuntu 26.04, on amd64 or arm64, and gets its Xpra like
+    any remote host. Missing packages, including `python3`, are installed as the
+    container's root after your consent.
+  - `--user` selects the account inside; root is refused, because Xpra does not serve
+    its applications.
+  - `--persistent` works where the container runs a systemd user manager, as LXD
+    containers usually do. Elsewhere the session warns and becomes an ordinary one.
+  - `--transport=quic` needs an SSH host.
+- Add the opt-in `--audio`, which plays the sound of a remote application in the local
+  PipeWire or PulseAudio. The samples travel unchanged through the owned SSH master, or from a
+  local container through its `exec` channel, without a codec, a port, or another
+  authentication. Without the option nothing changes.
+  - It gives the remote account the whole local sound server, **including the microphone**.
+  - The remote SSH server must allow remote forwarding in both `AllowStreamLocalForwarding`
+    and `AllowTcpForwarding`, which is OpenSSH's default.
+  - A persistent application keeps its sound across reconnects with `--audio`. Resuming it
+    without the option warns that it stays silent; one that was started without it cannot
+    gain sound.
+  - If only `ELSEWINDOW_AUDIO` asks for it, the session warns that the account can use the
+    microphone.
+- Explain an application that fails within ten seconds of its start: the remote session has a
+  Wayland display and no X11, and many applications need their own option for that.
+
+### Changed
+
+- Exit the applications of persistent sessions before this update. The remote helper changed,
+  so a session of 0.5.0 keeps running but is refused with `persistent_configuration_mismatch`.
+- `libpulse0` is now an optional package of the remote host. Like the others, it is offered
+  together with an installation or update of Xpra, and with `--audio` at any start.
+- The default `rgb` profile compresses its pixels with lz4 on both peers. The picture stays
+  exact, while large windows need less bandwidth and CPU time.
+- The client of the `rgb` profile paints its windows with OpenGL when the local Xpra check finds a
+  working GPU, which takes much less CPU time for large windows. Without one it paints as before.
+
+### Fixed
+
+- Offer to install system packages only to an account that may use `sudo`. Before, an
+  account without that right got the question too, and the installation failed after your
+  consent. Now Elsewindow finds that out first and names the command for the administrator.
+- Do not report the portal file dialogs as disabled when a session is just ending.
+- Windows of Chromium, Electron, Qt, and other applications that leave their frame to the
+  desktop have a title bar and can be closed with it. This needs the fork's Xpra
+  `8.0-r44876-7` or newer on the remote host, which `--xpra-upgrade` brings to both hosts.
+- Large windows, such as a maximized one on a 4K screen, are drawn faster while their content
+  scrolls. This needs the fork's Xpra `8.0-r44916-7` or newer on the remote host. It no longer
+  copies large updates again and again in the `rgb` profile, and no longer selects the slowest
+  H.264 preset of AMD graphics.
+- The client no longer loses its connection when an update of a large window exceeds 16 MB. This
+  needs the same release on the local host.
+
 ## [0.5.0] - 2026-12-30
 
 Version 0.4.0 was prepared but never published. This section covers everything since

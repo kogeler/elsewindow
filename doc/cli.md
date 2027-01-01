@@ -9,13 +9,17 @@ ownership, and troubleshooting.
 
 ## Invocation
 
-Choose one SSH authority, then put the remote executable and its arguments
-after `--`:
+Choose one SSH host or one [local container](#local-containers), then put the remote
+executable and its arguments after `--`:
 
 ```bash
 elsewindow [OPTIONS] --ssh-alias ALIAS -- APP [ARG ...]
 elsewindow [OPTIONS] --host HOST --user USER [--port PORT] -- APP [ARG ...]
+elsewindow [OPTIONS] --podman CONTAINER [--user USER] -- APP [ARG ...]
+elsewindow [OPTIONS] --lxc CONTAINER [--user USER] -- APP [ARG ...]
 ```
+
+For a container, "remote host" in this reference means the container.
 
 All Elsewindow options go before the application. Values after `--` belong to
 the application, even when they look like Elsewindow flags. Quote arguments
@@ -42,7 +46,9 @@ are checked against the current CLI parser by the test suite.
 | `--diagnose` | — | disabled | Report packaged identities and local prerequisites without connecting. |
 | `--ssh-alias` | `ELSEWINDOW_SSH_ALIAS` | — | Select a trusted OpenSSH host alias. |
 | `--host` | `ELSEWINDOW_HOST` | — | Select a direct remote hostname or IP address; requires `--user`. |
-| `--user` | `ELSEWINDOW_USER` | — | Select the remote login user for `--host`. |
+| `--podman` | `ELSEWINDOW_PODMAN` | — | Select a running [local Podman container](#local-containers) instead of an SSH host. |
+| `--lxc` | `ELSEWINDOW_LXC` | — | Select a running [local LXD container](#local-containers) instead of an SSH host. |
+| `--user` | `ELSEWINDOW_USER` | — | Select the remote login user for `--host`, or the account inside a container. |
 | `--port` | `ELSEWINDOW_PORT` | `22` | Select the direct SSH port; alias ports come from OpenSSH configuration. |
 | `--env` | `ELSEWINDOW_ENV` | — | Set an application variable with `NAME=VALUE`, or copy a named local variable; repeat as needed. |
 | `--encoding-profile` | `ELSEWINDOW_ENCODING_PROFILE` | `rgb` | Select a reviewed pixel transport profile. |
@@ -52,6 +58,7 @@ are checked against the current CLI parser by the test suite.
 | `--quic-ports` | `ELSEWINDOW_QUIC_PORTS` | `14600-14615` | Select the remote UDP ports a new QUIC listener tries in order. |
 | `--quic-bind` | `ELSEWINDOW_QUIC_BIND` | — | Restrict a new QUIC listener to literal remote addresses; repeat as needed. Without it, every IPv4 and IPv6 address. |
 | `--quic-host` | `ELSEWINDOW_QUIC_HOST` | — | Select the host the client reaches over QUIC instead of the SSH host or alias `HostName`. |
+| `--audio`, `--no-audio` | `ELSEWINDOW_AUDIO` | disabled | [Play the application's sound](#sound) here. Gives the remote account the whole local sound server, including the microphone. |
 | `--client-xpra-dir` | `ELSEWINDOW_CLIENT_XPRA_DIR` | `~/.local/bin` | [Directory](#directories) of the standalone Xpra on the client. |
 | `--server-xpra-dir` | `ELSEWINDOW_SERVER_XPRA_DIR` | `~/.local/bin` | [Directory](#directories) of the standalone Xpra on the remote host. |
 | `--xpra-upgrade` | `ELSEWINDOW_XPRA_UPGRADE` | — | Put the newest Xpra release, or the one named by the value, [on both hosts](#releases-and-updates). |
@@ -90,13 +97,13 @@ describes the alias rule.
   the whole alias instead of adding to it.
 - `ELSEWINDOW_QUIC_BIND` holds one or more `--quic-bind` addresses separated
   by commas. Any `--quic-bind` option replaces the whole alias.
-- The remote host is replaced as a whole: if `--ssh-alias` or `--host` is
-  given, the aliases of `--ssh-alias`, `--host`, `--user`, `--port`,
+- The remote host is replaced as a whole: if `--ssh-alias`, `--host`, `--podman` or
+  `--lxc` is given, the aliases of these four, `--user`, `--port`,
   `--quic-host`, `--quic-bind`, and `--server-xpra-dir` are ignored without
   validation, so an exported account, address, or directory for one host never
   applies to another. Any other option of
   this group replaces only its own alias.
-- `--diagnose` does not read the aliases of those seven options,
+- `--diagnose` does not read the aliases of those options,
   `ELSEWINDOW_ENV`, or `ELSEWINDOW_XPRA_UPGRADE`, so an exported session alias, even an invalid one, does not
   block it.
 
@@ -226,11 +233,18 @@ or server, and its architecture:
 - **Required packages are missing.** Elsewindow shows them and asks in the terminal
   whether to install them. After `y` or `yes` it runs `apt-get update` and
   `apt-get install` on that host through `sudo`, which may ask for a password.
-  Without `sudo`, without a terminal, or after another answer the session ends with
+  Without a terminal or after another answer the session ends with
   `xpra_packages_missing` and the complete command.
 - **Only optional packages are missing.** They are offered together with an
-  installation or update of Xpra, not at every start. Without them the session runs,
+  installation or update of Xpra, not at every start; [`--audio`](#sound) alone always asks for
+  its own one. Without them the session runs,
   and the [affected features](#optional-desktop-features) are disabled.
+
+Elsewindow asks only when the account can install packages. Without `sudo`, or if the account
+may not use it, you get the complete command for the administrator at once. The `sudo` of
+Ubuntu 26.04 tells whether the account has that right. The one of Debian does not tell before
+it gets a password; there the account has to be in the group `sudo` or `admin`, or
+to have a rule without a password.
 
 APT can only add packages here: an installation that would remove one is refused.
 Elsewindow adds no package sources and removes nothing.
@@ -257,6 +271,55 @@ by the owned master; only the opt-in [QUIC transport](#data-transport) carries
 the Xpra data stream outside it. They never reconnect automatically after
 master loss.
 See the [security model](security.md) for the fixed SSH isolation policy.
+
+## Local Containers
+
+`--podman CONTAINER` and `--lxc CONTAINER` run an application of a container on this
+machine and show its windows here. The container must exist and run already; Elsewindow
+neither creates, starts, stops nor reconfigures it. It needs no SSH server, open port,
+shared socket, or mounted directory:
+
+```bash
+elsewindow --podman toolbox --user app -- xterm
+elsewindow --lxc workstation --user app -- xterm
+```
+
+- **Runtimes.** `--podman` uses the `podman` command of your account, so a rootless
+  container must be your own. `--lxc` uses LXD's `lxc` command, for which your account
+  needs access to LXD, usually the `lxd` group. That access is equivalent to root on this
+  machine, with or without Elsewindow. Classic LXC (`lxc-attach`), Incus, LXD remotes and
+  remote Podman services are not supported.
+- **System.** The container runs Debian 13 or Ubuntu 26.04, like any
+  [remote host](#xpra-on-both-hosts), and gets the same Xpra release as this machine.
+  It downloads its own build and therefore needs network access for the first start and for
+  updates, but not for later sessions.
+- **Account.** `--user` names an account of the container. Without it, Podman's
+  configured user of the container applies, and root for LXD. Root is refused with
+  `container_account_required`, because Xpra treats a server of root as a system service.
+  The message names the ordinary accounts of the container and the command that creates
+  one.
+- **Packages.** Elsewindow asks before it installs [missing packages](#system-packages),
+  as for any host, and does that as the container's root, without `sudo`. A bare container
+  often lacks `python3` too, which is a question of its own before. The packages are lost
+  when the container is created anew from its image.
+- **Changes.** Apart from these packages and Xpra, a session creates only the private
+  directory `/run/elsewindow/UID`, which serves as `XDG_RUNTIME_DIR` of the application.
+- **Persistence.** [`--persistent`](#persistent) needs a systemd user manager in the
+  container. LXD containers usually run systemd. Most Podman containers do not; there the
+  session warns and becomes an ordinary one.
+- **Transport.** The Xpra data travels through the standard streams of `podman exec` or
+  `lxc exec`. `--transport=quic` and `--port` are refused.
+
+[`--audio`](#sound) works here as with an SSH host. These errors belong to containers alone:
+
+| Code | Meaning |
+|---|---|
+| `container_unavailable` | The container does not exist or run, or your account cannot use its runtime. |
+| `container_account_missing` | The container has no such account. |
+| `container_account_required` | Root was selected, which cannot run applications here. |
+| `container_failed` | The container runs, but did not answer in time or could not prepare the session. |
+
+If the container stops, the session ends with `connection_lost`.
 
 ## Profiles And Clipboard
 
@@ -286,8 +349,11 @@ The default is `rgb`.
 | `h264` | `h264.adaptive-alpha` |
 <!-- END GENERATED XPRA ENCODING PROFILES -->
 
-The strict RGB policy disables video codecs and CSC and uses the non-OpenGL
-client path. The adaptive-alpha H.264 policy selects native libva H.264,
+The strict RGB policy disables video codecs and CSC. The client paints its windows with
+OpenGL (`rgb.strict-opengl`) when the local `xpra opengl` check finds a working GPU, and
+without it otherwise. Its pixels are exact, and fast lz4 compression reduces the data and the CPU
+load of the transport. A large window with many pictures still needs far more bandwidth
+than H.264. The adaptive-alpha H.264 policy selects native libva H.264,
 server-side libyuv, and native client OpenGL while retaining the canonical
 alpha-capable and lossless alternatives declared by the fork.
 
@@ -468,6 +534,60 @@ A [persistent](#persistent) session keeps the transport it was started with:
 See the [security model](security.md#quic-transport) for the exposed network
 surface.
 
+## Sound
+
+`--audio` lets the remote application play into the PipeWire or PulseAudio server of
+this desktop. It is off by default:
+
+```bash
+elsewindow --ssh-alias workstation --audio -- spotify
+elsewindow --podman toolbox --user app --audio -- spotify --ozone-platform=wayland
+```
+
+**The flag gives the remote account access to the whole local sound server**, as every
+local application has: it can play, record from the microphone, listen to what other
+applications play, and change volumes and devices. Use it only with a host and an
+application that you trust with that. See the [security model](security.md#sound).
+
+The application speaks the PulseAudio protocol to a Unix socket in a private directory of
+the remote account. The owned SSH master carries it here, or for a
+[local container](#local-containers) one more `exec` channel. The samples stay as they
+are; there is no codec. Xpra's own audio stays disabled, no TCP port is opened, and
+there is no second SSH connection or authentication. A container needs no shared socket or
+other preparation.
+
+- **Environment.** If only `ELSEWINDOW_AUDIO` asks for sound, each session warns about this
+  access. The alias applies to every host and container; `--no-audio` overrides it.
+- **Local server.** `PULSE_SERVER` is used if it names a Unix socket, otherwise
+  `$XDG_RUNTIME_DIR/pulse/native`. A server on TCP is not supported: such a value is
+  ignored with a warning. If nothing answers at the socket, the session ends with
+  `audio_unavailable` before SSH starts.
+- **Remote SSH server.** Its `AllowStreamLocalForwarding` **and** `AllowTcpForwarding` must
+  allow remote forwarding, which is the default of OpenSSH, and `DisableForwarding` must be
+  off. OpenSSH applies the TCP setting to Unix sockets too. Otherwise the session ends with
+  `audio_failed` before the application starts.
+- **Remote library.** Many applications load PulseAudio's client library only when they play, and
+  stay silent without it. If `libpulse0` is missing, Elsewindow offers to install it, like the other
+  [system packages](#system-packages).
+- **Application.** It gets `PULSE_SERVER`, and `PULSE_CLIENTCONFIG` with a file that turns
+  off shared memory, which cannot cross hosts, and the start of another sound server. These
+  two names cannot be given with `--env` together with `--audio`. The application must
+  use PulseAudio's client library, directly or through ALSA's PulseAudio plugin, not
+  PipeWire's own.
+- **Weak networks.** With `--transport=ssh` sound and picture share one TCP connection, so
+  a large picture update or a lost packet can make the sound stutter.
+  `--transport=quic` takes the picture off that connection; sound stays on SSH.
+  A larger buffer, `--env PULSE_LATENCY_MSEC=200`, helps too, at the cost of delay.
+- **Persistent sessions.** The sound socket keeps its path for the whole life of the
+  application. While no client is attached, it has no sound server. After a reconnect with
+  `--audio` new playback works again at once; whether an interrupted stream resumes by itself
+  is up to the application.
+  - An application started with `--audio` can be resumed without it. It stays silent then, and
+    Elsewindow warns about it.
+  - An application started without `--audio` cannot gain sound, because the environment of a
+    running process cannot change. The attempt fails with `persistent_audio_mismatch`;
+    reconnect without `--audio`, or exit the application first.
+
 ## Session Lifetime
 
 Native journal recording is optional. If journald is unavailable on either host,
@@ -475,6 +595,14 @@ Elsewindow warns with the `systemd` package and service setup guidance and keeps
 the application, terminal output, and owned remote log relay running. A journald
 that is only busy is waited for, for up to two seconds in all; after that
 Elsewindow warns that records are missing from the journal.
+
+The remote session has a Wayland display and no X11. An application that supports both may
+need its own option for Wayland, such as `--ozone-platform=wayland` for many Chromium and
+Electron applications. If an application fails within ten seconds of its start, Elsewindow
+reminds you of that.
+
+If such an application has no title bar or cannot be closed with it, the remote Xpra is older
+than `8.0-r44876-7`. Update both hosts with `--xpra-upgrade`.
 
 ### Optional Desktop Features
 
@@ -546,7 +674,8 @@ or use RGB without replacing the persistent application.
 An incompatible reconnect is refused without stopping or replacing it; use
 the original settings or exit the application first. The network profile may
 change because it applies only to the attaching client. Services created
-before journal support cannot be adopted.
+before journal support cannot be adopted. An update of Elsewindow that changes its remote
+helper has the same effect: exit the applications of persistent sessions before it.
 
 The remote account must have a working user systemd manager and linger.
 Elsewindow checks this on every invocation. If linger is off, the invoking

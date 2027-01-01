@@ -23,9 +23,7 @@ RUN chmod 0644 /etc/ssh/sshd_config.d/99-elsewindow-e2e.conf \
     && apt-get update \
     && apt-get install --yes --no-install-recommends openssh-client python3 xvfb \
     && rm -rf /var/lib/apt/lists/* \
-    && printf '%s\n' 'xpra-test ALL=(ALL:ALL) ALL' \
-        > /etc/sudoers.d/xpra-test \
-    && chmod 0440 /etc/sudoers.d/xpra-test \
+    && usermod --append --groups sudo xpra-test \
     && printf '%s\n' '#!/bin/sh' \
         'test "$(tr -d "\000")" = "$(cat /etc/elsewindow-password)"' \
         > /usr/local/sbin/check-password \

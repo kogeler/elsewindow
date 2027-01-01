@@ -101,6 +101,63 @@ inert source with the other remote helpers.
    attach fails, the client removes its own secret on both hosts; the remote
    owner also drops a secret older than two minutes.
 
+## Sound
+
+`elsewindow.audio` holds the whole opt-in sound path and runs on both hosts. Xpra has no part in it:
+
+1. Before SSH starts, the client finds the local sound server and connects to it once.
+2. After the login a relay listens on a socket in the master's private runtime directory. A remote
+   operation creates the session's directory with the client settings, records which connection
+   owns it, and removes a dead socket: `sshd` leaves one behind and refuses to bind over it.
+3. `ssh -O forward -R` asks the running master for the forwarding. A second remote operation then
+   connects to the new socket, because `ssh` can report success without creating it. The relay has to
+   see that connection reach the local sound server.
+4. Only then the server or the persistent service starts. The launch helper gives the two variables to
+   the application alone.
+   A persistent service that runs already accepts the client before step 2, so that a refused one never
+   takes the socket from another client.
+5. At the end the client cancels the forwarding and removes its files. The remote relay, or the
+   persistent service, removes the directory when the application ends without its client.
+
+In a container `sshd` is missing, so step 3 differs: a helper from the same module owns the remote
+socket, and `Multiplexer` carries its connections as frames through the standard streams of one `exec`
+process to the same relay. Podman could hand over the connections themselves, but LXD could not, and
+one way for both is simpler; sound needs only about 2 Mbit/s. Each connection has a window of
+256 KiB in each direction, so an application that stops reading holds up only itself. If the channel
+ends, the session warns and continues without sound.
+
+The relay exists because of how PulseAudio identifies clients: by the process credentials of the
+first message. Its library attaches them, `ssh` does not, and the kernel supplies them only after the
+server has asked for them, some hundred microseconds after `accept`. Messages that arrive earlier are
+refused with "Access denied": a few of a thousand connections under load. The relay attaches the
+credentials itself, which also makes the cookie unnecessary.
+
+The socket path depends only on the runtime directory and the stable session ID, so a persistent
+application finds the sound server again after a reconnect. The service records whether it was started
+with sound.
+
+## Local Containers
+
+`elsewindow.container` replaces the OpenSSH master when the session runs in a local
+Podman or LXD container. `ContainerMaster` has the members of `OpenSSHMaster` that a
+session uses, so the supervisor, the log channel, provisioning, persistence and the
+attach work unchanged on top of it:
+
+- The master process is one small shell in the container, started as its root. It
+  resolves the account, prepares the runtime directory, reports the system, and then
+  waits. It ends with Elsewindow or with the container, which is how a session notices
+  a stopped container. Podman's name is resolved once to the container ID.
+- Every other channel is an `exec` process of its own, as the session's account. Xpra
+  gets a private wrapper in the place of `ssh` and runs `xpra _proxy` through it.
+- `podman exec` copies standard streams through conmon and Podman itself. The channel
+  passes its two pipes as extra descriptors (`--preserve-fds`) instead, so the
+  application's pixels go from process to process without a copy in between. `lxc exec`
+  has no such way: its streams pass the LXD daemon.
+- LXD starts a command without supplementary groups, so `setpriv` enters the account.
+- The runtime directory is `/run/elsewindow/UID`, because logind removes the account's
+  own one when its last login ends. Only a persistent session uses that one, which
+  lingering keeps.
+
 ## Xpra On Both Hosts
 
 Both hosts run one release of the maintained fork's standalone Xpra, by default

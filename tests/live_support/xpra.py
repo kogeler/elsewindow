@@ -40,6 +40,9 @@ from .xpra_target import (
     ABRUPT_MARKER,
     AGENT_CASE,
     AGENT_MARKER,
+    AUDIO_CASE,
+    AUDIO_CONNECTIONS,
+    AUDIO_MARKER,
     FIXTURE_HOME,
     GUI_CASE,
     OWNED_MARKER,
@@ -73,6 +76,7 @@ LIFECYCLE_CASES = (
             ("abrupt", ABRUPT_MARKER),
             ("persistent", PERSISTENT_MARKER),
             (AGENT_CASE, AGENT_MARKER),
+            (AUDIO_CASE, AUDIO_MARKER),
         )
         for transport in TRANSPORTS
     ),
@@ -345,6 +349,8 @@ def run_authenticated_driver(
         if base == "persistent"
         else 2
         if base in {"detach", AGENT_CASE}
+        else AUDIO_CONNECTIONS
+        if base == AUDIO_CASE
         # The proxied alias fails before authenticating; four sessions do.
         else 4
         if base == QUIC_CASE
@@ -640,7 +646,15 @@ def run_lifecycle_case(
             f"{json.dumps(evidence.get('notifications'), sort_keys=True)}",
             file=sys.stderr,
         )
-    if split_case(case)[0] in {"persistent", AGENT_CASE}:
+    podman_exec(
+        resources,
+        target,
+        "sh",
+        "-ceu",
+        "test -z \"$(find /run/user/1001 -maxdepth 1 -name 'elsewindow-audio-*' -print)\"",
+        purpose="verifying the cleanup of forwarded sound",
+    )
+    if split_case(case)[0] in {"persistent", AGENT_CASE, AUDIO_CASE}:
         podman_exec(
             resources,
             target,

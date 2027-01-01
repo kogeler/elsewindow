@@ -18,7 +18,7 @@ from elsewindow.log_transport import SESSION
 from elsewindow.persistent import LINGER_PROMPT
 
 from .process import LiveFailure, LiveResources, checked
-from .xpra_target import AGENT_CASE, GUI_CASE, QUIC_CASE
+from .xpra_target import AGENT_CASE, AUDIO_CASE, GUI_CASE, QUIC_CASE
 
 LIVE_LOG_LEVELS = {
     "linger-declined": DEFAULT_LOG_LEVEL,
@@ -30,6 +30,7 @@ LIVE_LOG_LEVELS = {
     # The operator's command keeps the default level.
     AGENT_CASE: DEFAULT_LOG_LEVEL,
     QUIC_CASE: DEFAULT_LOG_LEVEL,
+    AUDIO_CASE: "info",
 }
 MAX_JOURNAL_RECORDS = 50_000
 
@@ -104,7 +105,7 @@ def journal_records(
             *(
                 f"ELSEWINDOW_SESSION={session}"
                 for session in sorted(
-                    set(evidence["sessions"])
+                    known_sessions(evidence)
                     | set(evidence.get("provisional_sessions", []))
                 )
             ),
@@ -117,6 +118,11 @@ def journal_records(
             "live journal record limit reached; refusing a truncated comparison"
         )
     return [json.loads(line) for line in lines]
+
+
+def known_sessions(evidence: dict[str, object]) -> set[str]:
+    """Return every session of a case; a refused one never reached its server."""
+    return {*evidence["sessions"], *evidence.get("refused_sessions", [])}
 
 
 def select_records(
@@ -132,7 +138,7 @@ def select_records(
     selected = [
         record
         for record in records
-        if record.get("ELSEWINDOW_SESSION") in evidence["sessions"]
+        if record.get("ELSEWINDOW_SESSION") in known_sessions(evidence)
         and record.get("ELSEWINDOW_LOG_LEVEL") == evidence["log_level"]
     ]
     for record in selected:
@@ -218,7 +224,11 @@ def verify_journals(
         record_key(record) for record in local if record["ELSEWINDOW_SIDE"] == "server"
     )
     originals = Counter(record_key(record) for record in remote)
-    if forwarded - originals:
+    # Two clients of one session on this host both record what they receive of it.
+    shared = evidence.get("shared_sessions", [])
+    if any(
+        key[0] not in shared or key not in originals for key in forwarded - originals
+    ):
         raise LiveFailure("a forwarded log lacks an identical server journal record")
     if evidence["log_level"] == "debug-clipboard":
         for records in (local, remote):

@@ -1065,17 +1065,43 @@ async def test_missing_persistence_only_falls_back_without_recorded_state(
         controller.journal.close()
 
 
+def account_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Stand in for this account's directory below /run/user."""
+    monkeypatch.setattr(agent, "RUNTIME_BASE", tmp_path)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "")
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "")
+    runtime = tmp_path / str(os.getuid())
+    runtime.mkdir(mode=0o700)
+    return runtime
+
+
+def test_a_runtime_directory_without_sessions_refuses_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A container can have one of root, where its host's sockets are mounted."""
+    runtime = account_runtime(tmp_path, monkeypatch)
+    request = {"xpra": "~/.local/bin/xpra"}
+    payload = {"application": [sys.executable, "-c", "pass"]}
+    runtime.chmod(0o755)
+    assert agent.list_sessions(request) == {"running": []}
+    assert agent.ordinary_fallback(payload) == {"allowed": True}
+    # Recorded sessions in an open directory of this account stay an error.
+    (runtime / "elsewindow-persistent").mkdir(mode=0o700)
+    with pytest.raises(agent.AgentError, match="unsafe"):
+        agent.list_sessions(request)
+    # Whatever another owner keeps there is not this account's.
+    owner = os.getuid() + 1
+    monkeypatch.setattr(agent.os, "getuid", lambda: owner)
+    runtime.rename(tmp_path / str(owner))
+    assert agent.list_sessions(request) == {"running": []}
+    assert agent.ordinary_fallback(payload) == {"allowed": True}
+
+
 def test_ordinary_fallback_checks_current_secure_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    root = tmp_path / "elsewindow-persistent"
+    root = account_runtime(tmp_path, monkeypatch) / "elsewindow-persistent"
     root.mkdir(mode=0o700)
-    original = agent.secure_directory
-    monkeypatch.setattr(
-        agent,
-        "secure_directory",
-        lambda path: original(root if path.name == root.name else tmp_path),
-    )
     application = [sys.executable, "-c", "pass"]
     payload = {"application": application}
     key = agent.digest(agent.canonical_application(application))
@@ -1164,12 +1190,12 @@ def test_only_owned_sessions_on_the_replaced_xpra_are_stopped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("HOME", "/home/user")
-    monkeypatch.setattr(agent, "runtime_directory", lambda: tmp_path)
+    runtime = account_runtime(tmp_path, monkeypatch)
     request = {"xpra": "~/.local/bin/xpra"}
     # An account that never ran a persistent session has no registry.
     assert agent.stop_all(request) == {"stopped": []}
 
-    root = tmp_path / "elsewindow-persistent"
+    root = runtime / "elsewindow-persistent"
     root.mkdir(mode=0o700)
     editor = _recorded(root, "/usr/bin/editor", "~/.local/bin/xpra")
     player = _recorded(root, "/usr/bin/player", "/home/user/.local/bin/xpra")
@@ -1248,3 +1274,32 @@ def test_the_client_accepts_only_a_list_of_stopped_applications() -> None:
             await sessions.running("/opt/xpra/xpra")
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("list_status", "users", "expected"),
+    [
+        (0, "", False),
+        (0, "4242424 someone\n", False),
+        # Known to logind, so the first failure has another reason.
+        (0, f"{os.getuid()} me\n", None),
+        (1, "", None),
+    ],
+)
+def test_an_account_that_never_logged_in_does_not_linger(
+    list_status: int,
+    users: str,
+    expected: bool | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def run(*argv: str) -> subprocess.CompletedProcess[str]:
+        if "list-users" in argv:
+            return subprocess.CompletedProcess(argv, list_status, users, "")
+        return subprocess.CompletedProcess(argv, 1, "", "not logged in or lingering")
+
+    monkeypatch.setattr(agent, "run", run)
+    if expected is None:
+        with pytest.raises(agent.AgentError):
+            agent.linger_enabled()
+    else:
+        assert agent.linger_enabled() is expected

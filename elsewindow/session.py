@@ -18,14 +18,15 @@ import signal
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from ssh_wrapper.connection import OpenSSHMaster, SSHMasterSettings, validate_ssh_host
 from ssh_wrapper.errors import SSHError
 from ssh_wrapper.remote_process import BoundedTail, OwnedRemoteProcess
 
-from . import quic
+from . import audio, quic
 from .config import DEFAULT_ENCODING_PROFILE, SUPPORTED_CLIPBOARD_POLICIES, XpraConfig
+from .container import ContainerMaster, ContainerSpec
 from .desktop import NOTIFICATION_PACKAGES, application_argv, probe_argv, probe_result
 from .journal import (
     PRIORITIES,
@@ -51,15 +52,18 @@ from .live_config import (
 from .log_transport import LogTransportError, RemoteLogChannel
 from .persistent import ERRORS as PERSISTENT_ERRORS
 from .persistent import PersistentSession
-from .provision import LocalHost, MuxHost, Provisioner, terminal
+from .provision import LocalHost, MuxHost, Provisioner, provide_python, terminal
 
 LOCAL_PROCESS_STOP_TIMEOUT = 5.0
+# A stopping container ends all its processes, but not in a fixed order.
+CONTAINER_LOSS_GRACE = 2.0
 SSH_CONFIGURATION_TIMEOUT = 15.0
 QUIC_PACKAGES = "openssl"
 CAPABILITY_TIMEOUT = 15.0
 # The first start of an Xpra release unpacks it into the account's cache.
 XPRA_START_TIMEOUT = 60.0
 OPENGL_CAPABILITY_TIMEOUT = 45.0
+RGB_OPENGL_TIMEOUT = 10.0
 CLIENT_DIAGNOSTIC_LINES = 8
 CLIENT_DIAGNOSTIC_CHARACTERS = 2 * 1024
 CLIENT_DIAGNOSTIC_MARKERS = (
@@ -297,10 +301,14 @@ def build_server_argv(
     notifications: bool = True,
     application_environment: tuple[tuple[str, str], ...] = (),
     xpra: str = XPRA_LOCATION,
+    sound: dict[str, str] | None = None,
 ) -> tuple[str, ...]:
     """Build one production Wayland server command from the mirrored profile."""
     child = application_argv(
-        application, notifications, application_environment=application_environment
+        application,
+        notifications,
+        application_environment=application_environment,
+        audio=sound,
     )
     return (
         "env",
@@ -491,6 +499,16 @@ fail(MISMATCH, "invalid-operation")
 """
 
 
+def _succeeded(waiting: asyncio.Task[int]) -> bool:
+    """Whether a process has ended already, and well."""
+    return (
+        waiting.done()
+        and not waiting.cancelled()
+        and waiting.exception() is None
+        and waiting.result() == 0
+    )
+
+
 async def _terminate_local(process: asyncio.subprocess.Process | None) -> None:
     if process is None or process.returncode is not None:
         return
@@ -537,15 +555,23 @@ class XpraSession:
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", executable_name).strip(".-")
         self.application_name = (safe_name[:64] or "application").lower()
         self.session_name = self.application_name
-        self.master = OpenSSHMaster(
-            SSHMasterSettings(
-                ssh_path=config.ssh_path,
-                false_path=config.false_path,
-                connect_timeout=config.connect_timeout,
-                runtime_prefix="elsewindow",
-            ),
-            config.connection,
-        )
+        self.container: ContainerMaster | None = None
+        if isinstance(config.connection, ContainerSpec):
+            self.container = ContainerMaster(
+                config.connection, connect_timeout=config.connect_timeout
+            )
+            # It has every member that a session and its channels use.
+            self.master = cast(OpenSSHMaster, self.container)
+        else:
+            self.master = OpenSSHMaster(
+                SSHMasterSettings(
+                    ssh_path=config.ssh_path,
+                    false_path=config.false_path,
+                    connect_timeout=config.connect_timeout,
+                    runtime_prefix="elsewindow",
+                ),
+                config.connection,
+            )
         self.remote: OwnedRemoteProcess | None = None
         self.persistent: PersistentSession | None = None
         self.persistent_enabled = config.persistent
@@ -560,6 +586,7 @@ class XpraSession:
         self.remote_notifications = True
         self.client_encoding_profile = config.encoding_profile
         self.server_encoding_profile = config.encoding_profile
+        self.client_opengl = False
         self.quic_host: str | None = None
         self.quic_binds: tuple[str, ...] = ()
         self.quic_ports: tuple[int, ...] = config.quic_ports
@@ -569,6 +596,14 @@ class XpraSession:
         self._quic_runtime: str | None = None
         self._quic_secret_pending = False
         self._quic_clients: frozenset[str] = frozenset()
+        self._audio_relay: audio.AudioRelay | None = None
+        self._audio_session: str | None = None
+        self._audio_token = secrets.token_hex(16)
+        self._audio_socket: str | None = None
+        self._audio_environment: dict[str, str] | None = None
+        self._audio_forwarded = False
+        self._audio_channel: asyncio.subprocess.Process | None = None
+        self._audio_service: asyncio.Task[None] | None = None
 
     @property
     def quic(self) -> bool:
@@ -681,8 +716,21 @@ class XpraSession:
         data: bytes | None = None,
     ) -> tuple[int, bytes, bytes]:
         await self.master.ensure_ready()
+        try:
+            return await self._run_argv(
+                self.master.command_argv(remote_program), timeout, data
+            )
+        except TimeoutError:
+            raise SSHError(
+                "xpra_probe_timeout", "remote Xpra probe timed out"
+            ) from None
+
+    @staticmethod
+    async def _run_argv(
+        argv: list[str], timeout: float, data: bytes | None = None
+    ) -> tuple[int, bytes, bytes]:
         process = await asyncio.create_subprocess_exec(
-            *self.master.command_argv(remote_program),
+            *argv,
             stdin=asyncio.subprocess.DEVNULL
             if data is None
             else asyncio.subprocess.PIPE,
@@ -694,29 +742,31 @@ class XpraSession:
             stdout, stderr = await asyncio.wait_for(
                 process.communicate(data), timeout=timeout
             )
-        except TimeoutError:
-            await _terminate_local(process)
-            raise SSHError(
-                "xpra_probe_timeout", "remote Xpra probe timed out"
-            ) from None
-        except asyncio.CancelledError:
+        except (TimeoutError, asyncio.CancelledError):
             await _terminate_local(process)
             raise
         return process.returncode or 0, stdout, stderr
 
     async def _run_mux_interactive(self, remote_program: str) -> int:
-        """Give remote sudo a terminal on the same no-fallback SSH master."""
+        """Give remote sudo, or the container's root, the operator's terminal."""
         await self.master.ensure_ready()
-        descriptor = terminal()
-        process = None
-        try:
-            os.set_blocking(descriptor, True)
-            process = await asyncio.create_subprocess_exec(
+        if self.container is not None:
+            argv = self.container.root_terminal_argv(remote_program)
+        else:
+            assert not isinstance(self.config.connection, ContainerSpec)
+            argv = [
                 *self.master.mux_transport_argv(),
                 "-tt",
                 "--",
                 self.config.connection.destination,
                 remote_program,
+            ]
+        descriptor = terminal()
+        process = None
+        try:
+            os.set_blocking(descriptor, True)
+            process = await asyncio.create_subprocess_exec(
+                *argv,
                 stdin=descriptor,
                 stdout=descriptor,
                 stderr=descriptor,
@@ -728,6 +778,25 @@ class XpraSession:
             os.close(descriptor)
 
     async def _enable_linger(self, remote_program: str) -> None:
+        if self.container is not None:
+            # Its root needs no sudo. Nobody has logged in there, so the user
+            # manager has to be started, too.
+            assert self.container.account is not None
+            uid = self.container.account.uid
+            await self.container.ensure_ready()
+            status: int | None = None
+            with contextlib.suppress(TimeoutError):
+                status, _stdout, _stderr = await self._run_argv(
+                    self.container.root_argv(
+                        f"/usr/bin/loginctl enable-linger {uid} && "
+                        f"/usr/bin/systemctl start user@{uid}.service"
+                    ),
+                    CAPABILITY_TIMEOUT,
+                )
+            if status != 0:
+                code = "persistent_linger_failed"
+                raise SSHError(code, PERSISTENT_ERRORS[code])
+            return
         if await self._run_mux_interactive(remote_program) != 0:
             code = "persistent_linger_failed"
             raise SSHError(code, PERSISTENT_ERRORS[code])
@@ -775,52 +844,76 @@ class XpraSession:
                 self.config.server_xpra_directory,
                 self._run_mux,
                 self._run_mux_interactive,
+                root=self.container is not None,
             ),
             upgrade=self.config.xpra_upgrade,
             say=self._say,
             warn=lambda message: self.journal.emit(PRIORITIES["warning"], message),
             running_sessions=self._replaced_sessions,
             stop_sessions=self._stop_replaced_sessions,
+            audio=self.config.audio,
         ).run()
 
     async def _check_local_capabilities(self) -> None:
-        help_status, stdout, stderr = await self._run_local(
-            [str(self.config.xpra_path), "attach", "--help"], XPRA_START_TIMEOUT
-        )
+        # Both start the whole Xpra, so they run at the same time.
+        opengl = asyncio.create_task(self._check_local_opengl())
+        try:
+            help_status, stdout, stderr = await self._run_local(
+                [str(self.config.xpra_path), "attach", "--help"], XPRA_START_TIMEOUT
+            )
+            opengl_error = await opengl
+        finally:
+            opengl.cancel()
+            await asyncio.gather(opengl, return_exceptions=True)
         if help_status != 0:
             raise SSHError("xpra_incompatible", "local Xpra capability probe failed")
         self._require_options(stdout + stderr, self._local_required_options(), "local")
-        if production_encoding(self.client_encoding_profile) == "h264":
-            try:
-                opengl_status, stdout, _stderr = await self._run_local(
-                    [str(self.config.xpra_path), "opengl"],
-                    OPENGL_CAPABILITY_TIMEOUT,
-                )
-            except SSHError as error:
-                if error.code not in {"xpra_probe_timeout", "xpra_start_failed"}:
-                    raise
-                opengl_status, stdout = 1, b""
-            properties = {}
-            for line in stdout.decode("utf-8", errors="replace").splitlines():
-                key, separator, value = line.partition("=")
-                if separator:
-                    properties[key.strip()] = value.strip()
-            if (
-                opengl_status != 0
-                or properties.get("success", "").lower() != "true"
-                or properties.get("safe", "").lower() != "true"
-            ):
-                reason = "the public Xpra OpenGL check failed"
-                diagnostic = properties.get("error") or properties.get("message", "")
-                diagnostic = " ".join(
-                    "".join(
-                        character if character.isprintable() else " "
-                        for character in diagnostic
-                    ).split()
-                )[:256]
-                if diagnostic:
-                    reason += f": {diagnostic}"
-                self._disable_video("local", reason)
+        if (
+            opengl_error is not None
+            and production_encoding(self.client_encoding_profile) == "h264"
+        ):
+            self._disable_video("local", opengl_error)
+
+    async def _check_local_opengl(self) -> str | None:
+        """Run the public Xpra OpenGL check and return why it failed.
+
+        RGB windows also need a real GPU and the native backend: software OpenGL
+        costs more than painting without it. They can do without, so they wait less.
+        """
+        video = production_encoding(self.client_encoding_profile) == "h264"
+        try:
+            status, stdout, _stderr = await self._run_local(
+                [str(self.config.xpra_path), "opengl"],
+                OPENGL_CAPABILITY_TIMEOUT if video else RGB_OPENGL_TIMEOUT,
+            )
+        except SSHError as error:
+            if error.code not in {"xpra_probe_timeout", "xpra_start_failed"}:
+                raise
+            status, stdout = 1, b""
+        properties = {}
+        for line in stdout.decode("utf-8", errors="replace").splitlines():
+            key, separator, value = line.partition("=")
+            if separator:
+                properties[key.strip()] = value.strip()
+        if (
+            status == 0
+            and properties.get("success", "").lower() == "true"
+            and properties.get("safe", "").lower() == "true"
+        ):
+            self.client_opengl = (
+                properties.get("enable", "true").lower() == "true"
+                and properties.get("module", "native") == "native"
+            )
+            return None
+        reason = "the public Xpra OpenGL check failed"
+        diagnostic = properties.get("error") or properties.get("message", "")
+        diagnostic = " ".join(
+            "".join(
+                character if character.isprintable() else " "
+                for character in diagnostic
+            ).split()
+        )[:256]
+        return f"{reason}: {diagnostic}" if diagnostic else reason
 
     def _disable_video(self, side: str, reason: str, *, fixable: bool = True) -> None:
         self.client_encoding_profile = DEFAULT_ENCODING_PROFILE
@@ -935,6 +1028,7 @@ class XpraSession:
             notifications=self.remote_notifications,
             application_environment=self.config.application_environment,
             xpra=self.config.server_xpra,
+            sound=self._audio_environment,
         )
 
     def _capture_remote_display(self) -> None:
@@ -1029,7 +1123,9 @@ class XpraSession:
             *target,
             *static_cli_options("client", "base"),
             *network_profile(self.config.network_profile).client_options(),
-            *production_transport_options("client", self.client_encoding_profile),
+            *production_transport_options(
+                "client", self.client_encoding_profile, opengl=self.client_opengl
+            ),
             *clipboard_options(self.config.clipboard),
             *gui_options(
                 "client", self.local_notifications and self.remote_notifications
@@ -1221,11 +1317,259 @@ class XpraSession:
             ) from None
         return result
 
+    async def _start_persistent(
+        self, persistent: PersistentSession, features: dict[str, Any]
+    ) -> None:
+        """Create or resume the service, and offer it the local sound server."""
+
+        async def start(*, existing: bool = False) -> bool:
+            return await persistent.start(
+                self.config.application,
+                self.server_argv(),
+                requested_server=build_server_argv(
+                    self.config.application,
+                    self.session_name,
+                    self.config.encoding_profile,
+                    self.config.clipboard,
+                    persistent=True,
+                    application_environment=self.config.application_environment,
+                    xpra=self.config.server_xpra,
+                ),
+                server_features=features,
+                quic_listener=None
+                if not self.quic
+                else {
+                    "ports": list(self.config.quic_ports),
+                    "binds": list(self.quic_binds),
+                },
+                audio=self.config.audio,
+                existing=existing,
+            )
+
+        # A new application needs the sound socket at its start. That of a running one
+        # may serve another client, so it changes hands only once this one is accepted.
+        resumed = self.config.audio and await start(existing=True)
+        await self._open_audio(self.session_id)
+        if not resumed:
+            await start()
+
+    def _find_local_audio(self) -> None:
+        """Require a local sound server before SSH asks for anything."""
+        try:
+            server, ignored = audio.local_server(os.environ)
+        except ValueError as error:
+            raise SSHError("audio_unavailable", str(error)) from error
+        if ignored:
+            self.journal.emit(
+                PRIORITIES["warning"],
+                "PULSE_SERVER does not name a Unix socket and is ignored; --audio uses "
+                "the sound server of this desktop session.",
+            )
+        if self.config.audio_by_alias:
+            self.journal.emit(
+                PRIORITIES["warning"],
+                "ELSEWINDOW_AUDIO gives this remote account the local sound server, "
+                "including the microphone; --no-audio prevents that.",
+            )
+        self._audio_relay = audio.AudioRelay(server)
+
+    def _audio_command(self, action: str, *arguments: str) -> str:
+        assert self._audio_session is not None
+        return shlex.join(
+            (
+                "python3",
+                "-c",
+                REMOTE_LOADER,
+                remote_source(
+                    "from elsewindow.audio import main\n"
+                    "raise SystemExit(main(sys.argv[2:]))"
+                ),
+                action,
+                self._audio_session,
+                *arguments,
+            )
+        )
+
+    async def _audio_call(self, action: str, *arguments: str) -> dict[str, Any]:
+        try:
+            status, stdout, _stderr = await self._run_mux(
+                self._audio_command(action, *arguments)
+            )
+            result = json.loads(stdout)
+            if status or not isinstance(result, dict) or "error" in result:
+                raise ValueError("failed audio operation")
+        except (SSHError, ValueError, UnicodeDecodeError) as error:
+            if isinstance(error, SSHError) and error.code != "xpra_probe_timeout":
+                raise
+            raise SSHError(
+                "audio_failed",
+                "the remote host cannot prepare the sound socket; check the account's "
+                "runtime directory (XDG_RUNTIME_DIR)",
+            ) from None
+        return result
+
+    async def _audio_control(self, operation: str) -> int:
+        """Ask the running master for the forwarding, or for its end."""
+        relay = self._audio_relay
+        assert relay is not None and relay.path is not None
+        assert self._audio_socket is not None
+        assert not isinstance(self.config.connection, ContainerSpec)
+        try:
+            argv = audio.control_argv(
+                self.master.mux_transport_argv(),
+                self.config.connection.destination,
+                operation,
+                self._audio_socket,
+                relay.path,
+            )
+        except ValueError as error:
+            raise SSHError("audio_failed", str(error)) from error
+        try:
+            status, _stdout, _stderr = await self._run_argv(argv, CAPABILITY_TIMEOUT)
+        except TimeoutError:
+            raise SSHError(
+                "audio_failed", "SSH did not answer the request for the sound socket"
+            ) from None
+        return status
+
+    async def _require_sound(self, relay: audio.AudioRelay) -> None:
+        """The connection of the remote check must have come to the sound server."""
+        try:
+            await asyncio.wait_for(relay.reached.wait(), audio.CONNECT_TIMEOUT)
+        except TimeoutError:
+            raise SSHError(
+                "audio_failed", "the sound socket does not reach the local sound server"
+            ) from None
+
+    async def _open_audio(self, session: str) -> None:
+        """Offer the local sound server to the application before it starts."""
+        relay = self._audio_relay
+        if relay is None:
+            return
+        assert self.master.runtime_dir is not None
+        await relay.start(self.master.runtime_dir)
+        self._audio_session = session
+        if self.container is not None:
+            await self._serve_container_audio(relay)
+            return
+        place = (await self._audio_call("prepare", self._audio_token)).get("directory")
+        self._use_audio_directory(place)
+        self._audio_forwarded = True
+        status = await self._audio_control("forward")
+        # ssh can report success without a socket, so only the remote host decides.
+        if status or (await self._audio_call("check")).get("listening") is not True:
+            raise SSHError(
+                "audio_failed",
+                "SSH did not forward the sound socket; the remote sshd must allow "
+                "remote forwarding in both AllowStreamLocalForwarding and "
+                "AllowTcpForwarding, without DisableForwarding",
+            )
+        await self._require_sound(relay)
+        self.journal.emit(PRIORITIES["info"], "sound is forwarded through SSH")
+
+    def _use_audio_directory(self, place: Any) -> None:
+        if not isinstance(place, str) or not place.startswith("/"):
+            raise SSHError("audio_failed", "invalid remote audio directory")
+        self._audio_environment = audio.environment(Path(place))
+        self._audio_socket = f"{place}/{audio.SOCKET_NAME}"
+
+    async def _serve_container_audio(self, relay: audio.AudioRelay) -> None:
+        """Carry the container's sound socket through one more exec channel."""
+        await self.master.ensure_ready()
+        process = await asyncio.create_subprocess_exec(
+            *self.master.command_argv(self._audio_command("serve", self._audio_token)),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self._audio_channel = process
+        assert process.stdin is not None and process.stdout is not None
+        try:
+            line = await asyncio.wait_for(process.stdout.readline(), CAPABILITY_TIMEOUT)
+            self._use_audio_directory(json.loads(line)["directory"])
+        except (TimeoutError, ValueError, KeyError, TypeError):
+            raise SSHError(
+                "audio_failed", "the container cannot prepare the sound socket"
+            ) from None
+        path = relay.path
+        assert path is not None
+        channel = audio.Multiplexer(
+            process.stdout, process.stdin, lambda: audio.connect_streams(path)
+        )
+        self._audio_service = asyncio.create_task(self._watch_audio(channel))
+        if (await self._audio_call("check")).get("listening") is not True:
+            raise SSHError(
+                "audio_failed", "the container's sound socket does not answer"
+            )
+        await self._require_sound(relay)
+        self.journal.emit(PRIORITIES["info"], "sound is forwarded from the container")
+
+    async def _watch_audio(self, channel: audio.Multiplexer) -> None:
+        """Sound never owns the application's lifetime, but its loss is reported."""
+        with contextlib.suppress(ValueError):
+            await channel.run()
+        # A refused helper has to end, too: its socket would keep applications waiting.
+        await self._end_audio_helper()
+        master = self.master.process
+        if master is not None:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(master.wait(), CONTAINER_LOSS_GRACE)
+                return  # the whole container stopped, which the session reports
+        self.journal.emit(
+            PRIORITIES["warning"],
+            "The sound channel of the container ended; the application continues "
+            "without sound.",
+        )
+
+    async def _close_audio_channel(self) -> None:
+        if self._audio_service is not None:
+            self._audio_service.cancel()
+            await asyncio.gather(self._audio_service, return_exceptions=True)
+        await self._end_audio_helper()
+
+    async def _end_audio_helper(self) -> None:
+        process = self._audio_channel
+        if process is not None:
+            if process.stdin is not None:
+                process.stdin.close()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(process.wait(), LOCAL_PROCESS_STOP_TIMEOUT)
+            await _terminate_local(process)
+
+    async def _close_audio(self) -> None:
+        """Withdraw the forwarding and this connection's own remote files."""
+        relay = self._audio_relay
+        if relay is None:
+            return
+        try:
+            if self._audio_session is not None and not self._master_lost():
+                if self._audio_forwarded:
+                    await self._audio_control("cancel")
+                # A persistent application keeps its settings for the next attach;
+                # its service removes them when it ends.
+                keep = self.persistent is not None and bool(
+                    self.persistent.record.get("audio")
+                )
+                await self._audio_call(
+                    "release" if keep else "discard", self._audio_token
+                )
+        except (OSError, SSHError):
+            self.journal.emit(
+                PRIORITIES["warning"],
+                "The remote sound socket could not be removed now. It is unusable "
+                "without this connection, and the next one replaces it.",
+            )
+        finally:
+            await self._close_audio_channel()
+            await relay.close()
+
     async def _resolve_quic_host(self) -> str:
         """Use --quic-host, or the host name OpenSSH itself connects to."""
         if self.config.quic_host is not None:
             return self.config.quic_host
         connection = self.config.connection
+        assert not isinstance(connection, ContainerSpec)
         required = (
             "set --quic-host to an address of the remote host that the client "
             "can reach over UDP"
@@ -1616,10 +1960,27 @@ class XpraSession:
             done, _pending = await asyncio.wait(
                 waits, return_when=asyncio.FIRST_COMPLETED
             )
+            if self.container is not None and not _succeeded(client_wait):
+                if _succeeded(remote_wait):
+                    # The client of a server that simply ended follows it at once.
+                    await asyncio.wait(
+                        {master_wait, client_wait},
+                        timeout=CONTAINER_LOSS_GRACE,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                if not (_succeeded(remote_wait) and _succeeded(client_wait)):
+                    await asyncio.wait({master_wait}, timeout=CONTAINER_LOSS_GRACE)
+                if master_wait.done():
+                    done = done | {master_wait}
             # Master loss stops the remote server, which a QUIC client
             # observes as an ordinary disconnect; it is never a normal end.
             if master_wait in done:
-                raise SSHError("connection_lost", "SSH master was lost")
+                raise SSHError(
+                    "connection_lost",
+                    "SSH master was lost"
+                    if self.container is None
+                    else self.container.lost_message,
+                )
             if client_wait in done and client_wait.result() == 0:
                 return 0
             if remote_wait in done:
@@ -1659,8 +2020,17 @@ class XpraSession:
                 self.journal.emit(PRIORITIES["warning"], message)
             if self.quic:
                 self.quic_host = await self._resolve_quic_host()
-            self.journal.emit(PRIORITIES["info"], "opening the owned SSH master")
+            if self.config.audio:
+                self._find_local_audio()
+            self.journal.emit(
+                PRIORITIES["info"],
+                "opening the owned SSH master"
+                if self.container is None
+                else "opening the container",
+            )
             await self.master.start()
+            if self.container is not None and not self.container.python:
+                await provide_python(self.container.system, self._run_mux_interactive)
             self._wrapper = self.master.create_mux_wrapper("xpra-ssh")
             await self._subscribe_logs(self.session_id)
             await self._provide_xpra()
@@ -1680,6 +2050,9 @@ class XpraSession:
                     self.persistent = None
                     self.persistent_enabled = False
                     self.journal.flush()
+                elif self.container is not None:
+                    self.container.use_login_runtime()
+                    self._wrapper = self.container.create_mux_wrapper("xpra-persistent")
             if self.persistent is not None:
                 session_id = await self.persistent.identify(self.config.application)
                 # Finish the provisional observer before releasing startup logs
@@ -1699,26 +2072,13 @@ class XpraSession:
                     "notifications": self.remote_notifications,
                     "encoding_profile": self.server_encoding_profile,
                 }
-                await self.persistent.start(
-                    self.config.application,
-                    self.server_argv(),
-                    requested_server=build_server_argv(
-                        self.config.application,
-                        self.session_name,
-                        self.config.encoding_profile,
-                        self.config.clipboard,
-                        persistent=True,
-                        application_environment=self.config.application_environment,
-                        xpra=self.config.server_xpra,
-                    ),
-                    server_features=features,
-                    quic_listener=None
-                    if not self.quic
-                    else {
-                        "ports": list(self.config.quic_ports),
-                        "binds": list(self.quic_binds),
-                    },
-                )
+                await self._start_persistent(self.persistent, features)
+                if self.persistent.record.get("audio") and not self.config.audio:
+                    self.journal.emit(
+                        PRIORITIES["warning"],
+                        "This application was started with --audio, but this connection "
+                        "has none: it stays silent until you reconnect with --audio.",
+                    )
                 recorded = self.persistent.record.get("server_features")
                 if (
                     not isinstance(recorded, dict)
@@ -1754,6 +2114,7 @@ class XpraSession:
                         "binds": list(self.quic_binds),
                         "directory": self.quic_directory,
                     }
+                await self._open_audio(self.session_id)
                 self.remote = OwnedRemoteProcess(
                     self.master,
                     remote_argv(
@@ -1762,6 +2123,7 @@ class XpraSession:
                         self.session_id,
                         with_session_bus=True,
                         quic_request=listener,
+                        with_audio=self.config.audio,
                     ),
                     heartbeat_interval=self.config.heartbeat_interval,
                     lease_timeout=self.config.lease_timeout,
@@ -1796,6 +2158,7 @@ class XpraSession:
                 await self.remote.close()
             if self.quic:
                 await self._close_quic()
+            await self._close_audio()
             for channel in reversed(self._remote_logs):
                 await channel.close()
             close_error = await self._close_master()

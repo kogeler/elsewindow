@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import json
+import lzma
 import os
 import re
 import secrets
@@ -18,13 +19,12 @@ import struct
 import subprocess
 import sys
 import time
-import zlib
 from collections.abc import Sequence
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
-from . import quic
+from . import audio, quic
 from .desktop import FEATURE_PREFIX
 from .log_transport import MAX_MESSAGE, MAX_QUEUE, SESSION, Publisher
 from .session_bus import OwnedSessionBus, SessionBusError
@@ -61,14 +61,18 @@ LOG_HEADER = re.compile(
     rb"^ELSEWINDOW_LOG\|(DEBUG|INFO|WARNING|ERROR|CRITICAL)\|([^|]*)\|(.*)$"
 )
 REMOTE_LOADER = (
-    "import base64,json,sys,types,zlib;"
-    "d=json.loads(zlib.decompress(base64.b64decode(sys.argv[1])));"
+    "import base64,json,lzma,sys,types;"
+    "d=json.loads(lzma.decompress(base64.b64decode(sys.argv[1])));"
     "p=types.ModuleType('elsewindow');p.__path__=[];sys.modules[p.__name__]=p;"
-    "\nfor n in ('desktop','session_bus','log_transport','quic','journal'):\n"
+    "\nfor n in ('desktop','session_bus','log_transport','quic','audio','journal'):\n"
     " m=types.ModuleType('elsewindow.'+n);m.__source__=d[n];sys.modules[m.__name__]=m;"
     "exec(compile(d[n],'<elsewindow-'+n+'>','exec'),m.__dict__)\n"
     "exec(compile(d['main'],'<elsewindow-agent>','exec'))"
 )
+
+
+# The last argument of a relay whose session forwards sound; never valid base64.
+WITH_AUDIO = "audio"
 
 
 class JournalError(RuntimeError):
@@ -496,9 +500,12 @@ def remote_source(main: str) -> str:
         "journal": files("elsewindow").joinpath("journal.py").read_text(),
         "log_transport": files("elsewindow").joinpath("log_transport.py").read_text(),
         "quic": files("elsewindow").joinpath("quic.py").read_text(),
+        "audio": files("elsewindow").joinpath("audio.py").read_text(),
         "main": main,
     }
-    return base64.b64encode(zlib.compress(json.dumps(payload).encode())).decode()
+    # One argument has to hold all this and the application's own arguments, and Linux
+    # limits it to 128 KiB. This is an eighth smaller than zlib.
+    return base64.b64encode(lzma.compress(json.dumps(payload).encode())).decode()
 
 
 def remote_argv(
@@ -508,6 +515,7 @@ def remote_argv(
     *,
     with_session_bus: bool = False,
     quic_request: dict[str, Any] | None = None,
+    with_audio: bool = False,
 ) -> tuple[str, ...]:
     """Run argv under the remote relay; a QUIC request lets it choose the port."""
     return (
@@ -526,6 +534,7 @@ def remote_argv(
             if quic_request is None
             else (base64.b64encode(json.dumps(quic_request).encode()).decode(),)
         ),
+        *((WITH_AUDIO,) if with_audio else ()),
     )
 
 
@@ -539,6 +548,7 @@ def remote_main(arguments: list[str], *, with_session_bus: bool = False) -> int:
     streams: list[XpraLogStream] = []
     bus = OwnedSessionBus()
     material: Path | None = None
+    sound: Path | None = None
 
     def stop(_signal: int, _frame: Any) -> None:
         nonlocal stopping_at
@@ -589,6 +599,9 @@ def remote_main(arguments: list[str], *, with_session_bus: bool = False) -> int:
             journal.emit(PRIORITIES["error"], str(error))
             forwarding.feed(2, f"elsewindow: {error}\n".encode())
             return XPRA_MISSING
+        if extra and extra[-1] == WITH_AUDIO:
+            extra.pop()
+            sound = audio.directory(audio.runtime_directory(), session)
         request = json.loads(base64.b64decode(extra[0])) if extra else None
         environment = xpra_environment(level)
         if with_session_bus:
@@ -676,6 +689,8 @@ def remote_main(arguments: list[str], *, with_session_bus: bool = False) -> int:
                     pipe.close()
         if material is not None:
             quic.remove_material(material)
+        if sound is not None:
+            audio.discard(sound)
         bus.close()
         for log_stream in streams:
             log_stream.finish()

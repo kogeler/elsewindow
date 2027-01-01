@@ -14,7 +14,8 @@ Packaging changes also require `make package reproducibility smoke`.
 Documentation changes require `make docs-audit`. Workflow changes require
 `make validate-actions`. Lifecycle or image changes require
 `make live-preflight` and `make live-test`; changes to the
-provisioning of Xpra require `make xpra-provision-test`.
+provisioning of Xpra require `make xpra-provision-test`; changes to the container mode
+require `make container-test`.
 
 Changes to its package lists or to image preparation also require the relevant
 container acceptance target from [Development](development.md). Changes to
@@ -61,7 +62,7 @@ notes into one matching dated `## [X.Y.Z] - YYYY-MM-DD` section. Follow the
 Review for these properties:
 
 - no secondary authentication or reconnect path;
-- no forwarding or Xpra TCP listener;
+- no forwarding except the one socket of `--audio`, and no Xpra TCP listener;
 - no configuration file; every parameter is a flag with its environment alias;
 - cleanup targets only recorded owned resources;
 - errors remain bounded and path-free;

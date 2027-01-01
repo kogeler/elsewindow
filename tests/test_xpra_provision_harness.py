@@ -59,3 +59,17 @@ def test_only_one_digest_pinned_base_is_used(tmp_path: Path) -> None:
     containerfile.write_text("FROM docker.io/library/debian:13\n", encoding="utf-8")
     with pytest.raises(acceptance.LiveFailure, match="no single pinned"):
         acceptance.base_image(containerfile, "debian-13")
+
+
+@pytest.mark.parametrize(
+    ("address", "replaced"), [("127.0.0.2", True), ("140.82.121.6", False)]
+)
+def test_only_a_loopback_answer_replaces_the_resolver(
+    address: str, replaced: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        acceptance.socket,
+        "getaddrinfo",
+        lambda *_arguments, **_options: [(2, 1, 6, "", (address, 443))],
+    )
+    assert bool(acceptance.public_resolvers()) == replaced

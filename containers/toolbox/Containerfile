@@ -14,10 +14,15 @@ RUN useradd --create-home --uid 1000 --shell /bin/bash box \
         --no-install-recommends \
         ca-certificates \
         openssh-client \
+        pipewire \
+        pipewire-pulse \
         procps \
+        pulseaudio \
+        pulseaudio-utils \
         python3 \
         systemd \
         tini \
+        wireplumber \
         x11-utils \
         xauth \
         xdotool \

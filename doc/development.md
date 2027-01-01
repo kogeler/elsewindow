@@ -90,13 +90,38 @@ Elsewindow then runs in a pseudoterminal, each host once as the client and
 once as the server, and uses the real `sudo`, APT, SSH and downloads of the
 [pinned Xpra test release](#pinned-xpra-test-release); `sudo` asks for a password on
 either host. The cases cover an unsupported system, a start without a terminal, a declined
-installation, a server without `sudo`, an interrupted download, the complete installation
+installation, a server without `sudo`, an account of either system that may not use
+it, an interrupted download, the complete installation
 by two starts at once, equal releases that stay untouched, a damaged file whose
 replacement stops a persistent session, a session on an older release that is kept
 without consent and updated with it, a client
 without Xpra that brings the newest release to both hosts, and other directories. A
 program in the place of an old system package proves that `PATH` is not used. The test
 never changes the machine it runs on. Later cases reuse the first downloads.
+
+### Local containers
+
+```bash
+make container-test CONTAINER_RUNTIME=podman
+make container-test CONTAINER_RUNTIME=lxc
+```
+
+This starts one bare Debian 13 and one bare Ubuntu 26.04 container and adds an account, a
+runtime directory of another owner, as mounted sockets leave it, and for rootless Podman an
+APT setting. The built standalone Elsewindow then provides Python, the libraries and the
+[pinned Xpra](#pinned-xpra-test-release), shows a real window on a private Xvfb, and
+clicks it. Its sound has to arrive in a private PulseAudio byte by byte, for a persistent
+session of LXD also after the client was killed. Further cases cover refused names and accounts, a killed client, a stopped
+container, and persistence: LXD containers run systemd and keep the application, while
+the Podman ones do not and fall back to an ordinary session.
+
+Podman or LXD is a part of the tested path, so unlike the other gates this one uses the
+machine itself as the client. It needs Xvfb, PulseAudio, Xpra's client packages and the selected
+runtime, names missing packages, and changes nothing outside its own containers and a
+temporary directory. CI runs it for both runtimes on both architectures;
+`make container-test-host` prepares only the disposable runners. Unlike every other image,
+those of LXD and its snap follow a channel: the image server keeps only the latest builds, so a
+pinned one would soon be gone. A new LXD can therefore break this gate without a change here.
 
 ### Xpra packages
 
@@ -221,6 +246,17 @@ hanging the matrix.
 The QUIC cases run the same GUI-defaults exercise as the SSH cases, including the
 new dialog windows whose large repaints exhausted the server's memory with older
 fork releases.
+
+The `audio` case starts private PulseAudio and PipeWire servers with a null sink on the client. The
+target plays noise of 24 bits and 44.1 kHz through the forwarded socket, and the same bytes have to
+arrive in the sink without a gap. A second of silence goes first, because PulseAudio's monitor misses
+the beginning of every new stream, also of a local one. Hundreds of parallel connections prove that none is
+refused. The persistent part breaks the SSH connection, plays again after the reconnect, resumes
+without `--audio`, and refuses `--audio` for an application that was started without it.
+
+The target's `sshd` forbids every forwarding on port 22, which proves that no other session needs one,
+and that `--audio` fails there with `audio_failed`. Only the `audio` case uses port 2222, where `sshd`
+allows remote forwarding, and nothing else.
 
 The `quic` case covers the listener's protections and refusals. Its main
 session comes from the production parser with `--quic-host` set to the
@@ -425,7 +461,7 @@ Before changing production Xpra arguments, compare
 [`elsewindow/live-cli.yml`](../elsewindow/live-cli.yml) and
 [`elsewindow/profiles.yml`](../elsewindow/profiles.yml) byte-for-byte with
 the current `fork-maintenance/` files on the live `kogeler/xpra:develop`
-branch. Synchronize drift first. Do not restate canonical option or numeric
+branch. Synchronize drift first; [one difference](xpra.md#reviewed-xpra-profiles) is deliberate. Do not restate canonical option or numeric
 values in Python or tests.
 
 Update user and maintainer documentation in the same change as behavior. Run a

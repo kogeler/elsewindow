@@ -15,6 +15,8 @@ from ssh_wrapper.connection import ConnectionSpec, resolve_program, validate_ssh
 from ssh_wrapper.errors import SSHError
 
 from . import live_config, quic
+from .audio import VARIABLES as AUDIO_VARIABLES
+from .container import LXC, PODMAN, ContainerSpec
 from .desktop import validate_application_environment
 from .journal import (
     DEFAULT_LOG_LEVEL,
@@ -82,7 +84,7 @@ def _application_environment(entries: list[str] | None) -> tuple[tuple[str, str]
 class XpraConfig:
     """All startup policy for one independently owned GUI session."""
 
-    connection: ConnectionSpec
+    connection: ConnectionSpec | ContainerSpec
     application: tuple[str, ...]
     encoding_profile: str
     network_profile: str
@@ -107,11 +109,42 @@ class XpraConfig:
     quic_ports: tuple[int, ...] = quic.parse_ports(quic.DEFAULT_PORTS)
     quic_binds: tuple[str, ...] = ()
     quic_host: str | None = None
+    audio: bool = False
+    # Whether only the environment asked for it, which is easily forgotten.
+    audio_by_alias: bool = False
 
     @classmethod
     def from_namespace(cls, args: argparse.Namespace) -> XpraConfig:
         """Validate parsed arguments and resolve required local executables."""
-        if args.ssh_alias is not None:
+        connection: ConnectionSpec | ContainerSpec
+        containers = [
+            (runtime, name)
+            for runtime, name in ((PODMAN, args.podman), (LXC, args.lxc))
+            if name is not None
+        ]
+        if containers:
+            if (
+                len(containers) > 1
+                or args.ssh_alias is not None
+                or args.host is not None
+                or args.port != 22
+            ):
+                raise SSHError(
+                    "invalid_connection",
+                    "a container cannot be combined with another container, an SSH "
+                    "host, or a port",
+                )
+            if args.transport == "quic":
+                raise SSHError(
+                    "invalid_connection",
+                    "a container has its own local data path; QUIC needs an SSH host, "
+                    "so use --transport=ssh",
+                )
+            try:
+                connection = ContainerSpec(*containers[0], args.user)
+            except ValueError as error:
+                raise SSHError("invalid_connection", str(error)) from error
+        elif args.ssh_alias is not None:
             if args.host is not None or args.user is not None or args.port != 22:
                 raise SSHError(
                     "invalid_connection",
@@ -122,7 +155,7 @@ class XpraConfig:
             if args.host is None or args.user is None:
                 raise SSHError(
                     "invalid_connection",
-                    "provide either ssh alias or both host and user",
+                    "provide a container, an ssh alias, or both host and user",
                 )
             connection = ConnectionSpec.from_direct(args.host, args.user, args.port)
 
@@ -149,6 +182,13 @@ class XpraConfig:
                 f"application argv is limited to {MAX_APPLICATION_BYTES} UTF-8 bytes",
             )
         application_environment = _application_environment(args.env)
+        taken = AUDIO_VARIABLES.intersection(dict(application_environment))
+        if args.audio and taken:
+            raise SSHError(
+                "invalid_application_environment",
+                f"--audio itself sets {' and '.join(sorted(taken))}; remove it from "
+                "--env, or do without --audio",
+            )
         if args.encoding_profile not in SUPPORTED_ENCODING_PROFILES:
             raise SSHError(
                 "invalid_configuration",
@@ -239,6 +279,7 @@ class XpraConfig:
             quic_ports=quic_ports,
             quic_binds=quic_binds,
             quic_host=quic_host,
+            audio=args.audio,
         )
 
     @property
@@ -250,6 +291,9 @@ class XpraConfig:
     def authority_uri(self) -> str:
         """Return the SSH URI prefix consumed by the local Xpra client."""
         connection = self.connection
+        if isinstance(connection, ContainerSpec):
+            # Only a label: the wrapper already knows its container.
+            return f"ssh://{connection.runtime}"
         if connection.ssh_alias is not None:
             authority = connection.ssh_alias
         else:

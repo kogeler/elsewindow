@@ -18,6 +18,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
+from dataclasses import replace
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as distribution_version
 from importlib.resources import files
@@ -50,6 +51,7 @@ from .config import (
     XpraConfig,
     parse_upgrade,
 )
+from .container import LXC, PODMAN, validate_container
 from .desktop import (
     NOTIFICATION_PACKAGES,
     probe_argv,
@@ -87,11 +89,10 @@ ALIAS_PREFIX = "ELSEWINDOW_"
 COMMANDS = frozenset({"help", "version", "diagnose"})
 # The options that describe one remote host. Naming another host on the command
 # line drops the aliases of the whole group, so they never mix with it.
-AUTHORITY = frozenset({"ssh_alias", "host"})
+AUTHORITY = frozenset({"ssh_alias", "host", "podman", "lxc"})
 TARGET = frozenset(
     {
-        "ssh_alias",
-        "host",
+        *AUTHORITY,
         "user",
         "port",
         "quic_host",
@@ -169,7 +170,10 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the public command-line contract."""
     parser = argparse.ArgumentParser(
         prog="elsewindow",
-        description="Run or resume a remote GUI application through Xpra over owned SSH.",
+        description=(
+            "Run or resume a GUI application of an SSH host or of a local container "
+            "through Xpra."
+        ),
         epilog=ALIASES_EPILOG,
     )
     parser.add_argument(
@@ -191,10 +195,22 @@ def build_parser() -> argparse.ArgumentParser:
         type=_checked(validate_ssh_host, "SSH host"),
         help="direct SSH host or address",
     )
+    authority.add_argument(
+        "--podman",
+        type=_checked(lambda raw: validate_container(PODMAN, raw), "container"),
+        metavar="CONTAINER",
+        help="running local Podman container",
+    )
+    authority.add_argument(
+        "--lxc",
+        type=_checked(lambda raw: validate_container(LXC, raw), "container"),
+        metavar="CONTAINER",
+        help="running local LXD container",
+    )
     parser.add_argument(
         "--user",
         type=_checked(validate_ssh_user, "SSH user"),
-        help="remote user required with --host",
+        help="remote user, required with --host; for a container, the account inside",
     )
     parser.add_argument(
         "--port", type=_checked(_port, "SSH port"), default=22, help="direct SSH port"
@@ -252,6 +268,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=_checked(_quic_host, "QUIC host"),
         metavar="HOST",
         help="host the client connects to over QUIC (default: the SSH host or alias HostName)",
+    )
+    parser.add_argument(
+        "--audio",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="play the application's sound here; gives the remote account the whole local sound server, including the microphone",
     )
     parser.add_argument(
         "--client-xpra-dir",
@@ -419,6 +441,7 @@ def _diagnose(directory: str) -> int:
         ("desktop.py", files("elsewindow").joinpath("desktop.py")),
         ("log_transport.py", files("elsewindow").joinpath("log_transport.py")),
         ("quic.py", files("elsewindow").joinpath("quic.py")),
+        ("audio.py", files("elsewindow").joinpath("audio.py")),
         ("xpra_host.py", files("elsewindow").joinpath("xpra_host.py")),
     ):
         try:
@@ -594,10 +617,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "diagnosis cannot be combined with session or application inputs"
             )
         return _diagnose(args.client_xpra_dir)
-    if args.ssh_alias is None and args.host is None:
-        parser.error("provide either --ssh-alias or --host")
+    if all(getattr(args, name) is None for name in AUTHORITY):
+        parser.error("provide one of --ssh-alias, --host, --podman or --lxc")
     try:
-        config = XpraConfig.from_namespace(args)
+        config = replace(
+            XpraConfig.from_namespace(args),
+            audio_by_alias=args.audio and "audio" not in explicit,
+        )
     except SSHError as error:
         journal = Journal(args.log_level, "client")
         journal.emit(PRIORITIES["error"], f"{error.code}: {error.message}")

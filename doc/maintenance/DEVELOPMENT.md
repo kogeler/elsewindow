@@ -61,6 +61,7 @@ The release-backed gates remain separate because they use real Podman images:
 make live-preflight
 make live-test
 make xpra-provision-test
+make container-test CONTAINER_RUNTIME=podman
 ```
 
 The live payload excludes the package source and installs the standalone

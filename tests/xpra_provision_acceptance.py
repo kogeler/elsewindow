@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import argparse
 import errno
+import ipaddress
 import os
 import pty
 import re
 import secrets
 import selectors
+import socket
 import subprocess
 import sys
 import time
@@ -113,6 +115,22 @@ for name in ("api.github.com", "github.com"):
             result = str(error)
         print(f"{name}: {address[0]} {result} in {time.monotonic() - started:.3f} s")
 """
+
+
+def public_resolvers() -> tuple[str, ...]:
+    """Return options that replace a resolver whose answers hold only on this machine.
+
+    Some GitHub runners resolve the API to a proxy on their own loopback address,
+    which means the container itself inside one.
+    """
+    try:
+        found = socket.getaddrinfo("api.github.com", 443, type=socket.SOCK_STREAM)
+    except OSError:
+        return ()
+    if any(ipaddress.ip_address(item[4][0]).is_loopback for item in found):
+        say("this machine resolves GitHub to itself; the hosts use public resolvers")
+        return ("--dns=1.1.1.1", "--dns=8.8.8.8")
+    return ()
 
 
 def say(message: str) -> None:
@@ -266,6 +284,7 @@ class Hosts:
                 f"{RUN_LABEL}={network}",
                 "--label",
                 f"{OWNER_LABEL}=live-network",
+                *public_resolvers(),
                 network,
             ],
             "creating the network",
@@ -539,6 +558,18 @@ def accept(
         status == 1 and "there is no sudo" in output and "libgles2" in output,
         f"the server without sudo was not refused:\n{output[-4096:]}",
     )
+    for system, label in ((debian, "local"), (ubuntu, "remote")):
+        say(f"an account of {system} without the right to use sudo is told at once")
+        hosts.root(system, "gpasswd", "--delete", ACCOUNT, "sudo")
+        status, output = hosts.run(debian, ubuntu, upgrade)
+        hosts.root(system, "gpasswd", "--add", ACCOUNT, "sudo")
+        require(
+            status == 1
+            and f"Xpra cannot run on the {label} host" in output
+            and "this account may not use sudo there" in output
+            and "[y/N]" not in output,
+            f"the account without rights was asked:\n{output[-4096:]}",
+        )
     for system in hosts.names:
         hosts.shell(system, f"test ! -e {XPRA}")
 

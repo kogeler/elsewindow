@@ -98,7 +98,8 @@ include $(MAKEFILE_DIR)make/github.mk
 	governance-image compatibility-image validator-image-actionlint \
 	validate-actions compatibility-python test-network-block confinement-test \
 	doctor image-key image-save-governance image-load-governance \
-	xpra-release-status xpra-pin-check xpra-images xpra-provision-test live-preflight live-test live-repeat \
+	xpra-release-status xpra-pin-check xpra-images xpra-provision-test \
+	container-test container-test-host live-preflight live-test live-repeat \
 	clean-containers check ci clean
 
 help:
@@ -121,6 +122,7 @@ help:
 		'make standalone-outdated Name older inputs of the standalone executable' \
 		'make xpra-pin-check     Fail before the fork deletes the pinned Xpra' \
 		'make xpra-provision-test Let Elsewindow set up two bare hosts' \
+		'make container-test CONTAINER_RUNTIME=podman|lxc Use bare local containers' \
 		'make release-notes      Render the current changelog section' \
 		'make github-...         GitHub workflow adapters (make/github.mk)' \
 		'make live-test          Run the automatic Xpra lifecycle matrix' \
@@ -428,6 +430,17 @@ xpra-images:
 xpra-provision-test: standalone
 	@PODMAN='$(PODMAN)' $(SYSTEM_PYTHON) tests/xpra_provision_acceptance.py \
 		--standalone '$(LIVE_EXECUTABLE)'
+
+# The client is this machine, because its Podman or LXD is a part of the test. It
+# needs Xvfb and the client packages of Xpra, and never changes the machine.
+CONTAINER_RUNTIME ?= podman
+container-test: standalone
+	@$(SYSTEM_PYTHON) tests/container_acceptance.py \
+		--runtime '$(CONTAINER_RUNTIME)' --standalone '$(LIVE_EXECUTABLE)'
+
+# Only for the disposable runners of GitHub: it installs packages and LXD.
+container-test-host:
+	@$(SYSTEM_PYTHON) tools/container_test_host.py --runtime '$(CONTAINER_RUNTIME)'
 
 LIVE_HARNESS := tests/live_harness.py
 LIVE_EXECUTABLE = dist/$(shell $(SYSTEM_PYTHON) -c \

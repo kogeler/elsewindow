@@ -7,10 +7,20 @@ ProxyJump configuration, and hardware-token interaction remain trusted input.
 
 One invocation owns one foreground OpenSSH ControlMaster. Every secondary
 operation requires its mux socket and is configured so it cannot authenticate
-or reconnect independently. OpenSSH forwarding, agent sharing, X11 forwarding,
+or reconnect independently. OpenSSH forwarding, except the one socket of the opt-in
+[`--audio`](#sound), agent sharing, X11 forwarding,
 and configured local or remote commands are disabled. Xpra TCP, HTML, SSH
-upgrade, audio, webcam, printing, file transfer, URL opening,
+upgrade, Xpra's audio, webcam, printing, file transfer, URL opening,
 and automatic reconnection are disabled.
+
+For a [local container](cli.md#local-containers) the authority is your existing access to
+Podman or LXD instead of SSH, and Elsewindow adds none. All data stays in pipes, and for
+LXD in its local socket. Elsewindow enters the container as its root for three
+purposes only: to prepare the account's runtime directory, to install packages after your
+consent, and to enable linger after your consent. The application runs as an ordinary
+account, never as root. The container cannot start anything on this machine, but its
+application can use the clipboard and notifications like that of any remote host, so a
+container isolates less while its windows are shown here.
 
 Application notifications and clipboard synchronization are the reviewed
 auxiliary data channels. Notifications are forwarded by default and can expose
@@ -108,6 +118,38 @@ selected account is trusted and can modify its own services and registry.
 
 Public diagnostics are bounded and scrub private SSH runtime paths, QUIC
 material paths and control characters.
+
+## Sound
+
+[`--audio`](cli.md#sound) is off by default because it widens what a remote account can do.
+The PulseAudio protocol has no useful permissions: whoever reaches the socket can **record
+from the microphone**, record what other applications play, and change every device and
+volume, for as long as the session is attached. Any process of the remote account can use the
+socket, not only the started application, and so can its root.
+
+This holds for a [container](cli.md#local-containers) as well: with `--audio` its applications can hear
+the microphone, which the container otherwise keeps from them.
+
+One private Unix socket is forwarded from the remote host to this one, only while a client is
+attached. Its remote directory has mode 0700 and belongs to one session. Nothing listens on
+TCP, on either host.
+
+- All SSH commands keep `ClearAllForwardings=yes`. Only the request for this one socket, and its
+  withdrawal, go without it, because OpenSSH would otherwise drop the request and still report
+  success. That command reads no SSH configuration file (`-F none`), so forwardings that your
+  own configuration names for the host are not requested along with it, and like every other one it
+  can use only the running master.
+- The status of `ssh` is not trusted: the remote host must find a listening socket of its own
+  account.
+- A container has no SSH. A helper in it, run as the application's account, owns the socket and carries its
+  connections through one `exec` channel. Elsewindow checks every frame of it: the number of
+  connections and the data on the way are limited, and a violation ends the sound, not the session.
+  The helper can reach nothing here but the sound server.
+- The local end is a relay inside Elsewindow. It adds the credentials of your account to the data,
+  as a local application does. The PulseAudio cookie is neither read, copied nor logged.
+- At the end the forwarding is withdrawn and the session's own files are removed. After a lost
+  connection a dead socket can remain until the session's own server ends, or the next connection
+  replaces it. A connection never removes the socket of a newer one.
 
 ## QUIC Transport
 
@@ -222,7 +264,9 @@ for accounts that keep something else there. A link is replaced, not followed.
 Only APT runs as root, and only after `y` or `yes` in the controlling terminal; there
 is no unattended confirmation. Elsewindow calls fixed `/usr/bin/sudo` with a metadata
 update and an installation with `--no-remove`. Package names come from its own fixed
-list: a remote host can only say which of them it lacks. `sudo` reads a password from
+list: a remote host can only say which of them it lacks. Before the question
+`sudo --non-interactive --list` tells whether the account may install them; it runs nothing
+and asks for no password, but `sudo` can log the refusal. `sudo` reads a password from
 the terminal itself, on the remote host through the owned master. Elsewindow adds no
 APT source and never removes a package.
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import fcntl
+import grp
 import hashlib
 import http.client
 import json
@@ -72,6 +73,9 @@ COMMIT_LOCK_SECONDS = 30.0
 DPKG_QUERY = "/usr/bin/dpkg-query"
 APT_GET = "/usr/bin/apt-get"
 SUDO = "/usr/bin/sudo"
+SUDO_TIMEOUT = 20.0
+# The default policies of Debian and Ubuntu let the members of these groups use sudo.
+ADMINISTRATORS = frozenset({"admin", "sudo"})
 
 # What the fork's document requires for a role, and the packages of the Wayland
 # server that runs the remote application.
@@ -88,6 +92,8 @@ COMMON_PACKAGES = (
     "libxres1",
     "libxtst6",
 )
+# Many applications load it only when they play, and stay silent without it.
+AUDIO_PACKAGE = "libpulse0"
 REQUIRED_PACKAGES = {
     "client": (
         *COMMON_PACKAGES,
@@ -111,7 +117,7 @@ REQUIRED_PACKAGES = {
     ),
 }
 # Without these a session runs, but lacks H.264, notifications, the file dialogs
-# of the desktop portal, or the user manager of persistent sessions.
+# of the desktop portal, sound, or the user manager of persistent sessions.
 OPTIONAL_PACKAGES = {
     "client": (
         "gir1.2-ayatanaappindicator3-0.1",
@@ -124,6 +130,7 @@ OPTIONAL_PACKAGES = {
         "dbus-daemon",
         "dbus-user-session",
         "libpam-systemd",
+        AUDIO_PACKAGE,
         "libyuv0",
         "python3-dbus",
         "python3-gi",
@@ -201,6 +208,45 @@ def package_commands(
         (*apt, "update"),
         (*apt, "install", "--yes", "--no-remove", "--no-install-recommends", *names),
     )
+
+
+def privilege() -> str:
+    """Tell how this account can install packages, before anybody is asked to agree.
+
+    ``sudo`` of Ubuntu refuses an account without rights at once. The one of Debian
+    first asks any account for its password, so there only the groups tell.
+    """
+    if os.geteuid() == 0:
+        return "root"
+    if not os.access(SUDO, os.X_OK):
+        return "none"
+    install = package_commands((), root=False)[1]
+    try:
+        # It lists the rule for this command, and neither runs it nor asks anything.
+        answer = subprocess.run(
+            (SUDO, "--non-interactive", "--list", *install[1:]),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            timeout=SUDO_TIMEOUT,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+        allowed, detail = answer.returncode == 0, answer.stderr
+    except (OSError, subprocess.SubprocessError):
+        allowed, detail = False, b""
+    if allowed or b"authentication is required" in detail:
+        return "sudo"
+    if b"may not run sudo" in detail:
+        return "denied"
+    return "sudo" if ADMINISTRATORS & _groups() else "denied"
+
+
+def _groups() -> frozenset[str]:
+    names = set()
+    for number in {os.getegid(), *os.getgroups()}:
+        with suppress(KeyError):
+            names.add(grp.getgrgid(number).gr_name)
+    return frozenset(names)
 
 
 # The executable --------------------------------------------------------------
@@ -289,10 +335,6 @@ def state(role: str, directory: str) -> dict[str, Any]:
             tuple(name for name in names if name not in installed)
             for names in packages(role, architecture)
         )
-    if os.geteuid() == 0:
-        privilege = "root"
-    else:
-        privilege = "sudo" if os.access(SUDO, os.X_OK) else "none"
     return {
         "system": system,
         "architecture": architecture,
@@ -301,7 +343,6 @@ def state(role: str, directory: str) -> dict[str, Any]:
         "build": read_build(path),
         "missing": list(missing),
         "optional": list(optional),
-        "privilege": privilege,
     }
 
 
@@ -603,6 +644,8 @@ def perform(action: str, request: Mapping[str, Any]) -> dict[str, Any]:
     directory = request["directory"]
     if action == "state":
         return state(request["role"], directory)
+    if action == "privilege":
+        return {"privilege": privilege()}
     if action == "stage":
         return stage(directory, request["asset"], check_caller=caller_check())
     if action == "commit":

@@ -17,6 +17,8 @@ from .process import (
     CLIENT_HOME,
     CLIENT_XPRA,
     CLIENT_XPRA_TREE,
+    FORWARDING_ALIAS,
+    FORWARDING_PORT,
     OWNER_LABEL,
     PROXIED_ALIAS,
     RUN_LABEL,
@@ -37,7 +39,11 @@ def write_ssh_config(path: Path, *, identity: Path, known_hosts: Path) -> None:
     path.write_text(
         "\n".join(
             (
-                f"Host {TARGET_ALIAS}",
+                f"Host {FORWARDING_ALIAS}",
+                f"    Port {FORWARDING_PORT}",
+                "    HostKeyAlias live-target",
+                "",
+                f"Host {TARGET_ALIAS} {FORWARDING_ALIAS}",
                 "    HostName live-target",
                 "    Port 22",
                 "    User xpra-test",

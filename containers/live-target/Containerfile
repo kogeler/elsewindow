@@ -18,7 +18,7 @@ RUN chmod 0644 /etc/ssh/sshd_config.d/99-elsewindow-e2e.conf \
     && /usr/sbin/sshd -t \
     && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install --yes \
-        --no-install-recommends ca-certificates python3 \
+        --no-install-recommends ca-certificates pulseaudio-utils python3 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --chmod=0700 \
