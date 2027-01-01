@@ -374,7 +374,9 @@ class Acceptance:
                 parent = (path / "stat").read_text().rpartition(")")[2].split()[1]
             except OSError:
                 continue
-            if b"\0attach\0" in command and int(parent) == process.pid:
+            # Xpra rewrites its command line with spaces.
+            words = command.replace(b"\0", b" ").split(b" ")
+            if b"attach" in words and int(parent) == process.pid:
                 found.append(int(path.name))
         return found
 
