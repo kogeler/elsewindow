@@ -374,8 +374,8 @@ class Acceptance:
                 found.append(int(path.parent.name))
         return found
 
-    def shared_memory(self, log: Path) -> None:
-        self.say("a stalled client misses no update of a 4K window")
+    def large_window(self, log: Path, *, stall: bool) -> list[str]:
+        """Show quick changes of a 4K window and return what went wrong."""
         self.box.root(f"rm -f {RAN}")
         process = self.background(log, "python3", "-c", LARGE)
         try:
@@ -387,30 +387,54 @@ class Acceptance:
             )
             clients = self.xpra_client(process)
             require(bool(clients), "the attached Xpra was not found")
-            for number, pause in ((signal.SIGSTOP, 3.0), (signal.SIGCONT, 0.0)):
+            if stall:
                 for client in clients:
-                    os.kill(client, number)
-                time.sleep(pause)
-            wait(
-                lambda: bool(self.box.root(f"cat {RAN}", check=False)),
-                "the end of the updates",
+                    os.kill(client, signal.SIGSTOP)
+            # How many updates found no room, second by second.
+            full = []
+            deadline = time.monotonic() + STEP_TIMEOUT
+            resume = time.monotonic() + 3
+            while not (drawn := self.box.root(f"cat {RAN}", check=False)):
+                require(time.monotonic() < deadline, "the updates did not end")
+                time.sleep(1)
+                if stall and time.monotonic() > resume:
+                    for client in clients:
+                        os.kill(client, signal.SIGCONT)
+                full.append(read(log).count("mmap area is full"))
+            try:
+                wait(lambda: self.screen.filled(FINAL), "incomplete", 20)
+                complete = True
+            except LiveFailure:
+                complete = False
+            full.append(read(log).count("mmap area is full"))
+            require(SHARED in read(log), "the large window used no shared memory")
+            self.say(
+                f"4K window, {'stalled' if stall else 'running'} client: {drawn} "
+                f"pictures, lost updates by second {full}, last picture "
+                f"{'complete' if complete else 'incomplete'}"
             )
-            wait(lambda: self.screen.filled(FINAL), "the last picture is incomplete")
-            output = log.read_text(encoding="utf-8", errors="replace")
-            require(SHARED in output, "the large window used no shared memory")
-            require("mmap area is full" not in output, "the area was too small")
-            drawn = self.box.root(f"cat {RAN}")
-            self.say(f"the large window drew {drawn} pictures in 10 seconds")
         except LiveFailure as error:
             raise LiveFailure(f"{error}:\n{tail(log)}") from error
         finally:
             kill(process)
         self.nothing_left()
+        state = "stalled" if stall else "running"
+        return [f"{state}: {full} updates were lost"] * bool(full[-1]) + [
+            f"{state}: the last picture is incomplete"
+        ] * (not complete)
+
+    def shared_memory(self, log: Path) -> list[str]:
+        self.say("a 4K window shows its last picture, also after its client stalled")
+        problems = [
+            problem
+            for stall in (False, True)
+            for problem in self.large_window(log, stall=stall)
+        ]
 
         self.say("a session works without shared memory")
         kill(self.window(log, "--no-shared-memory"))
         require(
-            SHARED not in log.read_text(encoding="utf-8", errors="replace"),
+            SHARED not in read(log),
             "the option did not disable shared memory",
         )
         self.nothing_left()
@@ -431,6 +455,7 @@ class Acceptance:
             devices = self.box.tool("config", "device", "list", self.box.name).split()
             require("other" in devices, f"a foreign device was removed: {devices}")
             self.box.tool("config", "device", "remove", self.box.name, "other")
+        return problems
 
     def accept(self) -> None:
         user = f"--user={ACCOUNT}"
@@ -477,8 +502,7 @@ class Acceptance:
         self.say("a window appears and takes a click")
         self.box.root(f"rm -f {RAN}")
         process = self.window(log)
-        text = log.read_text(encoding="utf-8", errors="replace")
-        require(SHARED in text, f"the pixels used no shared memory:\n{tail(log)}")
+        require(SHARED in read(log), f"the pixels used no shared memory:\n{tail(log)}")
         spot = self.screen.find(COLOUR)
         assert spot is not None
         self.screen.click(*spot)
@@ -495,7 +519,7 @@ class Acceptance:
             "the runtime directory did not become private again",
         )
 
-        self.shared_memory(log)
+        problems = self.shared_memory(log)
 
         self.say("an application that gives up at once is explained")
         # Podman's container names its own account, so nobody has to select it.
@@ -525,6 +549,8 @@ class Acceptance:
             status == 1 and "stopped or closed the session" in tail(log),
             f"the lost container was not reported ({status}):\n{tail(log)}",
         )
+        # Last, so that the other results are known too.
+        require(not problems, "; ".join(problems))
 
     async def sound(self, log: Path, *, persistent: bool) -> None:
         """Hear exactly what an application plays, also after a lost client."""
@@ -624,8 +650,12 @@ def kill(process: subprocess.Popen[bytes]) -> None:
         process.wait()
 
 
+def read(log: Path) -> str:
+    return log.read_text(encoding="utf-8", errors="replace")
+
+
 def tail(log: Path) -> str:
-    text = log.read_text(encoding="utf-8", errors="replace")
+    text = read(log)
     return re.sub(r"[A-Za-z0-9+/=]{200,}", "<payload>", text)[-6000:]
 
 

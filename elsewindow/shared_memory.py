@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import fcntl
 import os
 import re
@@ -37,6 +38,14 @@ DEVICE_PREFIX = "elsewindow-"
 DEVICE_NAME = re.compile(rf"{DEVICE_PREFIX}[0-9a-f]{{32}}")
 STEP_TIMEOUT = 20.0
 MAX_ERROR = 512
+# The bundled interpreter is built for an older C library and lacks these names of the
+# kernel's interface, which every supported system has.
+MFD_CLOEXEC = 0x1
+MFD_ALLOW_SEALING = 0x2
+F_ADD_SEALS = 1033
+F_SEAL_SEAL = 0x1
+F_SEAL_SHRINK = 0x2
+F_SEAL_GROW = 0x4
 # The account's process, whose descriptor 5 is the area. Xpra's server always opens
 # the same link, so a persistent server finds the area of each new client.
 HOLDER = """\
@@ -116,17 +125,17 @@ def _reserve(descriptor: int) -> None:
 
 
 def _anonymous_area() -> int:
-    descriptor = os.memfd_create(
-        "elsewindow-pixels", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
+    library = ctypes.CDLL(None, use_errno=True)
+    descriptor = int(
+        library.memfd_create(b"elsewindow-pixels", MFD_CLOEXEC | MFD_ALLOW_SEALING)
     )
+    if descriptor < 0:
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number))
     try:
         _reserve(descriptor)
         # The container cannot shorten the area under the client.
-        fcntl.fcntl(
-            descriptor,
-            fcntl.F_ADD_SEALS,
-            fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL,
-        )
+        fcntl.fcntl(descriptor, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL)
     except OSError:
         os.close(descriptor)
         raise
