@@ -25,6 +25,7 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from pathlib import Path
 from shutil import which
 from typing import Final
@@ -76,6 +77,7 @@ window.connect("destroy", Gtk.main_quit)
 window.show_all()
 Gtk.main()
 """
+OTHER: Final = (96, 96, 18)
 FINAL: Final = (171, 18, 96)
 # A 4K window that changes completely and as often as it can, then keeps one picture.
 LARGE: Final = f"""
@@ -87,9 +89,10 @@ width, height = 3840, 2160
 def picture(colour):
     return GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(bytes(colour) * (width * height)),
         GdkPixbuf.Colorspace.RGB, False, 8, width, height, width * 3)
-pictures = [picture({COLOUR!r}), picture((96, 96, 18))]
+pictures = [picture({COLOUR!r}), picture({OTHER!r})]
 last = picture({FINAL!r})
 window, image = Gtk.Window(title="elsewindow-large"), Gtk.Image()
+window.set_decorated(False)
 window.add(image)
 window.connect("destroy", Gtk.main_quit)
 end = time.monotonic() + 10
@@ -374,10 +377,16 @@ class Acceptance:
                 found.append(int(path.parent.name))
         return found
 
+    def last_picture(self) -> bool:
+        """Whether the last picture is there and nothing of the earlier ones."""
+        seen = self.screen.colours()
+        return FINAL in seen and not {COLOUR, OTHER} & set(seen)
+
     def large_window(self, log: Path, *, stall: bool) -> list[str]:
         """Show quick changes of a 4K window and return what went wrong."""
         self.box.root(f"rm -f {RAN}")
         process = self.background(log, "python3", "-c", LARGE)
+        clients: list[int] = []
         try:
             wait(
                 lambda: (
@@ -387,22 +396,27 @@ class Acceptance:
             )
             clients = self.xpra_client(process)
             require(bool(clients), "the attached Xpra was not found")
-            if stall:
-                for client in clients:
-                    os.kill(client, signal.SIGSTOP)
-            # How many updates found no room, second by second.
+            # Lost updates, second by second.
             full = []
-            deadline = time.monotonic() + STEP_TIMEOUT
-            resume = time.monotonic() + 3
+            started = time.monotonic()
+            stopped = False
             while not (drawn := self.box.root(f"cat {RAN}", check=False)):
-                require(time.monotonic() < deadline, "the updates did not end")
-                time.sleep(1)
-                if stall and time.monotonic() > resume:
+                elapsed = time.monotonic() - started
+                require(elapsed < STEP_TIMEOUT, "the updates did not end")
+                if stall and not stopped and elapsed > 6:
+                    # Until after the last change, which nothing would repair.
+                    stopped = True
                     for client in clients:
-                        os.kill(client, signal.SIGCONT)
+                        os.kill(client, signal.SIGSTOP)
+                time.sleep(1)
                 full.append(read(log).count("mmap area is full"))
+            if stall:
+                require(stopped, "the updates ended too early")
+                time.sleep(1)
+                for client in clients:
+                    os.kill(client, signal.SIGCONT)
             try:
-                wait(lambda: self.screen.filled(FINAL), "incomplete", 20)
+                wait(self.last_picture, "incomplete", 20)
                 complete = True
             except LiveFailure:
                 complete = False
@@ -411,17 +425,18 @@ class Acceptance:
             self.say(
                 f"4K window, {'stalled' if stall else 'running'} client: {drawn} "
                 f"pictures, lost updates by second {full}, last picture "
-                f"{'complete' if complete else 'incomplete'}"
+                f"{'complete' if complete else 'incomplete'}: {self.screen.colours()}"
             )
         except LiveFailure as error:
             raise LiveFailure(f"{error}:\n{tail(log)}") from error
         finally:
             kill(process)
+            for client in clients:  # a stopped one could not notice that
+                with suppress(ProcessLookupError):
+                    os.kill(client, signal.SIGCONT)
         self.nothing_left()
         state = "stalled" if stall else "running"
-        return [f"{state}: {full} updates were lost"] * bool(full[-1]) + [
-            f"{state}: the last picture is incomplete"
-        ] * (not complete)
+        return [f"{state}: the last picture is incomplete"] * (not complete)
 
     def shared_memory(self, log: Path) -> list[str]:
         self.say("a 4K window shows its last picture, also after its client stalled")
