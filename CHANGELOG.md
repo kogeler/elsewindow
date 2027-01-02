@@ -53,8 +53,8 @@ All notable changes to Elsewindow are documented here.
 
 ### Fixed
 
-- Keep the complete help text of the remote Xpra out of the log and the terminal with `--log-level=info` and the
-  debug levels. Elsewindow reads it at each start to check the options that it needs.
+- Keep the complete help text of Xpra out of the log and the terminal with `--log-level=info` and the debug
+  levels. Elsewindow reads it on both hosts at each start to check the options that it needs.
 - Let the container test itself end the changes of its 4K window while the client is stopped. Before, a slow
   start of the window could fail the test and with it the release. Elsewindow itself did not change.
 
