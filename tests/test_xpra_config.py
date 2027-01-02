@@ -30,7 +30,7 @@ def executable_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def test_source_defaults_and_application_argv(executable_path: Path) -> None:
     args = build_parser().parse_args(
-        ["--ssh-alias", "workstation", "--", "spotify", "value with spaces"]
+        ["--ssh", "workstation", "--", "spotify", "value with spaces"]
     )
 
     config = XpraConfig.from_namespace(args)
@@ -57,7 +57,7 @@ def test_application_environment_supports_explicit_inherited_empty_and_last_valu
     monkeypatch.setenv("INHERITED", "local value")
     args = build_parser().parse_args(
         [
-            "--ssh-alias",
+            "--ssh",
             "workstation",
             "--env",
             "MODE=first",
@@ -87,7 +87,7 @@ def test_unset_local_environment_fails_before_startup(
 ) -> None:
     monkeypatch.delenv("UNSET", raising=False)
     args = build_parser().parse_args(
-        ["--ssh-alias", "workstation", "--env", "UNSET", "--", "xterm"]
+        ["--ssh", "workstation", "--env", "UNSET", "--", "xterm"]
     )
     with pytest.raises(SSHError) as raised:
         XpraConfig.from_namespace(args)
@@ -102,7 +102,7 @@ def test_invalid_environment_entry_is_refused_while_parsing(
 ) -> None:
     with pytest.raises(SystemExit):
         build_parser().parse_args(
-            ["--ssh-alias", "workstation", "--env", entry, "--", "xterm"]
+            ["--ssh", "workstation", "--env", entry, "--", "xterm"]
         )
     error = capsys.readouterr().err
     assert "--env" in error and "application variable" in error
@@ -112,10 +112,8 @@ def test_invalid_environment_entry_is_refused_while_parsing(
 def test_direct_ipv6_authority_has_an_unambiguous_uri(executable_path: Path) -> None:
     args = build_parser().parse_args(
         [
-            "--host",
-            "2001:db8::7",
-            "--user",
-            "deploy",
+            "--ssh",
+            "deploy@2001:db8::7",
             "--port",
             "2222",
             "--",
@@ -140,7 +138,7 @@ def test_reviewed_profiles_and_clipboard_policy_are_public_inputs(
     )
     args = build_parser().parse_args(
         [
-            "--ssh-alias",
+            "--ssh",
             "workstation",
             "--encoding-profile",
             encoding_profile,
@@ -168,24 +166,14 @@ def test_reviewed_profiles_and_clipboard_policy_are_public_inputs(
 @pytest.mark.parametrize(
     "arguments",
     [
-        ["--ssh-alias", "workstation"],
-        ["--ssh-alias", "workstation", "--user", "deploy", "--", "xterm"],
-        ["--host", "host.example", "--", "xterm"],
-        [
-            "--host",
-            "host.example",
-            "--user",
-            "deploy",
-            "--heartbeat-interval",
-            "10",
-            "--lease-timeout",
-            "20",
-            "--",
-            "xterm",
-        ],
+        ["--ssh", "workstation"],
+        ["--ssh", "workstation", "--user", "deploy", "--", "xterm"],
+        ["--ssh", "workstation", "--port", "2222", "--", "xterm"],
+        ["--ssh", "deploy@host.example", "--user", "deploy", "--", "xterm"],
+        ["--", "xterm"],
     ],
 )
-def test_invalid_authority_lifecycle_or_application_is_rejected(
+def test_invalid_authority_or_application_is_rejected(
     executable_path: Path, arguments: list[str]
 ) -> None:
     parsed = build_parser().parse_args(arguments)
@@ -199,11 +187,15 @@ def test_invalid_authority_lifecycle_or_application_is_rejected(
     (
         ("--port", "70000", "1 through 65535"),
         ("--port", "22x", "1 through 65535"),
-        ("--host", "user@host", "host must be"),
+        ("--ssh", "user@", "host must be"),
+        ("--ssh", "@host", "user must"),
+        ("--ssh", "a@b@host", "user must"),
+        ("--ssh", "deploy@-host", "host must be"),
+        ("--ssh", "2001:db8::7", "[USER@]HOST"),
         ("--user", "-root", "user must"),
-        ("--ssh-alias", "-oProxyCommand=x", "ssh_alias must"),
+        ("--ssh", "-oProxyCommand=x", "[USER@]HOST"),
         ("--ready-timeout", "0", "between 0.1 and 900"),
-        ("--lease-timeout", "nan", "between 0.1 and 900"),
+        ("--ready-timeout", "nan", "between 0.1 and 900"),
         ("--connect-timeout", "soon", "number of seconds"),
         ("--quic-ports", "14500", "reserved"),
         ("--quic-bind", "host.example", "literal"),
@@ -234,12 +226,12 @@ def test_invalid_values_are_refused_while_parsing_with_their_reason(
 def test_display_backend_and_title_are_not_public_inputs(option: str) -> None:
     with pytest.raises(SystemExit):
         build_parser().parse_args(
-            ["--ssh-alias", "workstation", option, "value", "--", "xterm"]
+            ["--ssh", "workstation", option, "value", "--", "xterm"]
         )
 
 
 def test_local_xpra_is_only_the_owned_executable(executable_path: Path) -> None:
-    args = build_parser().parse_args(["--ssh-alias", "workstation", "--", "xterm"])
+    args = build_parser().parse_args(["--ssh", "workstation", "--", "xterm"])
     xpra = executable_path / ".local/bin/xpra"
     assert XpraConfig.from_namespace(args).xpra_path == xpra
     # Another Xpra on PATH, such as an old system package, is never used.
@@ -251,7 +243,7 @@ def test_each_host_has_its_own_xpra_directory_and_one_release(
     executable_path: Path,
 ) -> None:
     parser = build_parser()
-    base = ["--ssh-alias", "workstation"]
+    base = ["--ssh", "workstation"]
     config = XpraConfig.from_namespace(
         parser.parse_args(
             [
@@ -300,4 +292,4 @@ def test_each_host_has_its_own_xpra_directory_and_one_release(
 )
 def test_unsafe_xpra_locations_and_releases_are_rejected(option: str) -> None:
     with pytest.raises(SystemExit):
-        build_parser().parse_args(["--ssh-alias", "workstation", option, "--", "x"])
+        build_parser().parse_args(["--ssh", "workstation", option, "--", "x"])

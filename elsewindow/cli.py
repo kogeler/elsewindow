@@ -22,13 +22,9 @@ from dataclasses import replace
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as distribution_version
 from importlib.resources import files
-from typing import Any
+from typing import Any, NoReturn
 
-from ssh_wrapper.connection import (
-    validate_ssh_alias,
-    validate_ssh_host,
-    validate_ssh_user,
-)
+from ssh_wrapper.connection import validate_ssh_host, validate_ssh_user
 from ssh_wrapper.errors import SSHError
 
 from . import __version__, xpra_host
@@ -36,12 +32,7 @@ from .config import (
     DEFAULT_CLIPBOARD_POLICY,
     DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_ENCODING_PROFILE,
-    DEFAULT_GRACE_TIMEOUT,
-    DEFAULT_HEARTBEAT_INTERVAL,
-    DEFAULT_LEASE_TIMEOUT,
     DEFAULT_NETWORK_PROFILE,
-    DEFAULT_POLL_INTERVAL,
-    DEFAULT_PROBE_TIMEOUT,
     DEFAULT_READY_TIMEOUT,
     MAX_TIMEOUT,
     MIN_TIMEOUT,
@@ -49,9 +40,12 @@ from .config import (
     SUPPORTED_ENCODING_PROFILES,
     SUPPORTED_NETWORK_PROFILES,
     XpraConfig,
+    parse_ssh,
     parse_upgrade,
 )
-from .container import LXC, PODMAN, validate_container
+from .container import DOCKER, PODMAN, TITLES, validate_container
+from .container_guard import LXC
+from .container_options import validate_image, validate_option
 from .desktop import (
     NOTIFICATION_PACKAGES,
     probe_argv,
@@ -89,10 +83,13 @@ ALIAS_PREFIX = "ELSEWINDOW_"
 COMMANDS = frozenset({"help", "version", "diagnose"})
 # The options that describe one remote host. Naming another host on the command
 # line drops the aliases of the whole group, so they never mix with it.
-AUTHORITY = frozenset({"ssh_alias", "host", "podman", "lxc"})
+AUTHORITY = frozenset({"ssh", "podman", "docker", "lxc"})
 TARGET = frozenset(
     {
         *AUTHORITY,
+        "image",
+        "rm",
+        "container_option",
         "user",
         "port",
         "quic_host",
@@ -102,7 +99,7 @@ TARGET = frozenset(
 )
 SESSION_INPUTS = TARGET | {"env", "xpra_upgrade"}
 # The one documented alias separator of each repeatable flag.
-LIST_SEPARATORS = {"env": "\n", "quic_bind": ","}
+LIST_SEPARATORS = {"container_option": "\n", "env": "\n", "quic_bind": ","}
 BOOLEAN_ALIAS_VALUES = {
     "true": True,
     "yes": True,
@@ -111,6 +108,8 @@ BOOLEAN_ALIAS_VALUES = {
     "no": False,
     "0": False,
 }
+# What earlier releases called the SSH host.
+REPLACED = {"--ssh-alias": "--ssh NAME", "--host": "--ssh USER@HOST"}
 _UNSET = object()
 ALIASES_EPILOG = (
     "Every option except --help, --version and --diagnose can come "
@@ -163,12 +162,33 @@ def _quic_host(raw: str) -> str:
     return validate_ssh_host(raw)
 
 
+def _container(runtime: str) -> Callable[[str], str]:
+    """Accept a name, or none at all for a new container."""
+    return lambda raw: validate_container(runtime, raw) if raw else raw
+
+
+def _ssh(raw: str) -> str:
+    parse_ssh(raw)
+    return raw
+
+
 SECONDS = _checked(_seconds, "duration")
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        """Name the new form of an option that no longer exists."""
+        kind, _separator, words = message.partition("unrecognized arguments: ")
+        if not kind:
+            for word in words.split():
+                if (new := REPLACED.get(word.partition("=")[0])) is not None:
+                    message += f"; use {new}"
+        super().error(message)
 
 
 def build_parser() -> argparse.ArgumentParser:
     """Build the public command-line contract."""
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="elsewindow",
         description=(
             "Run or resume a GUI application of an SSH host or of a local container "
@@ -186,34 +206,51 @@ def build_parser() -> argparse.ArgumentParser:
     )
     authority = parser.add_mutually_exclusive_group()
     authority.add_argument(
-        "--ssh-alias",
-        type=_checked(validate_ssh_alias, "SSH alias"),
-        help="trusted OpenSSH host alias",
+        "--ssh",
+        type=_checked(_ssh, "SSH host"),
+        metavar="[USER@]HOST",
+        help="SSH host: a name of your OpenSSH settings, or USER@HOST",
     )
-    authority.add_argument(
-        "--host",
-        type=_checked(validate_ssh_host, "SSH host"),
-        help="direct SSH host or address",
+    for runtime in (PODMAN, DOCKER, LXC):
+        authority.add_argument(
+            f"--{runtime}",
+            nargs="?",
+            const="",
+            type=_checked(_container(runtime), "container"),
+            metavar="NAME",
+            help=f"local {TITLES[runtime]} container; a stopped one is started and "
+            "stopped again. With --image the name is optional",
+        )
+    parser.add_argument(
+        "--image",
+        type=_checked(validate_image, "image"),
+        metavar="IMAGE",
+        help="create a new container from this image and stop it at the end",
     )
-    authority.add_argument(
-        "--podman",
-        type=_checked(lambda raw: validate_container(PODMAN, raw), "container"),
-        metavar="CONTAINER",
-        help="running local Podman container",
+    parser.add_argument(
+        "--rm",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="remove the container that --image creates at the end",
     )
-    authority.add_argument(
-        "--lxc",
-        type=_checked(lambda raw: validate_container(LXC, raw), "container"),
-        metavar="CONTAINER",
-        help="running local LXD container",
+    parser.add_argument(
+        "--container-option",
+        action="append",
+        type=_checked(validate_option, "container option"),
+        metavar="OPTION",
+        help="option of the container system for --image, such as "
+        "--container-option=--memory=4g; repeat for several",
     )
     parser.add_argument(
         "--user",
-        type=_checked(validate_ssh_user, "SSH user"),
-        help="remote user, required with --host; for a container, the account inside",
+        type=_checked(validate_ssh_user, "account"),
+        help="account of the container that runs the application",
     )
     parser.add_argument(
-        "--port", type=_checked(_port, "SSH port"), default=22, help="direct SSH port"
+        "--port",
+        type=_checked(_port, "SSH port"),
+        default=22,
+        help="SSH port of USER@HOST (default: %(default)s)",
     )
     parser.add_argument(
         "--env",
@@ -267,7 +304,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--quic-host",
         type=_checked(_quic_host, "QUIC host"),
         metavar="HOST",
-        help="host the client connects to over QUIC (default: the SSH host or alias HostName)",
+        help="host the client connects to over QUIC (default: the SSH host or its OpenSSH HostName)",
     )
     parser.add_argument(
         "--audio",
@@ -318,11 +355,6 @@ def build_parser() -> argparse.ArgumentParser:
     for option, default in (
         ("--connect-timeout", DEFAULT_CONNECT_TIMEOUT),
         ("--ready-timeout", DEFAULT_READY_TIMEOUT),
-        ("--probe-timeout", DEFAULT_PROBE_TIMEOUT),
-        ("--poll-interval", DEFAULT_POLL_INTERVAL),
-        ("--heartbeat-interval", DEFAULT_HEARTBEAT_INTERVAL),
-        ("--lease-timeout", DEFAULT_LEASE_TIMEOUT),
-        ("--cleanup-grace", DEFAULT_GRACE_TIMEOUT),
     ):
         parser.add_argument(option, type=SECONDS, default=default, metavar="SECONDS")
     parser.add_argument(
@@ -624,7 +656,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         return _diagnose(args.client_xpra_dir)
     if all(getattr(args, name) is None for name in AUTHORITY):
-        parser.error("provide one of --ssh-alias, --host, --podman or --lxc")
+        parser.error("provide one of --ssh, --podman, --docker or --lxc")
     try:
         config = replace(
             XpraConfig.from_namespace(args),

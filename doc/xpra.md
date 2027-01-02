@@ -60,10 +60,10 @@ allowed value, and combination rule. A basic invocation uses a trusted
 OpenSSH alias:
 
 ```bash
-elsewindow --ssh-alias workstation -- xterm
+elsewindow --ssh workstation -- xterm
 ```
 
-An application of a [local Podman or LXD container](cli.md#local-containers) works the
+An application of a [local Podman, Docker or LXD container](cli.md#local-containers) works the
 same way without SSH.
 
 The compositor atomically chooses a free `wayland-N` socket and publishes it
@@ -269,7 +269,7 @@ executable name or modifies an unrelated Xpra session.
 In persistent mode, those local disconnect paths leave the remote service
 alone. Only the foreground application's exit ends the normal remote lifetime, and so does
 [replacing the remote Xpra](cli.md#releases-and-updates).
-See [timeouts and intervals](cli.md#timeouts-and-intervals) for the timing
+See [timeouts](cli.md#timeouts) for the timing
 controls that apply to each mode.
 
 Applications that double-fork, move to another cgroup or session, or delegate

@@ -777,9 +777,7 @@ def test_quic_options_are_validated_even_for_ssh(
 
     def parse(*options: str) -> XpraConfig:
         return XpraConfig.from_namespace(
-            build_parser().parse_args(
-                ["--ssh-alias", "workstation", *options, "--", "xterm"]
-            )
+            build_parser().parse_args(["--ssh", "workstation", *options, "--", "xterm"])
         )
 
     default = parse()
@@ -809,7 +807,7 @@ def test_quic_options_are_validated_even_for_ssh(
         with pytest.raises(SystemExit):
             parse("--transport=ssh", invalid)
     # A namespace built without the parser is validated by the configuration.
-    namespace = build_parser().parse_args(["--ssh-alias", "workstation", "--", "x"])
+    namespace = build_parser().parse_args(["--ssh", "workstation", "--", "x"])
     for name, value in (
         ("quic_bind", ["0.0.0.0", "0.0.0.0"]),
         ("quic_host", "fe80::1%eth0"),

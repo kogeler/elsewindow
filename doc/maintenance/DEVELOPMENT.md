@@ -61,6 +61,7 @@ The release-backed gates remain separate because they use real Podman images:
 make live-preflight
 make live-test
 make xpra-provision-test
+make container-lifecycle-test CONTAINER_RUNTIME=podman
 make container-test CONTAINER_RUNTIME=podman
 ```
 

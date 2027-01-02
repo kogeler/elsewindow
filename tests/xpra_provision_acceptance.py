@@ -427,7 +427,7 @@ class Hosts:
     def command(
         server: str, *options: str, application: tuple[str, ...]
     ) -> tuple[str, ...]:
-        target = (f"--host={server}", f"--user={ACCOUNT}")
+        target = (f"--ssh={ACCOUNT}@{server}",)
         return (ELSEWINDOW, *target, *options, "--", *application)
 
     def run_without_terminal(

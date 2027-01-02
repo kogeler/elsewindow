@@ -212,9 +212,9 @@ def smoke(
             default, profiles = load_network_profiles()
             assert default in profiles
             parsed = build_parser().parse_args(
-                ["--ssh-alias", "example", "--", "xterm"]
+                ["--ssh", "example", "--", "xterm"]
             )
-            assert parsed.ssh_alias == "example" and parsed.application == ["--", "xterm"]
+            assert parsed.ssh == "example" and parsed.application == ["--", "xterm"]
             """
         ).replace(
             "import importlib.metadata\n", "import importlib.metadata\nimport sys\n"
@@ -252,7 +252,7 @@ def smoke(
         missing_environment = console_environment.copy()
         missing_environment["PATH"] = str(missing)
         diagnostic = _run(
-            [str(command), "--ssh-alias", "example", "--", "xterm"],
+            [str(command), "--ssh", "example", "--", "xterm"],
             cwd=root,
             environment=missing_environment,
             expected=2,

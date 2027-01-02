@@ -305,6 +305,7 @@ jobs:
           - arm64
         runtime:
           - podman
+          - docker
           - lxc
         include:
           - architecture: amd64
@@ -322,45 +323,12 @@ jobs:
           python-version: "3.14"
       - name: Turn the runner into a client
         run: make container-test-host SYSTEM_PYTHON=python
+      - name: Create, start, stop, and remove containers
+        run: make container-lifecycle-test SYSTEM_PYTHON=python
       - name: Run applications of bare containers
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: make container-test SYSTEM_PYTHON=python
-
-  # Temporary: the facts that the design of new container modes depends on.
-  facts:
-    name: Facts about ${{ matrix.runtime }} (${{ matrix.architecture }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    env:
-      CONTAINER_RUNTIME: ${{ matrix.runtime }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - architecture: amd64
-            runner: ubuntu-26.04
-            runtime: docker
-          - architecture: arm64
-            runner: ubuntu-26.04-arm
-            runtime: docker
-          - architecture: amd64
-            runner: ubuntu-26.04
-            runtime: lxc
-    steps:
-      - name: Check out exact source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up CPython 3.14
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.14"
-      - name: Turn the runner into an LXD host
-        if: matrix.runtime == 'lxc'
-        run: make container-test-host SYSTEM_PYTHON=python
-      - name: Print the facts
-        run: make docker-facts SYSTEM_PYTHON=python
 
   # The only job the main ruleset requires: every new job joins this list.
   # always() keeps a failed dependency from skipping the gate, because GitHub
@@ -383,7 +351,6 @@ jobs:
       - provision
       - live
       - container
-      - facts
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:

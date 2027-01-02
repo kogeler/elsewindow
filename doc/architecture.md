@@ -139,24 +139,46 @@ with sound.
 ## Local Containers
 
 `elsewindow.container` replaces the OpenSSH master when the session runs in a local
-Podman or LXD container. `ContainerMaster` has the members of `OpenSSHMaster` that a
+Podman, Docker or LXD container. `ContainerMaster` has the members of `OpenSSHMaster` that a
 session uses, so the supervisor, the log channel, provisioning, persistence and the
 attach work unchanged on top of it:
 
 - The master process is one small shell in the container, started as its root. It
   resolves the account, prepares the runtime directory, reports the system, and then
   waits. It ends with Elsewindow or with the container, which is how a session notices
-  a stopped container. Podman's name is resolved once to the container ID.
+  a stopped container. The name is resolved once to the container ID, except in LXD.
 - Every other channel is an `exec` process of its own, as the session's account. Xpra
   gets a private wrapper in the place of `ssh` and runs `xpra _proxy` through it.
 - `podman exec` copies standard streams through conmon and Podman itself. The channel
   passes its two pipes as extra descriptors (`--preserve-fds`) instead, so the
   data goes from process to process without a copy in between. `lxc exec`
-  has no such way: its streams pass the LXD daemon.
+  and `docker exec` have no such way: their streams pass the daemon.
 - LXD starts a command without supplementary groups, so `setpriv` enters the account.
 - The runtime directory is `/run/elsewindow/UID`, because logind removes the account's
   own one when its last login ends. Only a persistent session uses that one, which
   lingering keeps.
+
+### The Guard Of The Container
+
+`elsewindow.container_guard` is one more process for each container session, and the only one that
+creates, starts, stops or removes a container. It has a session of its own, ignores signals, and acts when its
+standard input ends. So it finishes its work also after Elsewindow was killed, at whatever moment: the
+creation itself is a child of the guard. It gets the request as its first line of input, because
+options of a creation can hold secrets, and imports only the standard library, because it runs from its source.
+`container_lifecycle` is the session's side of it, and `container_options` owns the creation command.
+
+- A container is known by its identity, `volatile.uuid` in LXD, and by the time of its start. One that
+  somebody started again or replaced meanwhile is left alone. Only a container with the random mark of
+  this session is ever removed, or an abandoned temporary one of the same user.
+- One lock file in the private runtime directory holds all locks, as kernel locks of single bytes, so
+  nothing has to be cleaned up. Every session holds a shared `use` lock of its container. Starts and the decision to stop
+  happen under its exclusive `gate`. The guard that started the container waits for the last
+  `use` lock, if necessary long after its Elsewindow has ended. Its `own` lock tells a persistent
+  session that the container will not stay.
+- A new container is created, compared with the request, and only then started. The words of the
+  creation are in an order in which an option without its value takes Elsewindow's last mark and never the image.
+- Podman leaves a temporary container behind if a channel was still open at its stop, so the guard
+  removes it itself when the runtime did not.
 
 ### Shared Memory Of The Pixels
 
@@ -167,7 +189,10 @@ still uses the encoding profile. Each connection has a new area:
 
 1. The client creates the area in its full size. A page that is missing later would kill the process
    that writes to it. For Podman the area is a sealed anonymous file (`memfd`), for LXD a file in a new
-   directory of the private runtime directory.
+   directory of the private runtime directory. Docker can pass neither, so there the holder creates the `memfd`
+   itself, and Elsewindow opens it through `/proc/PID/fd`. The kernel allows that only for equal user and group IDs.
+   Elsewindow finds the process by a random word and accepts it only from its own user, in the
+   control group of exactly this container, and with memory that is sealed in the expected size.
 2. A small process of the account, the holder, gets it as an open file. `podman exec` passes the
    descriptor. For LXD a shell of the container's root waits until the file is attached as a disk device,
    opens it, waits until the device is detached, and then becomes the holder.

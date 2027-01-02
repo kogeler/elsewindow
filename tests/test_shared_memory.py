@@ -20,7 +20,14 @@ import pytest
 
 from elsewindow import cli, shared_memory
 from elsewindow.config import XpraConfig
-from elsewindow.container import LXC, PODMAN, Account, ContainerMaster, ContainerSpec
+from elsewindow.container import (
+    DOCKER,
+    LXC,
+    PODMAN,
+    Account,
+    ContainerMaster,
+    ContainerSpec,
+)
 from elsewindow.session import XpraSession
 from elsewindow.shared_memory import SharedMemoryError, SharedPixels
 from tests.session_fixtures import install_programs, session_config
@@ -139,6 +146,70 @@ def test_podman_cannot_shorten_the_area(home: Path) -> None:
             await pixels.close()
 
     asyncio.run(run())
+
+
+def docker(home: Path, monkeypatch: pytest.MonkeyPatch) -> SharedPixels:
+    """Docker's stand-in runs the account's processes here, in this process's group."""
+    container = Path("/proc/self/cgroup").read_text().strip()
+    pixels = area(home, DOCKER)
+    pixels.container.target = container
+    pixels.container.account = Account(
+        "app", os.getuid(), os.getgid(), str(home), "/bin/sh"
+    )
+    monkeypatch.setattr(
+        pixels.container, "command_argv", lambda program: ["/bin/sh", "-c", program]
+    )
+    return pixels
+
+
+def test_docker_shares_the_memory_that_its_account_creates(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run() -> None:
+        pixels = docker(home, monkeypatch)
+        await pixels.open()
+        assert remains(home) == ["inside/link"]
+        files = [os.open(path, os.O_RDWR) for path in (pixels.client_path, pixels.link)]
+        try:
+            with (
+                mmap.mmap(files[0], 0) as client,
+                mmap.mmap(files[1], 0) as server,
+            ):
+                assert len(client) == len(server) == SIZE
+                assert client[:64] == bytes(64)
+                server[:6] = b"pixels"
+                assert client[:6] == b"pixels"
+        finally:
+            for file in files:
+                os.close(file)
+        with pytest.raises(PermissionError):
+            os.truncate(pixels.client_path, 0)
+        assert await pixels.close() is None
+
+    asyncio.run(run())
+    assert remains(home) == []
+
+
+@pytest.mark.parametrize(
+    ("change", "text"),
+    [("account", "can share memory with you"), ("container", "does not show")],
+)
+def test_docker_trusts_only_the_account_in_its_own_container(
+    change: str, text: str, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run() -> None:
+        pixels = docker(home, monkeypatch)
+        if change == "account":
+            other = Account("app", os.getuid() + 1, os.getgid(), str(home), "/bin/sh")
+            pixels.container.account = other
+        else:
+            pixels.container.target = "ab" * 32
+        with pytest.raises(SharedMemoryError, match=text):
+            await pixels.open()
+        await pixels.close()
+
+    asyncio.run(run())
+    assert remains(home) == []
 
 
 def test_lxd_gets_one_optional_file_in_a_private_place(home: Path) -> None:

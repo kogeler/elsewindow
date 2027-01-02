@@ -27,6 +27,7 @@ from ssh_wrapper.remote_process import BoundedTail, OwnedRemoteProcess
 from . import audio, quic
 from .config import DEFAULT_ENCODING_PROFILE, SUPPORTED_CLIPBOARD_POLICIES, XpraConfig
 from .container import ContainerMaster, ContainerSpec
+from .container_lifecycle import private_runtime
 from .desktop import NOTIFICATION_PACKAGES, application_argv, probe_argv, probe_result
 from .journal import (
     PRIORITIES,
@@ -529,18 +530,6 @@ async def _terminate_local(process: asyncio.subprocess.Process | None) -> None:
         await process.wait()
 
 
-def _private_runtime() -> str | None:
-    """Prefer the user's private runtime directory for local QUIC files."""
-    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
-    try:
-        info = os.lstat(runtime) if os.path.isabs(runtime) else None
-    except OSError:
-        info = None
-    if info is None or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        return None
-    return runtime
-
-
 class ReportedSSHError(SSHError):
     """A runtime failure already sent to the journal and filtered terminal sink."""
 
@@ -561,7 +550,10 @@ class XpraSession:
         self.container: ContainerMaster | None = None
         if isinstance(config.connection, ContainerSpec):
             self.container = ContainerMaster(
-                config.connection, connect_timeout=config.connect_timeout
+                config.connection,
+                connect_timeout=config.connect_timeout,
+                persistent=config.persistent,
+                say=self._say,
             )
             # It has every member that a session and its channels use.
             self.master = cast(OpenSSHMaster, self.container)
@@ -1052,7 +1044,7 @@ class XpraSession:
         if link is None or not self.config.shared_memory:
             return
         assert self.container is not None
-        self._pixels = SharedPixels(self.container, link, _private_runtime())
+        self._pixels = SharedPixels(self.container, link, private_runtime())
         try:
             await self._pixels.open()
         except SharedMemoryError as error:
@@ -1832,7 +1824,7 @@ class XpraSession:
             )
         self.quic_port = port
         self.quic_local = Path(
-            tempfile.mkdtemp(prefix="elsewindow-quic-", dir=_private_runtime())
+            tempfile.mkdtemp(prefix="elsewindow-quic-", dir=private_runtime())
         )
         token = secrets.token_hex(quic.SECRET_BYTES).encode("ascii")
         for name, content in (
@@ -2073,8 +2065,15 @@ class XpraSession:
                 else "opening the container",
             )
             await self.master.start()
-            if self.container is not None and not self.container.python:
-                await provide_python(self.container.system, self._run_mux_interactive)
+            if self.container is not None:
+                await self.container.require_application(
+                    self.config.application[0],
+                    dict(self.config.application_environment),
+                )
+                if not self.container.python:
+                    await provide_python(
+                        self.container.system, self._run_mux_interactive
+                    )
             self._wrapper = self.master.create_mux_wrapper("xpra-ssh")
             await self._subscribe_logs(self.session_id)
             await self._provide_xpra()
@@ -2180,6 +2179,8 @@ class XpraSession:
             elif self.persistent is not None and self.persistent.record.get("quic"):
                 self._resume_notices(self.persistent.record["quic"])
             await self._open_shared_memory()
+            if self.container is not None:
+                self.container.application_started()
             await self._start_client()
             if self.quic:
                 await self._confirm_quic_attach()

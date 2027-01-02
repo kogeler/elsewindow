@@ -8,8 +8,10 @@ compression nor a pipe. Each connection has an area of its own. It is one open f
 without a name: this process holds it here, and one small process of the account holds
 it in the container. Each Xpra opens it through the holder of its own side.
 
-Podman hands the open file over. LXD cannot, so the file is attached to the container
-as a disk device for the moment in which the holder opens it, and detached at once.
+Podman hands the open file over. Docker cannot, but there an account with the numbers of
+this user can create the file, which this process then opens through the holder. LXD has
+other numbers, so the file is attached to the container as a disk device for the moment in
+which the holder opens it, and detached at once.
 """
 
 from __future__ import annotations
@@ -27,7 +29,8 @@ import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
-from .container import CLOSE_TIMEOUT, PODMAN, ContainerMaster, stop_process
+from .container import CLOSE_TIMEOUT, DOCKER, PODMAN, ContainerMaster, stop_process
+from .container_lifecycle import Guard
 
 # Xpra drops an update that finds no room, so several 4K windows must fit at once.
 AREA_SIZE = 256 * 1024 * 1024
@@ -43,6 +46,7 @@ MAX_ERROR = 512
 MFD_CLOEXEC = 0x1
 MFD_ALLOW_SEALING = 0x2
 F_ADD_SEALS = 1033
+F_GET_SEALS = 1034
 F_SEAL_SEAL = 0x1
 F_SEAL_SHRINK = 0x2
 F_SEAL_GROW = 0x4
@@ -57,6 +61,28 @@ mv -fT "$1.$$" "$1"
 echo ready
 cat >/dev/null || true
 test "$(readlink "$1")" != "$own" || rm -f "$1"
+"""
+# Creates the area in Docker's container and becomes its holder. The container pays for
+# the memory, and beyond its limit the kernel would end processes of the application.
+CREATOR = """\
+import fcntl, mmap, os, sys
+size, token, holder, link = int(sys.argv[1]), sys.argv[2].encode(), *sys.argv[3:5]
+def number(name):
+    try:
+        with open(f"/sys/fs/cgroup/{name}") as stream:
+            return int(stream.read())
+    except (OSError, ValueError):
+        return None
+limit, used = number("memory.max"), number("memory.current")
+if limit is not None and limit - (used or 0) < 2 * size:
+    raise SystemExit("its memory limit leaves no room")
+area = os.memfd_create("elsewindow-pixels", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+os.posix_fallocate(area, 0, size)
+fcntl.fcntl(area, %(add_seals)d, %(seals)d)
+with mmap.mmap(area, size) as view:
+    view[: len(token)] = token
+os.dup2(area, 5)
+os.execv("/bin/sh", ("sh", "-c", holder, "sh", link, token.decode()))
 """
 # The container's root in LXD. Nobody else can enter the place of the device, and the
 # account gets the open file alone.
@@ -176,6 +202,44 @@ def _abandoned(source: str) -> bool:
     return True
 
 
+def _adopt(token: str, container: str) -> int:
+    """Find the holder among this machine's processes and open its area.
+
+    The container is not trusted: the process must belong to this user and to exactly
+    this container, and its file must be memory that nobody can shorten.
+    """
+    last = token.encode() + b"\0"
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            if (
+                entry.stat().st_uid != os.getuid()
+                or not (entry / "cmdline").read_bytes().endswith(last)
+                or container not in (entry / "cgroup").read_text()
+            ):
+                continue
+            place = entry / "fd/5"
+            if not os.readlink(place).startswith("/memfd:"):
+                continue
+            descriptor = os.open(place, os.O_RDWR | os.O_CLOEXEC)
+        except OSError:
+            continue
+        seals = fcntl.fcntl(descriptor, F_GET_SEALS)
+        if (
+            seals & (F_SEAL_SHRINK | F_SEAL_GROW) == F_SEAL_SHRINK | F_SEAL_GROW
+            and os.fstat(descriptor).st_size == AREA_SIZE
+            and os.pread(descriptor, len(token), 0) == token.encode()
+        ):
+            os.pwrite(descriptor, bytes(len(token)), 0)
+            return descriptor
+        os.close(descriptor)
+    raise SharedMemoryError(
+        "this machine does not show the memory of the container, for example because "
+        "Docker runs in a virtual machine or with other user numbers"
+    )
+
+
 class SharedPixels:
     """The area of one connection, from its creation to its end."""
 
@@ -187,7 +251,7 @@ class SharedPixels:
         self.runtime = runtime
         self.descriptor: int | None = None
         self._holder: asyncio.subprocess.Process | None = None
-        self._guard: asyncio.subprocess.Process | None = None
+        self._guard: Guard | None = None
         self._device = ""
         self._directory: Path | None = None
 
@@ -200,8 +264,12 @@ class SharedPixels:
         """Bring the area to both sides, or explain why that is impossible."""
         try:
             async with asyncio.timeout(STEP_TIMEOUT):
-                if self.container.spec.runtime == PODMAN:
+                runtime = self.container.spec.runtime
+                if runtime == PODMAN:
                     await self._hand_over()
+                elif runtime == DOCKER:
+                    await self._take_over()
+                    return
                 else:
                     await self._attach()
                 await self._expect(b"ready")
@@ -220,6 +288,34 @@ class SharedPixels:
             ),
             self.descriptor,
         )
+
+    async def _take_over(self) -> None:
+        """Open the area that an account with this user's numbers created inside."""
+        account = self.container.account
+        assert account is not None
+        if (account.uid, account.gid) != (os.getuid(), os.getgid()):
+            raise SharedMemoryError(
+                f"the account {account.name} of the container has the numbers "
+                f"{account.uid}:{account.gid}, and only {os.getuid()}:{os.getgid()} can "
+                "share memory with you"
+            )
+        token = secrets.token_hex(16)
+        creator = CREATOR % {
+            "add_seals": F_ADD_SEALS,
+            "seals": F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL,
+        }
+        self._holder = await self._start(
+            self.container.command_argv(
+                shlex.join(
+                    (
+                        *("python3", "-I", "-c", creator),
+                        *(str(AREA_SIZE), token, HOLDER, self.link),
+                    )
+                )
+            )
+        )
+        await self._expect(b"ready")
+        self.descriptor = _adopt(token, self.container.target)
 
     async def _attach(self) -> None:
         if self.runtime is None:
@@ -242,21 +338,21 @@ class SharedPixels:
         )
         await self._expect(b"waiting")
         self._device = f"{DEVICE_PREFIX}{token}"
-        self._guard = await self._start(
+        self._guard = Guard(
             (
                 *("/bin/sh", "-c", GUARD % names, "elsewindow"),
                 str(self.container.program),
-                self.container.spec.name,
+                self.container.name,
                 self._device,
                 str(self._directory),
                 place,
             ),
             # It keeps the lock if this process is killed.
             self.descriptor,
+            errors=True,
         )
-        assert self._guard.stdout is not None and self._guard.stderr is not None
-        if await self._guard.stdout.readline() != b"attached\n":
-            reason = _printable(await self._guard.stderr.read())
+        if await self._guard.readline() != b"attached\n":
+            reason = _printable(await self._guard.errors())
             raise SharedMemoryError(f"LXD did not attach the area: {reason}")
         await self._continue(b"opened")
         # Both sides have the open file, so its name and the device can go at once.
@@ -315,7 +411,7 @@ class SharedPixels:
     async def _remove_abandoned(self) -> None:
         """Remove the devices of sessions whose guard was killed or lost its power."""
         device = ("config", "device")
-        name = self.container.spec.name
+        name = self.container.name
         for entry in (await self._lxc(*device, "list", name) or "").splitlines():
             if DEVICE_NAME.fullmatch(entry) is None:
                 continue
@@ -337,13 +433,12 @@ class SharedPixels:
             if self._directory is not None:
                 shutil.rmtree(self._directory, ignore_errors=True)
             return None
-        assert guard.stdin is not None and guard.stderr is not None
-        guard.stdin.close()
-        command = f"lxc config device remove {self.container.spec.name} {self._device}"
+        guard.finish()
+        command = f"lxc config device remove {self.container.name} {self._device}"
         try:
             # It goes on by itself if this is not enough, so it is never killed.
             async with asyncio.timeout(STEP_TIMEOUT):
-                reason = _printable(await guard.stderr.read())
+                reason = _printable(await guard.errors())
                 status = await guard.wait()
         except TimeoutError:
             self._guard = None

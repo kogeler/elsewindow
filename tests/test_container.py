@@ -19,68 +19,25 @@ from ssh_wrapper.errors import SSHError
 from elsewindow import cli, provision
 from elsewindow.config import XpraConfig
 from elsewindow.container import (
+    ACCOUNT_TAKEN,
+    CREATE_ACCOUNT,
+    DOCKER,
     ENTERED,
-    GREETING,
     LXC,
-    NO_ACCOUNT,
     PODMAN,
-    ROOT_ACCOUNT,
     ContainerMaster,
     ContainerSpec,
     parse_greeting,
     validate_container,
 )
 from elsewindow.session import XpraSession
+from tests.container_fixtures import RUNTIMES, Runtimes, install_runtimes
 from tests.session_fixtures import install_programs, session_config
-
-IDENTITY = "a1" * 32
-# Runs the wanted shell here, after writing down how it was called. The keeper
-# needs a root account, so its answer is prepared.
-RUNTIME = f"""#!/bin/sh
-# Like a snap, one program behind links, which finds its task by its name.
-case ${{0##*/}} in podman|lxc) ;; *) echo "called as $0" >&2; exit 99;; esac
-printf '%s\\n' "$@" >> "$FAKE_LOG"
-if test "$1" = container; then
-    test "$5" != absent || {{ echo "no such container" >&2; exit 125; }}
-    echo "{IDENTITY} $FAKE_USER"; exit 0
-fi
-for last; do :; done
-case $last in
-*{GREETING}*)
-    test ! -e "$FAKE_HOME/stopped" || {{ echo "not running" >&2; exit 125; }}
-    for refusal in no-account:{NO_ACCOUNT} root:{ROOT_ACCOUNT}; do
-        test ! -e "$FAKE_HOME/${{refusal%%:*}}" || {{
-            cat "$FAKE_HOME/${{refusal%%:*}}" >&2; exit "${{refusal#*:}}"; }}
-    done
-    test ! -e "$FAKE_HOME/silent" || exec sleep 60
-    # Podman's channels use the extra descriptors.
-    if test "${{0##*/}}" = podman; then exec <&3 >&4 3<&- 4>&-; fi
-    echo "$FAKE_GREETING"; exec cat >/dev/null;;
-esac
-while test "$1" != /bin/sh; do shift; done
-exec "$@"
-"""
 
 
 @pytest.fixture
-def calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], list[str]]:
-    programs = tmp_path / "programs"
-    programs.mkdir()
-    (tmp_path / "snap").write_text(RUNTIME, encoding="utf-8")
-    (tmp_path / "snap").chmod(0o755)
-    for name in (PODMAN, LXC):
-        (programs / name).symlink_to(tmp_path / "snap")
-    log = tmp_path / "calls"
-    log.touch()
-    monkeypatch.setenv("PATH", f"{programs}:{os.environ['PATH']}")
-    monkeypatch.setenv("FAKE_LOG", str(log))
-    monkeypatch.setenv("FAKE_HOME", str(tmp_path))
-    monkeypatch.setenv("FAKE_USER", "1000:1000")
-    monkeypatch.setenv(
-        "FAKE_GREETING",
-        f"{GREETING} yes debian-13 app:x:1000:1001:An App:{tmp_path}:/bin/bash",
-    )
-    return lambda: log.read_text(encoding="utf-8").splitlines()
+def runtimes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Runtimes:
+    return install_runtimes(tmp_path, monkeypatch)
 
 
 def opened(
@@ -121,7 +78,7 @@ async def exchange(argv: list[str], data: bytes) -> tuple[int | None, bytes, byt
     return process.returncode, stdout, stderr
 
 
-@pytest.mark.parametrize("runtime", [PODMAN, LXC])
+@pytest.mark.parametrize("runtime", RUNTIMES)
 @pytest.mark.parametrize(
     "value", ["", "-t", "--user=0", "remote:box", "a/b", "a b", "a\n", "x" * 300]
 )
@@ -132,16 +89,16 @@ def test_only_plain_names_are_containers(runtime: str, value: str) -> None:
 
 def test_a_container_specification_is_validated() -> None:
     assert ContainerSpec(PODMAN, "my_box.1", "app").name == "my_box.1"
-    for arguments in ((LXC, "my_box"), ("docker", "box")):
+    for arguments in ((LXC, "my_box"), (DOCKER, "b"), ("incus", "box"), (LXC, None)):
         with pytest.raises(ValueError):
             ContainerSpec(*arguments)
     with pytest.raises(SSHError):
         ContainerSpec(LXC, "box", "-l root")
 
 
-@pytest.mark.parametrize("runtime", [PODMAN, LXC])
+@pytest.mark.parametrize("runtime", RUNTIMES)
 def test_a_channel_carries_every_byte_and_the_status(
-    runtime: str, calls: Callable[[], list[str]]
+    runtime: str, runtimes: Runtimes
 ) -> None:
     data = bytes(range(256)) * 4096
 
@@ -159,30 +116,34 @@ def test_a_channel_carries_every_byte_and_the_status(
         assert (status, stdout) == (0, b"\x00\xffx  y\n")
 
     opened(runtime, check)
-    assert calls()
+    assert runtimes.calls()
 
 
-def test_podman_is_entered_by_its_id_and_as_the_account(
-    calls: Callable[[], list[str]], tmp_path: Path
+@pytest.mark.parametrize("runtime", [PODMAN, DOCKER])
+def test_a_container_is_entered_by_its_id_and_as_the_account(
+    runtime: str, runtimes: Runtimes, tmp_path: Path
 ) -> None:
+    identity = (runtimes.get(runtime, "box") or {})["id"]
+
     async def check(master: ContainerMaster) -> None:
         argv = master.command_argv("true")
-        assert "box" not in argv and IDENTITY in argv
+        assert "box" not in argv and identity in argv
         assert argv[argv.index("--user") + 1] == "app"
         assert argv[argv.index("--workdir") + 1] == str(tmp_path)
         assert "XDG_RUNTIME_DIR=/run/elsewindow/1000" in argv
-        assert "--preserve-fds=2" in argv
+        assert ("--preserve-fds=2" in argv) == (runtime == PODMAN)
+        assert ("--interactive" in argv) == (runtime == DOCKER)
         master.use_login_runtime()
         assert "XDG_RUNTIME_DIR=/run/user/1000" in master.command_argv("true")
         terminal = master.root_terminal_argv("true")
         assert "--tty" in terminal
         assert terminal[terminal.index("--user") + 1] == "0"
 
-    opened(PODMAN, check)
-    assert "container" in calls()
+    opened(runtime, check)
+    assert "container" in runtimes.calls()
 
 
-def test_lxd_gives_the_account_its_groups(calls: Callable[[], list[str]]) -> None:
+def test_lxd_gives_the_account_its_groups(runtimes: Runtimes) -> None:
     async def check(master: ContainerMaster) -> None:
         argv = master.command_argv("true")
         assert argv.index("box") < argv.index("--") < argv.index("--init-groups")
@@ -193,30 +154,31 @@ def test_lxd_gives_the_account_its_groups(calls: Callable[[], list[str]]) -> Non
         assert "--mode=interactive" in master.root_terminal_argv("true")
 
     opened(LXC, check)
-    assert calls()
+    assert runtimes.calls()
 
 
+@pytest.mark.parametrize("runtime", [PODMAN, DOCKER])
 @pytest.mark.parametrize(
-    ("configured", "expected"), [("1000:1000", "1000"), ("", "root")]
+    ("configured", "expected"),
+    [("1000:1000", "1000"), ("me", "me"), ("", "app"), ("root", "app"), ("0:0", "app")],
 )
-def test_podman_uses_the_account_of_the_image(
-    configured: str,
-    expected: str,
-    calls: Callable[[], list[str]],
-    monkeypatch: pytest.MonkeyPatch,
+def test_the_account_of_the_container_applies_unless_it_is_root(
+    runtime: str, configured: str, expected: str, runtimes: Runtimes
 ) -> None:
-    monkeypatch.setenv("FAKE_USER", configured)
-    opened(PODMAN, nothing, user=None)
-    assert f"set -- {expected}" in calls()
+    runtimes.put(runtime, "box", user=configured)
+    opened(runtime, nothing, user=None)
+    assert f"set -- {expected}" in runtimes.calls()
 
 
 @pytest.mark.parametrize(
     ("runtime", "name", "marker", "code", "text"),
     [
-        (PODMAN, "absent", None, "container_unavailable", "no such container"),
-        (PODMAN, "box", "stopped", "container_unavailable", "not running"),
-        (LXC, "box", "stopped", "container_unavailable", "not running"),
-        (LXC, "box", "no-account", "container_account_missing", "no account app"),
+        (PODMAN, "absent", None, "container_unavailable", "--image IMAGE creates it"),
+        (DOCKER, "absent", None, "container_unavailable", "--image IMAGE creates it"),
+        (LXC, "absent", None, "container_unavailable", "--image IMAGE creates it"),
+        (PODMAN, "box", "broken", "container_unavailable", "not running"),
+        (DOCKER, "box", "denied", "container_unavailable", "--groups docker"),
+        (LXC, "box", "denied", "container_unavailable", "--groups lxd"),
         (LXC, "box", "root", "container_account_required", "--user"),
         (LXC, "box", "silent", "container_failed", "in time"),
     ],
@@ -227,49 +189,161 @@ def test_a_container_that_cannot_be_entered_is_reported(
     marker: str | None,
     code: str,
     text: str,
-    calls: Callable[[], list[str]],
-    tmp_path: Path,
+    runtimes: Runtimes,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("elsewindow.container.CLOSE_TIMEOUT", 0.1)
     if marker is not None:
-        (tmp_path / marker).touch()
+        runtimes.mark(marker)
     with pytest.raises(SSHError) as caught:
         opened(runtime, nothing, name=name, timeout=1.0)
     assert caught.value.code == code
     assert text in caught.value.message
-    assert calls()
+
+
+@pytest.mark.parametrize("runtime", RUNTIMES)
+@pytest.mark.parametrize("answer", [True, False, None])
+@pytest.mark.parametrize(
+    ("named", "configured", "created", "command"),
+    [
+        ("me", "1000", "me", "useradd --create-home --shell /bin/bash me"),
+        (None, "", "app", "useradd --create-home --shell /bin/bash app"),
+        (None, "1007", "app", "--uid 1007 app"),
+    ],
+)
+def test_a_missing_account_is_created_only_with_consent(
+    runtime: str,
+    answer: bool | None,
+    named: str | None,
+    configured: str,
+    created: str,
+    command: str,
+    runtimes: Runtimes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prompts: list[str] = []
+
+    async def confirm(prompt: str) -> bool | None:
+        prompts.append(prompt)
+        return answer
+
+    monkeypatch.setattr("elsewindow.container.confirm", confirm)
+    if runtime == LXC and configured == "1007":
+        command = "--shell /bin/bash app"  # it configures no account
+    runtimes.put(runtime, "box", user=configured)
+    runtimes.mark("no-account")
+    if answer:
+        opened(runtime, nothing, user=named)
+        assert f"set -- {created}" in runtimes.calls()
+    else:
+        with pytest.raises(SSHError) as caught:
+            opened(runtime, nothing, user=named)
+        assert caught.value.code == "container_account_missing"
+        assert command in caught.value.message and "box" in caught.value.message
+        assert not any("groupadd" in line for line in runtimes.calls())
+    assert len(prompts) == 1 and f"account {created} " in prompts[0]
+
+
+def test_only_docker_wishes_for_the_numbers_of_this_user(
+    runtimes: Runtimes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def confirm(_prompt: str) -> bool:
+        return True
+
+    monkeypatch.setattr("elsewindow.container.confirm", confirm)
+    for runtime in RUNTIMES:
+        runtimes.mark("no-account")
+        opened(runtime, nothing)
+    found = [line for line in runtimes.calls() if line.startswith("set -- app ")]
+    own = f"set -- app '' {os.getuid()} {os.getgid()}"
+    assert found == ["set -- app '' '' ''", own, "set -- app '' '' ''"]
 
 
 @pytest.mark.parametrize(
-    ("runtime", "marker", "accounts", "texts"),
+    ("arguments", "existing", "expected"),
     [
-        (LXC, "root", ("me", "ubuntu"), ("(me, ubuntu)", "useradd --create-home app")),
-        (LXC, "root", (), ("lxc exec box -- useradd --create-home app",)),
-        (
-            PODMAN,
-            "no-account",
-            (),
-            ("podman exec --user 0 box useradd --create-home app",),
-        ),
+        (("app", "", "", ""), (), ["--user-group -- app"]),
+        (("app", "7", "", ""), (), ["--user-group --uid 7 -- app"]),
+        (("app", "", "5", "6"), (), ["--gid 6 app", "--uid 5 --gid 6 -- app"]),
+        (("app", "5", "5", "6"), (), ["--gid 6 app", "--uid 5 --gid 6 -- app"]),
+        (("app", "7", "5", "6"), (), ["--user-group --uid 7 -- app"]),
+        (("app", "", "5", "6"), ("5",), ["--user-group -- app"]),
+        (("app", "", "5", "6"), ("6",), ["--user-group -- app"]),
+        (("app", "", "", ""), ("app",), None),
     ],
 )
-def test_a_refused_account_comes_with_the_next_step(
-    runtime: str,
-    marker: str,
-    accounts: tuple[str, ...],
-    texts: tuple[str, ...],
-    calls: Callable[[], list[str]],
+def test_the_account_gets_its_numbers_only_if_they_are_free(
+    arguments: tuple[str, ...],
+    existing: tuple[str, ...],
+    expected: list[str] | None,
     tmp_path: Path,
 ) -> None:
-    (tmp_path / marker).write_text(
-        "".join(f"{GREETING}-account {name}\n" for name in accounts)
+    script = "#!/bin/sh\n"
+    (tmp_path / "getent").write_text(
+        script + f'case " {" ".join(existing)} " in *" $2 "*) ;; *) exit 2;; esac\n'
     )
-    with pytest.raises(SSHError) as caught:
-        opened(runtime, nothing)
-    for text in texts:
-        assert text in caught.value.message
-    assert calls()
+    for name in ("useradd", "groupadd"):
+        (tmp_path / name).write_text(script + 'echo "$*"\n')
+    for name in ("getent", "useradd", "groupadd"):
+        (tmp_path / name).chmod(0o755)
+    done = subprocess.run(
+        ("/bin/sh", "-c", CREATE_ACCOUNT, "sh", *arguments),
+        env={"PATH": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if expected is None:
+        assert done.returncode == ACCOUNT_TAKEN and not done.stdout
+        return
+    assert done.returncode == 0, done.stderr
+    lines = done.stdout.splitlines()
+    assert len(lines) == len(expected)
+    assert all(line.endswith(end) for line, end in zip(lines, expected, strict=True))
+
+
+@pytest.mark.parametrize(
+    ("variable", "value", "text"),
+    [
+        ("FAKE_VERSION", "podman version 5.7.0", "--podman"),
+        ("DOCKER_HOST", "tcp://192.0.2.1:2375", "DOCKER_HOST"),
+        ("DOCKER_HOST", "ssh://me@box", "DOCKER_HOST"),
+    ],
+)
+def test_only_the_local_docker_is_used(
+    variable: str,
+    value: str,
+    text: str,
+    runtimes: Runtimes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(variable, value)
+    with pytest.raises(SSHError, match=text):
+        opened(DOCKER, nothing)
+    assert "exec" not in runtimes.calls()
+
+
+def test_a_missing_application_is_named_before_any_change(
+    runtimes: Runtimes, tmp_path: Path
+) -> None:
+    tool = tmp_path / "bin/tool"
+    tool.parent.mkdir()
+    tool.write_text("#!/bin/sh\n")
+    tool.chmod(0o755)
+
+    async def check(master: ContainerMaster) -> None:
+        await master.require_application("sh", {})
+        await master.require_application(str(tool), {})
+        # The application's own PATH decides, as later for its start.
+        await master.require_application("tool", {"PATH": f"{tool.parent}:/bin"})
+        for absent in ("no-such-tool", "/no/such", "-v"):
+            with pytest.raises(SSHError, match="install the application") as caught:
+                await master.require_application(absent, {})
+            assert caught.value.code == "application_missing"
+
+    for runtime in RUNTIMES:
+        opened(runtime, check)
+    assert runtimes.calls()
 
 
 def test_a_missing_permission_for_lxd_names_its_group() -> None:
@@ -287,20 +361,13 @@ def test_a_failure_inside_is_not_a_failure_to_enter() -> None:
     assert "--groups lxd" not in failure.message and ENTERED not in failure.message
 
 
-def test_an_image_user_without_an_entry_gets_a_usable_command() -> None:
-    master = ContainerMaster(ContainerSpec(PODMAN, "box"), connect_timeout=1)
-    advice = master._advice("1001")
-    assert "--user app" in advice
-    assert "useradd --create-home --uid 1001 app" in advice
-
-
 def test_a_missing_runtime_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PATH", "/nonexistent")
     with pytest.raises(SSHError, match="not found on PATH: lxc"):
         opened(LXC, nothing)
 
 
-def test_a_stopped_container_is_noticed(calls: Callable[[], list[str]]) -> None:
+def test_a_stopped_container_is_noticed(runtimes: Runtimes) -> None:
     async def check(master: ContainerMaster) -> None:
         assert master.process is not None
         master.process.kill()
@@ -309,7 +376,7 @@ def test_a_stopped_container_is_noticed(calls: Callable[[], list[str]]) -> None:
             await master.ensure_ready()
 
     opened(LXC, check)
-    assert calls()
+    assert runtimes.calls()
 
 
 @pytest.mark.parametrize(
@@ -347,7 +414,7 @@ def configure(*argv: str) -> XpraConfig:
     return XpraConfig.from_namespace(args)
 
 
-@pytest.mark.parametrize("runtime", [PODMAN, LXC])
+@pytest.mark.parametrize("runtime", RUNTIMES)
 def test_the_command_line_selects_a_container(
     runtime: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -365,6 +432,7 @@ def test_the_command_line_selects_a_container(
     [
         (("--podman=box", "--port=2222"), "cannot be combined"),
         (("--lxc=box", "--transport=quic"), "--transport=ssh"),
+        (("--docker=box", "--port=2222"), "cannot be combined"),
     ],
 )
 def test_a_container_takes_no_network_options(
@@ -395,13 +463,13 @@ def test_an_explicit_container_drops_the_exported_host() -> None:
     args, _explicit = cli.parse_arguments(
         cli.build_parser(),
         ["--lxc=box", "--", "xterm"],
-        {"ELSEWINDOW_HOST": "example", "ELSEWINDOW_USER": "deploy"},
+        {"ELSEWINDOW_SSH": "deploy@example", "ELSEWINDOW_USER": "other"},
     )
-    assert (args.lxc, args.host, args.user) == ("box", None, None)
+    assert (args.lxc, args.ssh, args.user) == ("box", None, None)
 
 
 def test_a_session_uses_the_container_in_the_place_of_ssh(
-    tmp_path: Path, calls: Callable[[], list[str]]
+    tmp_path: Path, runtimes: Runtimes
 ) -> None:
     session = XpraSession(
         dataclasses.replace(
@@ -425,7 +493,7 @@ def test_a_session_uses_the_container_in_the_place_of_ssh(
         asyncio.run(run())
     finally:
         session.journal.close()
-    assert any("enable-linger 1000" in line for line in calls())
+    assert any("enable-linger 1000" in line for line in runtimes.calls())
 
 
 @pytest.mark.parametrize(

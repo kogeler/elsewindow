@@ -128,7 +128,7 @@ def test_the_flag_and_its_alias(
 ) -> None:
     install_programs(tmp_path, monkeypatch)
     environment = {} if alias is None else {"ELSEWINDOW_AUDIO": alias}
-    config = configure("--ssh-alias=box", *argv, environment=environment)
+    config = configure("--ssh=box", *argv, environment=environment)
     assert config.audio is expected
 
 
@@ -137,11 +137,11 @@ def test_an_own_pulse_setting_conflicts_only_with_audio(
     name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     install_programs(tmp_path, monkeypatch)
-    argv = ("--ssh-alias=box", f"--env={name}=x")
+    argv = ("--ssh=box", f"--env={name}=x")
     assert dict(configure(*argv).application_environment) == {name: "x"}
     with pytest.raises(SSHError, match=name):
         configure(*argv, "--audio")
-    latency = configure("--ssh-alias=box", "--audio", "--env=PULSE_LATENCY_MSEC=200")
+    latency = configure("--ssh=box", "--audio", "--env=PULSE_LATENCY_MSEC=200")
     assert dict(latency.application_environment) == {"PULSE_LATENCY_MSEC": "200"}
 
 

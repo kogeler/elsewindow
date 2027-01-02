@@ -14,9 +14,11 @@ upgrade, Xpra's audio, webcam, printing, file transfer, URL opening,
 and automatic reconnection are disabled.
 
 For a [local container](cli.md#local-containers) the authority is your existing access to
-Podman or LXD instead of SSH, and Elsewindow adds none. All data stays in pipes, for
-LXD in its local socket, and the pixels in [shared memory](cli.md#shared-memory). Elsewindow enters
-the container as its root for four purposes only: to prepare the account's runtime directory, to
+Podman, Docker or LXD instead of SSH, and Elsewindow adds none. The groups of Docker and LXD are
+equivalent to root on this machine. All data stays in pipes, for
+Docker and LXD in their local sockets, and the pixels in [shared memory](cli.md#shared-memory). Elsewindow enters
+the container as its root for these purposes only: to wait for its system after a start, to prepare the
+account's runtime directory, to create an account after your consent, to
 install packages after your consent, to enable linger after your consent, and to open the shared
 memory in LXD. The application runs as an ordinary
 account, never as root. The container cannot start anything on this machine, but its
@@ -27,9 +29,14 @@ The shared memory is one new file for each connection. It has no name once both 
 nobody can find it through a directory. Processes of the same account and the root of either side can
 reach it, as they can reach the windows' pixels anyway. It carries only pixels from the container to
 this machine. The container can write anything into it, so the worst outcome is a wrong picture in its
-own windows: Xpra checks every position it reads. The area of Podman cannot be shortened. LXD needs an
+own windows: Xpra checks every position it reads. The area of Podman and Docker cannot be shortened. LXD needs an
 ordinary file, which a hostile container could shorten; that ends its own client and nothing else.
-No directory of this machine is ever attached to a container.
+Elsewindow itself never attaches a directory of this machine to a container.
+
+Elsewindow starts a container only if you name a stopped one or an image, and stops only what it
+started. It removes only containers that carry the mark of their own session. An option of
+[`--container-option`](cli.md#container-options) is your own decision and can take the isolation away, as in the
+command of the runtime itself. Its value appears in no message or journal record of Elsewindow.
 
 Application notifications and clipboard synchronization are the reviewed
 auxiliary data channels. Notifications are forwarded by default and can expose

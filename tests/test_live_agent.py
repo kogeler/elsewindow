@@ -49,7 +49,7 @@ def test_probe_opens_one_window_per_output_only_when_zed_would() -> None:
 def test_operator_command_is_parsed_by_the_production_parser() -> None:
     arguments = build_parser().parse_args(
         [
-            "--ssh-alias",
+            "--ssh",
             "target",
             *AGENT_OPERATOR_OPTIONS,
             "--",

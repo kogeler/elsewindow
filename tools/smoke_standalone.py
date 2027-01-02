@@ -87,8 +87,7 @@ def smoke(artifact: Path, *, root: Path) -> None:
             expected=0,
         )
         for option in (
-            "--ssh-alias",
-            "--host",
+            "--ssh",
             "--encoding-profile",
             "--network-profile",
             "--persistent",
