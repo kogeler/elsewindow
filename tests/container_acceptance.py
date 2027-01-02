@@ -23,7 +23,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -423,15 +422,10 @@ class Acceptance:
         seen = self.screen.colours()
         return FINAL in seen and not {COLOUR, OTHER} & set(seen)
 
-    def large_window(
-        self, log: Path, *, stall: bool, shared: bool, debug: bool = False
-    ) -> bool:
+    def large_window(self, log: Path, *, stall: bool, shared: bool) -> bool:
         """Show quick changes of a 4K window; return whether the last one arrived."""
         self.box.root(f"rm -f {RAN}")
-        options = (
-            *(() if shared else ("--no-shared-memory",)),
-            *(("--log-level=debug",) if debug else ()),
-        )
+        options = () if shared else ("--no-shared-memory",)
         process = self.background(log, "python3", "-c", LARGE, options=options)
         clients: list[int] = []
         try:
@@ -443,8 +437,6 @@ class Acceptance:
             )
             clients = self.xpra_client(process)
             require(bool(clients), "the attached Xpra was not found")
-            # Lost updates, second by second.
-            full = []
             started = time.monotonic()
             stopped = False
             while not (drawn := self.box.root(f"cat {RAN}", check=False)):
@@ -456,37 +448,24 @@ class Acceptance:
                     for client in clients:
                         os.kill(client, signal.SIGSTOP)
                 time.sleep(1)
-                full.append(read(log).count("mmap area is full"))
             if stall:
                 require(stopped, "the updates ended too early")
                 time.sleep(1)
                 for client in clients:
                     os.kill(client, signal.SIGCONT)
             started = time.monotonic()
-            resumed = log.stat().st_size
             try:
                 wait(self.last_picture, "incomplete", 40)
                 complete = True
             except LiveFailure:
                 complete = False
             elapsed = time.monotonic() - started
-            full.append(read(log).count("mmap area is full"))
             require((SHARED in read(log)) is shared, "the wrong way of the pixels")
-            warnings = Counter(
-                re.sub(r"[0-9]+", "N", line.partition("] ")[2])
-                for line in read(log).splitlines()
-                if "elsewindow-xpra-" in line and re.search("Warning|Error", line)
-            )
-            if debug and not complete:
-                with log.open("rb") as stream:
-                    stream.seek(resumed)
-                    evidence(stream.read().decode(errors="replace"))
             self.say(
                 f"4K window, {'shared memory' if shared else 'pipes'}, "
-                f"{'stalled' if stall else 'running'} client: {drawn} pictures, lost "
-                f"updates by second {full}, last picture "
+                f"{'stalled' if stall else 'running'} client: {drawn} pictures, last picture "
                 f"{'complete' if complete else 'INCOMPLETE'} after {elapsed:.1f} s: "
-                f"{self.screen.colours()}; {warnings.most_common(12)}"
+                f"{self.screen.colours()}"
             )
         except LiveFailure as error:
             raise LiveFailure(f"{error}:\n{tail(log)}") from error
@@ -506,11 +485,6 @@ class Acceptance:
                 continue
             problems.append(
                 f"the last picture is incomplete (shared={shared}, stalled={stall})"
-            )
-            # Again with every message of Xpra, until one run shows the reason.
-            any(
-                not self.large_window(log, stall=stall, shared=shared, debug=True)
-                for _attempt in range(3)
             )
 
         self.say("a session works without shared memory")
@@ -637,13 +611,21 @@ class Acceptance:
         self.say("a prepared image shows its window without a question and disappears")
         box.publish()
         name = f"{box.name}-new"
-        process = self.window(log, f"--image={box.image_name()}", "--rm", name=name)
+        bounded = (
+            ("--container-option=--userns=auto:size=4096",)
+            if box.runtime == PODMAN
+            else ()
+        )
+        process = self.window(
+            log, f"--image={box.image_name()}", "--rm", *bounded, name=name
+        )
         try:
             require(SHARED in read(log), f"no shared memory:\n{tail(log)}")
             require(box.status(name) == "running", "the new container does not run")
             process.terminate()
             process.wait(STEP_TIMEOUT)
             require(not box.status(name), f"the container stayed:\n{tail(log)}")
+            require("removed the " in read(log), f"no end:\n{tail(log)}")
         finally:
             kill(process)
 
@@ -747,21 +729,6 @@ def kill(process: subprocess.Popen[bytes]) -> None:
 
 def read(log: Path) -> str:
     return log.read_text(encoding="utf-8", errors="replace")
-
-
-def evidence(text: str) -> None:
-    """Print what both Xpra said about updates, from the start and the end."""
-    lines = [
-        re.sub(r"\[session=[0-9a-f]+\] ", "", line)[:300]
-        for line in text.splitlines()
-        if re.search(
-            "elsewindow-xpra-.*(delayed|backlog| ack|mmap|damage|draw|paint|"
-            "Warning|Error|cancel|suspend)",
-            line,
-        )
-    ]
-    shown = lines if len(lines) <= 400 else [*lines[:250], "...", *lines[-150:]]
-    print("container: evidence:\n" + "\n".join(shown), file=sys.stderr, flush=True)
 
 
 def tail(log: Path) -> str:

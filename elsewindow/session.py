@@ -54,7 +54,7 @@ from .log_transport import LogTransportError, RemoteLogChannel
 from .persistent import ERRORS as PERSISTENT_ERRORS
 from .persistent import PersistentSession
 from .provision import LocalHost, MuxHost, Provisioner, provide_python, terminal
-from .shared_memory import SharedMemoryError, SharedPixels
+from .shared_memory import SharedMemoryError, SharedPixels, release_reason
 
 LOCAL_PROCESS_STOP_TIMEOUT = 5.0
 # A stopping container ends all its processes, but not in a fixed order.
@@ -554,6 +554,7 @@ class XpraSession:
                 connect_timeout=config.connect_timeout,
                 persistent=config.persistent,
                 say=self._say,
+                warn=lambda message: self.journal.emit(PRIORITIES["warning"], message),
             )
             # It has every member that a session and its channels use.
             self.master = cast(OpenSSHMaster, self.container)
@@ -600,6 +601,7 @@ class XpraSession:
         self._audio_channel: asyncio.subprocess.Process | None = None
         self._audio_service: asyncio.Task[None] | None = None
         self._pixels: SharedPixels | None = None
+        self._xpra_versions: tuple[str, ...] = ()
 
     @property
     def quic(self) -> bool:
@@ -834,7 +836,7 @@ class XpraSession:
 
     async def _provide_xpra(self) -> None:
         """Make both hosts run one release of the standalone Xpra."""
-        await Provisioner(
+        provisioner = Provisioner(
             LocalHost(self.config.client_xpra_directory),
             MuxHost(
                 self.config.server_xpra_directory,
@@ -848,7 +850,9 @@ class XpraSession:
             running_sessions=self._replaced_sessions,
             stop_sessions=self._stop_replaced_sessions,
             audio=self.config.audio,
-        ).run()
+        )
+        await provisioner.run()
+        self._xpra_versions = provisioner.versions
 
     async def _check_local_capabilities(self) -> None:
         # Both start the whole Xpra, so they run at the same time.
@@ -1046,6 +1050,8 @@ class XpraSession:
         assert self.container is not None
         self._pixels = SharedPixels(self.container, link, private_runtime())
         try:
+            if (reason := release_reason(self._xpra_versions)) is not None:
+                raise SharedMemoryError(reason)
             await self._pixels.open()
         except SharedMemoryError as error:
             self.journal.emit(

@@ -30,11 +30,14 @@ nobody can find it through a directory. Processes of the same account and the ro
 reach it, as they can reach the windows' pixels anyway. It carries only pixels from the container to
 this machine. The container can write anything into it, so the worst outcome is a wrong picture in its
 own windows: Xpra checks every position it reads. The area of Podman and Docker cannot be shortened. LXD needs an
-ordinary file, which a hostile container could shorten; that ends its own client and nothing else.
+ordinary file, which a hostile container could shorten or enlarge while its session lasts. The former ends its own
+client. The latter can fill your runtime directory; use `--no-shared-memory` for a container that you do not
+trust that far.
 Elsewindow itself never attaches a directory of this machine to a container.
 
 Elsewindow starts a container only if you name a stopped one or an image, and stops only what it
-started. It removes only containers that carry the mark of their own session. An option of
+started. It removes only containers that carry the mark of their own session, and stopped temporary ones that an
+earlier session of your account marked and a crash of the machine left behind. An option of
 [`--container-option`](cli.md#container-options) is your own decision and can take the isolation away, as in the
 command of the runtime itself. Its value appears in no message or journal record of Elsewindow.
 

@@ -19,11 +19,13 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import select
 import signal
 import struct
 import subprocess
 import sys
+import syslog
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -43,6 +45,11 @@ POLL = 0.1
 GATE_TIMEOUT = 150.0
 QUERY_TIMEOUT = 60.0
 STOP_TIMEOUT = 180.0
+# A runtime that does not answer, for example because its service restarts.
+ANSWER_TIMEOUT = 30.0
+ABSENT = re.compile("no such|not found", re.IGNORECASE)
+# Docker removes a temporary container only after it has reported the stop.
+REMOVING = "removing"
 LXC_STOP_SECONDS = 60
 # A server can finish a creation although its client was interrupted.
 LATE_CREATION = 3.0
@@ -58,6 +65,10 @@ class Refused(Exception):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+class Unknown(Exception):
+    """The runtime did not say whether the container exists, or how it is."""
 
 
 class Ended(Exception):
@@ -144,7 +155,7 @@ def difference(runtime: str, state: State, wanted: Mapping[str, str]) -> str | N
     """
     if state.name != wanted["name"]:
         return "its name"
-    for name in ("session", "owner", "temporary", "check"):
+    for name in ("name", "session", "owner", "temporary", "check"):
         if state.marks.get(name) != wanted[name]:
             return "Elsewindow's marks; does each option have its value after '='?"
     if state.temporary != (wanted["temporary"] == "yes"):
@@ -165,10 +176,10 @@ def difference(runtime: str, state: State, wanted: Mapping[str, str]) -> str | N
         if (host.get("RestartPolicy") or {}).get("Name") not in {None, "", "no"}:
             return "its automatic restart"
     for kind, place in _mounts(runtime, raw):
+        if place == "/var/run" or place.startswith("/var/run/"):
+            place = place.removeprefix("/var")  # a link to /run
         if _inside(place, PRIVATE_PLACE) or (
-            _inside("/run", os.path.normpath(place))
-            and place != "/"
-            and kind != "tmpfs"
+            _inside("/run", os.path.normpath(place)) and kind != "tmpfs"
         ):
             return f"a mount at {place}, where Elsewindow keeps private files"
     return None
@@ -214,7 +225,7 @@ class Guard:
     def __init__(
         self,
         request: Mapping[str, Any],
-        reply: Callable[[Mapping[str, Any]], None],
+        reply: Callable[[Mapping[str, Any]], object],
         source: int = 0,
     ) -> None:
         self.runtime: str = request["runtime"]
@@ -229,7 +240,7 @@ class Guard:
         self.source = source
         self.ended = False
         self.keep = False
-        self.created = False
+        self.waited = False
         # Whether a creation can still come true after its command ended.
         self.uncertain = False
         self.owned: State | None = None
@@ -267,7 +278,10 @@ class Guard:
         return _text(done.stderr) or "it failed" if done.returncode else None
 
     def _look(self, name: str) -> tuple[State | None, str]:
-        """Return the container of this name or identity, or why there is none."""
+        """Return the container of this name or identity, or why there is none.
+
+        ``Unknown`` is raised for any other failure: it says nothing about the container.
+        """
         done = self._query(
             *(
                 ("query", f"/1.0/instances/{name}")
@@ -276,13 +290,16 @@ class Guard:
             )
         )
         if done.returncode:
-            return None, _text(done.stderr)
+            reason = _text(done.stderr)
+            if ABSENT.search(reason):
+                return None, reason
+            raise Unknown(reason or "no answer")
         try:
             found = json.loads(done.stdout)
             entry = found if self.runtime == LXC else found[0]
             return parse_state(self.runtime, entry), ""
         except (ValueError, KeyError, IndexError, TypeError, AttributeError):
-            return None, "an unknown description of the container"
+            raise Unknown("an unknown description of the container") from None
 
     def _target(self, state: State) -> str:
         return state.name if self.runtime == LXC else state.identity
@@ -291,6 +308,22 @@ class Guard:
         """Look at the same container once more, never at a later one of its name."""
         found, _reason = self._look(self._target(state))
         return found if found and found.identity == state.identity else None
+
+    def _finally(self, state: State) -> State | None:
+        """Look again at the end of the session, when nobody else would do it later."""
+        deadline = time.monotonic() + ANSWER_TIMEOUT
+        while True:
+            try:
+                current = self._again(state)
+            except Unknown:
+                if time.monotonic() > deadline:
+                    raise
+            else:
+                if current is None or current.status != REMOVING:
+                    return current
+                if time.monotonic() > deadline:
+                    return current
+            time.sleep(0.5)
 
     def _mine(self, state: State) -> bool:
         return bool(self.marks) and state.marks.get("session") == self.marks["session"]
@@ -356,6 +389,12 @@ class Guard:
         if state is None:
             raise Refused("absent", reason)
         if self.locks is None:
+            if self.persistent:
+                raise Refused(
+                    "container_persistence_refused",
+                    "without a private XDG_RUNTIME_DIR nobody can tell whether another "
+                    "Elsewindow session will stop it",
+                )
             if state.status != RUNNING:
                 raise Refused(
                     "container_unavailable",
@@ -379,13 +418,14 @@ class Guard:
                 raise Refused("absent", "it was removed just now")
             identity = current.identity
             if current.status == RUNNING:
-                if self.persistent and not self._free("own", identity):
+                foreign = self._free("own", identity)
+                if self.persistent and not foreign:
                     raise Refused(
                         "container_persistence_refused",
                         "it runs only for another Elsewindow session, which stops it",
                     )
                 self._take("use", identity, shared=True)
-                return self._answer(current)
+                return self._answer(current, borrowed=not foreign)
             if current.status not in STOPPED_STATES:
                 raise Refused("container_unavailable", f"its state is {current.status}")
             if self.persistent:
@@ -441,7 +481,6 @@ class Guard:
         state, reason = self._look(self.name)
         if state is None or not self._mine(state):
             raise Refused("container_create_failed", reason or "its marks are missing")
-        self.created = True
         if (wrong := difference(self.runtime, state, self.marks)) is not None:
             raise Refused("container_create_failed", f"an option changed {wrong}")
         with self._gate(state):
@@ -469,8 +508,9 @@ class Guard:
                         raise Ended
             finally:
                 if process.poll() is None:
+                    # LXD's client tells its server to give up only for this signal.
                     with contextlib.suppress(ProcessLookupError):
-                        os.killpg(process.pid, signal.SIGTERM)
+                        os.killpg(process.pid, signal.SIGINT)
                     try:
                         process.wait(timeout=20)
                     except subprocess.TimeoutExpired:
@@ -502,7 +542,11 @@ class Guard:
 
     @staticmethod
     def _answer(
-        state: State, *, created: bool = False, started: bool = False
+        state: State,
+        *,
+        created: bool = False,
+        started: bool = False,
+        borrowed: bool = False,
     ) -> dict[str, Any]:
         return {
             "identity": state.identity,
@@ -510,6 +554,8 @@ class Guard:
             "user": state.user,
             "created": created,
             "started": started,
+            # Another session has started it, perhaps just now, and will stop it.
+            "borrowed": borrowed,
         }
 
     def _list(self) -> list[State]:
@@ -529,9 +575,10 @@ class Guard:
                 *("--filter", f"label={MARK}owner={owner}"),
             )
             for identity in done.stdout.decode(errors="replace").split():
-                state, _reason = self._look(identity)
-                if state is not None:
-                    found.append(state)
+                with contextlib.suppress(Unknown):
+                    state, _reason = self._look(identity)
+                    if state is not None:
+                        found.append(state)
         return [
             state
             for state in found
@@ -539,6 +586,7 @@ class Guard:
             if state.temporary
             and state.marks.get("temporary") == "yes"
             and state.marks.get("owner") == owner
+            and state.marks.get("name") == state.name
             and state.status in STOPPED_STATES
             and state.marks.get("session")
         ]
@@ -558,7 +606,7 @@ class Guard:
                 else ("rm", "--force", "--volumes", state.identity)
             )
         )
-        return reason if self._again(state) is not None else None
+        return reason if self._finally(state) is not None else None
 
     # The end of a session
 
@@ -580,7 +628,13 @@ class Guard:
         """Find a container that was created, but never started."""
         deadline = time.monotonic() + (LATE_CREATION if self.uncertain else 0.0)
         while self.marks:
-            state, _reason = self._look(self.name)
+            try:
+                state, _reason = self._look(self.name)
+            except Unknown:
+                if time.monotonic() >= deadline + ANSWER_TIMEOUT:
+                    raise
+                time.sleep(0.5)
+                continue
             if state is not None:
                 return state if self._mine(state) else None
             if time.monotonic() >= deadline:
@@ -589,19 +643,20 @@ class Guard:
         return None
 
     def _wait_for_others(self, state: State) -> None:
-        said = False
         while True:
             if self._take("gate", state.identity):
                 if self._take("use", state.identity):
                     return
                 self._drop("gate")
-                if not said:
+                if not self.waited:
                     self.reply({"waiting": True})
-                    said = True
+                    self.waited = True
+                # Somebody else has worked there, so there is something to keep.
+                self.keep = True
             time.sleep(POLL * 3)
 
     def _finish(self, state: State) -> dict[str, Any]:
-        current = self._again(state)
+        current = self._finally(state)
         if current is None:
             removed = self._mine(state)
             return {"end": "removed" if removed else "untouched"}
@@ -611,7 +666,7 @@ class Guard:
             if self.owned is not None and not self._same_start(state, current):
                 return {"end": "untouched"}
             reason = self._stop(current)
-            current = self._again(state)
+            current = self._finally(state)
             if current is not None and current.status not in STOPPED_STATES:
                 return {"end": "failed", "reason": reason or current.status}
             end = "stopped"
@@ -632,7 +687,11 @@ class Guard:
     def _stop(self, state: State) -> str | None:
         if self.runtime != LXC:
             # Without a time of ours the one of the container applies.
-            return self._act("stop", state.identity)
+            # The command waits longer than the container may take for its end.
+            patience = state.raw["Config"].get("StopTimeout") or 0
+            return self._act(
+                "stop", state.identity, timeout=max(STOP_TIMEOUT, patience + 60.0)
+            )
         reason = self._act("stop", f"--timeout={LXC_STOP_SECONDS}", state.name)
         if reason is None:
             return None
@@ -662,10 +721,12 @@ def main(arguments: Sequence[str]) -> int:
     for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT):
         signal.signal(number, ignore)
 
-    def reply(message: Mapping[str, Any]) -> None:
-        # Nobody reads it after Elsewindow was killed.
-        with contextlib.suppress(OSError):
+    def reply(message: Mapping[str, Any]) -> bool:
+        try:
             os.write(1, json.dumps(message).encode() + b"\n")
+        except OSError:
+            return False  # nobody reads it after Elsewindow was killed
+        return True
 
     if arguments or not (request := _first_line(0)):
         return 2
@@ -674,6 +735,8 @@ def main(arguments: Sequence[str]) -> int:
         reply(guard.enter())
     except Refused as error:
         reply({"error": error.code, "message": error.message})
+    except Unknown as error:
+        reply({"error": "unknown", "message": str(error)})
     except Ended:
         pass
     except Exception as error:  # noqa: BLE001 - the clean-up below must still run.
@@ -684,5 +747,18 @@ def main(arguments: Sequence[str]) -> int:
     os.chdir("/")
     while not guard.ended:
         guard.listen(3600)
-    reply(guard.leave())
+    try:
+        result = guard.leave()
+    except Exception as error:  # noqa: BLE001 - the operator has to know.
+        reason = str(error) if isinstance(error, Unknown) else type(error).__name__
+        result = {"end": "failed", "reason": reason}
+    heard = reply(result)
+    if result["end"] == "failed" and (guard.waited or not heard):
+        # Elsewindow has ended before, so only the journal is left.
+        syslog.openlog("elsewindow", 0, syslog.LOG_USER)
+        syslog.syslog(
+            syslog.LOG_WARNING,
+            f"cannot stop or remove the {guard.runtime} container {guard.name}: "
+            f"{result.get('reason', '')}",
+        )
     return 0

@@ -1221,6 +1221,7 @@ async def test_xpra_is_provided_with_the_session_policy(
             assert (local.directory, remote.directory) == ("/opt/local", "/opt/remote")
             assert options["upgrade"] == "latest"
             self.options = options
+            self.versions = ("8.0-r1-1", "8.0-r1-1")
 
         async def run(self) -> None:
             self.options["say"]("installing")

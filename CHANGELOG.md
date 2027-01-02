@@ -6,7 +6,7 @@ All notable changes to Elsewindow are documented here.
 
 ## Unreleased
 
-## [0.7.0] - 2027-01-01
+## [0.7.0] - 2027-01-02
 
 ### Added
 
@@ -15,7 +15,8 @@ All notable changes to Elsewindow are documented here.
   after Elsewindow was killed. If other Elsewindow sessions use it, it stops after the last one. A
   container that ran before keeps running.
 - Add `--image IMAGE`, which creates a new container and stops it at the end. The name is optional then. With
-  `--rm` the container is removed at the end. An existing container is never replaced or removed.
+  `--rm` the container is removed at the end, and so is any new one whose application never started. An existing
+  container is never replaced or removed.
 - Add `--container-option=OPTION`, which passes an option of `podman create`, `docker create` or `lxc init` to
   a new container, for example `--container-option=--gpus=all`. Options for what Elsewindow decides itself are refused.
 - Offer to create the account for the application if the container lacks it.
@@ -33,8 +34,8 @@ All notable changes to Elsewindow are documented here.
     container has opened it, before a window appears. The device is removed also if Elsewindow is
     killed meanwhile. After a power failure at that moment the next session removes it.
   - If shared memory is not available, the session warns and uses the encoding profile.
-  - Use the fork's Xpra `8.0-r44916-8` or newer, which `--xpra-upgrade` brings to both sides. With an
-    older one a large window can keep an old picture after the local Xpra has hung for a few seconds.
+  - Both sides need the fork's Xpra `8.0-r44916-8` or newer, which `--xpra-upgrade` brings. With an older one the
+    session warns and uses the encoding profile.
 
 ### Changed
 
@@ -43,6 +44,7 @@ All notable changes to Elsewindow are documented here.
   `ELSEWINDOW_SSH` replaces `ELSEWINDOW_SSH_ALIAS` and `ELSEWINDOW_HOST`. `--user` now belongs to containers alone.
 - **Remove `--probe-timeout`, `--poll-interval`, `--heartbeat-interval`, `--lease-timeout` and
   `--cleanup-grace`** with their environment variables. Their defaults are fixed now.
+- Refuse `--lxc` if the default server of the `lxc` command is not `local`.
 - Use the account `app` of a container if neither `--user` nor the container names an ordinary one. Before, that
   was an error with a list of accounts.
 - Exit the applications of persistent sessions in containers before this update. Their server has

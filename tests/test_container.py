@@ -24,6 +24,7 @@ from elsewindow.container import (
     DOCKER,
     ENTERED,
     LXC,
+    OUTSIDE_WITH_FILE,
     PODMAN,
     ContainerMaster,
     ContainerSpec,
@@ -323,6 +324,41 @@ def test_only_the_local_docker_is_used(
     assert "exec" not in runtimes.calls()
 
 
+def test_only_the_local_lxd_is_used(
+    runtimes: Runtimes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_REMOTE", "office")
+    with pytest.raises(SSHError, match="lxc remote switch local"):
+        opened(LXC, nothing)
+    assert "exec" not in runtimes.calls()
+
+
+def test_the_name_of_an_image_user_does_not_reach_the_terminal(
+    runtimes: Runtimes,
+) -> None:
+    runtimes.put(DOCKER, "box", user="app\x1b[2J\nAgree? [y/N]")
+    with pytest.raises(SSHError, match="invalid user") as caught:
+        opened(DOCKER, nothing, user=None)
+    assert "\x1b" not in caught.value.message
+    opened(DOCKER, nothing, user="me")
+
+
+def test_a_descriptor_can_have_any_number(tmp_path: Path) -> None:
+    path = tmp_path / "file"
+    path.write_text("content")
+    for number in (3, 4, 5, 9):
+        script = f'exec {number}<>"$0"; exec /bin/sh -c "$OUTSIDE" sh {number} "$@"'
+        # The output of the program is descriptor 4 there.
+        done = subprocess.run(
+            ("/bin/sh", "-c", script, str(path), "/bin/sh", "-c", "cat <&5 >&4"),
+            env={"OUTSIDE": OUTSIDE_WITH_FILE, "PATH": "/bin:/usr/bin"},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+        )
+        assert done.stdout == b"content", (number, done.stderr)
+
+
 def test_a_missing_application_is_named_before_any_change(
     runtimes: Runtimes, tmp_path: Path
 ) -> None:
@@ -336,7 +372,8 @@ def test_a_missing_application_is_named_before_any_change(
         await master.require_application(str(tool), {})
         # The application's own PATH decides, as later for its start.
         await master.require_application("tool", {"PATH": f"{tool.parent}:/bin"})
-        for absent in ("no-such-tool", "/no/such", "-v"):
+        # The last ones are words of the shell and a directory.
+        for absent in ("no-such-tool", "/no/such", "-v", "cd", "if", "/usr"):
             with pytest.raises(SSHError, match="install the application") as caught:
                 await master.require_application(absent, {})
             assert caught.value.code == "application_missing"

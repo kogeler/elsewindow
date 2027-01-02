@@ -169,6 +169,12 @@ class XpraConfig:
                     "a container has its own local data path; QUIC needs an SSH host, "
                     "so use --transport=ssh",
                 )
+            if args.image is not None and args.application[:1] != ["--"]:
+                # The optional name would otherwise take the application's place.
+                raise SSHError(
+                    "invalid_application",
+                    "with --image, put -- before the application",
+                )
             if args.image is not None and args.persistent:
                 raise SSHError(
                     "invalid_connection",

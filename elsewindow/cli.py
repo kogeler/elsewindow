@@ -110,6 +110,7 @@ BOOLEAN_ALIAS_VALUES = {
 }
 # What earlier releases called the SSH host.
 REPLACED = {"--ssh-alias": "--ssh NAME", "--host": "--ssh USER@HOST"}
+REPLACED_ALIASES = ("ELSEWINDOW_SSH_ALIAS", "ELSEWINDOW_HOST")
 _UNSET = object()
 ALIASES_EPILOG = (
     "Every option except --help, --version and --diagnose can come "
@@ -183,6 +184,8 @@ class _Parser(argparse.ArgumentParser):
             for word in words.split():
                 if (new := REPLACED.get(word.partition("=")[0])) is not None:
                     message += f"; use {new}"
+        if message.endswith("--container-option: expected one argument"):
+            message += "; write --container-option=--NAME=VALUE"
         super().error(message)
 
 
@@ -656,7 +659,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         return _diagnose(args.client_xpra_dir)
     if all(getattr(args, name) is None for name in AUTHORITY):
-        parser.error("provide one of --ssh, --podman, --docker or --lxc")
+        old = [name for name in REPLACED_ALIASES if name in os.environ]
+        parser.error(
+            "provide one of --ssh, --podman, --docker or --lxc"
+            + (f"; ELSEWINDOW_SSH replaces {' and '.join(old)}" if old else "")
+        )
     try:
         config = replace(
             XpraConfig.from_namespace(args),

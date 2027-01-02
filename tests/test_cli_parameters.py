@@ -363,3 +363,30 @@ def test_options_that_do_not_fit_together_are_explained(
 def test_invalid_container_values_are_refused_while_parsing(option: str) -> None:
     with pytest.raises(SystemExit):
         _parse([option, "--", "xterm"], {})
+
+
+def test_the_optional_name_never_takes_the_place_of_the_application(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_programs(tmp_path, monkeypatch)
+    args, _explicit = _parse(["--image=debian", "--podman", "firefox", "page"], {})
+    with pytest.raises(SSHError, match="put -- before"):
+        XpraConfig.from_namespace(args)
+
+
+@pytest.mark.parametrize("name", cli.REPLACED_ALIASES)
+def test_a_replaced_alias_is_named_when_there_is_no_target(
+    name: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv(name, "workstation")
+    with pytest.raises(SystemExit):
+        cli.main(["--", "xterm"])
+    assert f"ELSEWINDOW_SSH replaces {name}" in capsys.readouterr().err
+
+
+def test_an_option_without_its_value_shows_the_form(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit):
+        _parse(["--container-option", "--memory=4g", "--", "xterm"], {})
+    assert "--container-option=--NAME=VALUE" in capsys.readouterr().err

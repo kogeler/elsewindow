@@ -297,7 +297,9 @@ elsewindow --lxc workstation -- xterm
 What Elsewindow starts, it also stops, even after it was killed. If other Elsewindow sessions of your
 account still use the container, it stops after the last one. Elsewindow cannot see your own
 `podman exec` or the sessions of other accounts of this machine; those end with the container.
-Everything that starts with the container by itself starts here, too. A container that its
+If the container cannot be stopped, a warning names it, in the system journal if Elsewindow has ended
+by then. Everything that starts with the container by itself starts here, too. If this machine shuts down during a
+session, LXD can take the started container for one that always runs, and start it at the next boot; stop it then. A container that its
 runtime would remove at its stop is not started.
 
 - **Runtimes.** `--podman` uses the `podman` command of your account, so a rootless
@@ -328,8 +330,8 @@ runtime would remove at its stop is not started.
   through the standard streams of the runtime's `exec`. `--transport=quic` and `--port`
   are refused.
 
-Starting, stopping and creating a container needs a private `XDG_RUNTIME_DIR`, which every desktop
-session has.
+Starting, stopping and creating a container, and `--persistent`, need a private `XDG_RUNTIME_DIR`, which
+every desktop session has. Without it a session in a running container warns that other ones do not see it.
 
 ### Accounts
 
@@ -337,13 +339,13 @@ Xpra cannot serve applications of root, so the application always runs as an ord
 
 | `--user` | The container's own user | Account |
 |---|---|---|
-| given | any | the given one; root is refused |
+| given | any | the given one; root is refused. For a number without an entry, `app` is created with it |
 | absent | an ordinary account | that one |
 | absent | a number without an entry | `app`, created with this number |
 | absent | root, which LXD always has | `app` |
 
 If the account does not exist, Elsewindow asks whether to create it. It gets a home and no
-password, and it stays in the container. After another answer than `y` or `yes`, or without a
+password, and it stays as long as the container. After another answer than `y` or `yes`, or without a
 terminal, the session ends with `container_account_missing` and the command that creates the
 account, and the container is unchanged. Other accounts of the container are never tried.
 
@@ -362,11 +364,13 @@ elsewindow --docker --image my-games --rm -- game     # a new one each time, rem
 elsewindow --lxc --image ubuntu:26.04 -- xterm
 ```
 
+- **Application.** `--` has to stand before it, because a word behind `--podman` is the name.
 - **Name.** Without a name the container gets a random one, `elsewindow-` and ten characters. Each start
   creates another one then. The name and the option for its next start are printed.
 - **End.** The container is stopped and stays. With `--rm` it is removed, also after Elsewindow was
   killed; what a power failure leaves, the next start with `--image` removes. Without `--rm` a
-  container whose application never started is removed as well.
+  container whose application never started is removed as well, unless another session used it. LXD
+  does not start such containers at boot.
 - **Main process.** In Podman and Docker it is `sleep infinity` below a small init process. The image's own
   command and entry point do not run, so services of the image do not start. Podman needs the package
   `catatonit` on this machine for the init process. An LXD container starts its system as
@@ -398,7 +402,8 @@ elsewindow --lxc box --image my-apps \
 Each one is a single long option, with its value behind `=`. Short options such as `-v` and values
 as separate words are refused. What Elsewindow decides itself is refused, too: the
 name, the image, the removal and restart, the user and working directory, the main process with its
-terminal and signals, other machines, and labels or LXD settings of the name `elsewindow`.
+terminal and signals, other machines or storage of the runtime, containers that start along (`--requires`), and labels
+or LXD settings of the name `elsewindow`.
 
 Before its first start the new container is compared with what Elsewindow asked for. If an option or an
 LXD profile changed that, or mounts something at `/run` or `/run/elsewindow`, the container is removed and the
@@ -439,7 +444,9 @@ with a changing 4K window this took less than half of the CPU time of the compre
 `--no-shared-memory` turns shared memory off, and the pixels go through the `exec` channel as the
 [encoding profile](#encoding-profile) says. The same happens, with a warning, if shared memory is not
 available, for example because a restricted LXD project forbids disk devices, or because the account
-in Docker's container has other numbers than yours.
+in Docker's container has other numbers than yours. Both sides need the fork's Xpra `8.0-r44916-8` or
+newer: an older one could leave an old picture in a large window after the local Xpra had hung for a few
+seconds, so Elsewindow does not use shared memory with it. `--xpra-upgrade` updates both sides.
 
 Each attached session takes 256 MB of memory. Of this machine the container gets only this area, which
 holds nothing but the pixels of its own windows:
@@ -451,7 +458,9 @@ holds nothing but the pixels of its own windows:
   rootless Docker and `userns-remap` work without shared memory.
 - **LXD** has other user numbers. Elsewindow attaches one file, never a directory, as a disk device named
   `elsewindow-` and a random number. As soon as a process in the container has opened the file, before a
-  window appears, the device and the file's name are removed; an open file works without them.
+  window appears, the device and the file's name are removed; an open file works without them. The
+  file lies in `XDG_RUNTIME_DIR`, whose size is often a tenth of this machine's memory. Without 256 MB of free space
+  there the session has no shared memory.
 
 The device is removed even if Elsewindow is killed at that moment. Only a power failure just then can leave
 it in the container's configuration. It does not keep the container from starting, and the next

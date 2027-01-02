@@ -33,7 +33,7 @@ LOADER = (
 )
 MAX_LINE = 64 * 1024
 # Longer than the guard allows itself for a stop, by force at last.
-CLOSE_TIMEOUT = 600.0
+END_TIMEOUT = 900.0
 
 
 def private_runtime() -> str | None:
@@ -57,6 +57,8 @@ class Entered:
     user: str
     created: bool
     started: bool
+    # Another session started it, and will stop it.
+    borrowed: bool
 
 
 class Guard:
@@ -195,7 +197,7 @@ class ContainerLifecycle:
             return "untouched", ""
         guard.finish()
         try:
-            async with asyncio.timeout(CLOSE_TIMEOUT):
+            async with asyncio.timeout(END_TIMEOUT):
                 while answer := await self._read():
                     if "waiting" in answer:
                         waiting()

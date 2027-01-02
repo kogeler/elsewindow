@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
+import fcntl
 import mmap
 import os
 import signal
@@ -438,3 +440,92 @@ def test_the_command_line_controls_shared_memory(
         cli.build_parser(), [*argv, "--lxc=box", "--", "xterm"], environment
     )
     assert XpraConfig.from_namespace(args).shared_memory is expected
+
+
+@pytest.mark.parametrize(
+    ("versions", "usable"),
+    [
+        (("8.0-r44916-8", "8.0-r44916-8"), True),
+        (("8.0-r44916-10", "8.1-r45000-1"), True),
+        (("8.0-r44916-7", "8.0-r44916-8"), False),
+        (("8.0-r44916-8", "8.0-r44374-9"), False),
+        (("", "8.0-r44916-8"), False),
+        ((), True),
+    ],
+)
+def test_only_releases_with_the_fix_share_memory(
+    versions: tuple[str, ...], usable: bool
+) -> None:
+    assert (shared_memory.release_reason(versions) is None) is usable
+
+
+def test_an_old_release_gets_the_pipes_and_a_warning(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = container_session(tmp_path, home)
+    session._xpra_versions = ("8.0-r44916-7", "8.0-r44916-7")
+    messages: list[str] = []
+    monkeypatch.setattr(
+        session.journal, "emit", lambda _level, text, **_fields: messages.append(text)
+    )
+    try:
+        asyncio.run(session._open_shared_memory())
+        assert mapped(session.attach_argv()) == []
+    finally:
+        session.journal.close()
+    assert len(messages) == 1 and "--xpra-upgrade" in messages[0]
+    assert remains(home) == []
+
+
+def test_only_sealed_memory_with_the_word_is_opened(tmp_path: Path) -> None:
+    def memory(size: int, seals: int, word: bytes) -> int:
+        descriptor = os.memfd_create("x", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        os.truncate(descriptor, size)
+        os.pwrite(descriptor, word, 0)
+        fcntl.fcntl(descriptor, shared_memory.F_ADD_SEALS, seals)
+        return descriptor
+
+    seals = shared_memory.F_SEAL_SHRINK | shared_memory.F_SEAL_GROW
+    size = shared_memory.AREA_SIZE
+    cases = (
+        (memory(size, seals, b"word"), True),
+        (memory(size, seals, b"other"), False),
+        (memory(size, shared_memory.F_SEAL_GROW, b"word"), False),
+        (memory(4096, seals, b"word"), False),
+    )
+    for descriptor, accepted in cases:
+        found = shared_memory._open_sealed(Path(f"/proc/self/fd/{descriptor}"), "word")
+        assert (found is not None) is accepted
+        os.close(descriptor)
+        if found is not None:
+            os.close(found)
+    # Opening a pipe for real would wait for its other end.
+    pipe = tmp_path / "pipe"
+    os.mkfifo(pipe)
+    for other in (pipe, Path("/dev/null")):
+        assert shared_memory._open_sealed(other, "word") is None
+    plain = tmp_path / "plain"
+    plain.write_bytes(b"word")
+    with contextlib.suppress(OSError):  # a file system without seals
+        assert shared_memory._open_sealed(plain, "word") is None
+
+
+def test_the_file_of_a_session_that_had_no_guard_yet_is_removed(home: Path) -> None:
+    fresh, old, live = (
+        home / f"runtime/elsewindow-shared-{name}" for name in ("fresh", "old", "live")
+    )
+    for directory in (fresh, old, live):
+        directory.mkdir()
+    (fresh / "pixels").touch()
+    (old / "pixels").touch()
+    descriptor = shared_memory._named_area(live)
+    for directory in (old, live):
+        os.utime(directory, (0, 0))
+    try:
+        asyncio.run(run_once(area(home, LXC)))
+        assert sorted(path.name for path in (home / "runtime").iterdir()) == [
+            "elsewindow-shared-fresh",
+            "elsewindow-shared-live",
+        ]
+    finally:
+        os.close(descriptor)

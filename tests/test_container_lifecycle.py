@@ -54,6 +54,7 @@ class Session:
         persistent: bool = False,
     ) -> None:
         self.said: list[str] = []
+        self.warned: list[str] = []
         self.master = ContainerMaster(
             ContainerSpec(
                 runtime, name, "app", image=image, remove=remove, options=options
@@ -61,6 +62,7 @@ class Session:
             connect_timeout=10,
             persistent=persistent,
             say=self.said.append,
+            warn=self.warned.append,
         )
 
     async def start(self, *, application: bool = True) -> None:
@@ -225,11 +227,14 @@ def test_without_a_private_directory_only_running_containers_work(
     runtimes: Runtimes, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("XDG_RUNTIME_DIR")
-    Session(PODMAN, "box").once()
+    session = Session(PODMAN, "box")
+    session.once()
+    assert "XDG_RUNTIME_DIR" in session.warned[0]
     runtimes.put(PODMAN, "box", status="exited")
     for session in (
         Session(PODMAN, "box"),
         Session(PODMAN, "new", image="debian"),
+        Session(PODMAN, "box", persistent=True),
     ):
         assert "XDG_RUNTIME_DIR" in session.refused().message
     assert runtimes.names(PODMAN) == ["box"]
@@ -261,6 +266,93 @@ def test_the_container_stops_after_its_last_session(
     asyncio.run(run())
     # The guard of the first session outlives its event loop.
     eventually(lambda: status(runtimes, runtime) == "exited")
+
+
+@pytest.mark.parametrize("remove", [True, False])
+def test_a_new_container_that_another_session_used_is_kept(
+    remove: bool, runtimes: Runtimes
+) -> None:
+    async def run() -> None:
+        creator = Session(PODMAN, "new", image="debian", remove=remove)
+        await creator.start(application=False)
+        guest = Session(PODMAN, "new")
+        await guest.start()
+        await creator.close()
+        await guest.close()
+
+    asyncio.run(run())
+    left = None if remove else "exited"
+    eventually(lambda: status(runtimes, PODMAN, "new") == left)
+
+
+@pytest.mark.parametrize("runtime", RUNTIMES)
+@pytest.mark.parametrize("image", [None, "debian"])
+def test_a_runtime_without_an_answer_does_not_mean_an_absent_container(
+    runtime: str, image: str | None, runtimes: Runtimes
+) -> None:
+    name = "new" if image else "box"
+    if image is None:
+        runtimes.put(runtime, name, status="exited")
+
+    async def run() -> None:
+        session = Session(runtime, name, image=image)
+        await session.start()
+        runtimes.mark("restarting", str(time.time() + 1.0))
+        await session.close()
+        assert session.said[-1].startswith("stopped") and not session.warned
+
+    asyncio.run(run())
+    assert status(runtimes, runtime, name) == "exited"
+
+
+def test_a_runtime_that_stays_silent_is_reported(
+    runtimes: Runtimes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    guard = container_guard.Guard(
+        {
+            "runtime": PODMAN,
+            "program": str(runtimes.programs / PODMAN),
+            "name": "box",
+            "locks": str(runtimes.home / "runtime/locks"),
+            "persistent": False,
+        },
+        lambda _message: None,
+    )
+    monkeypatch.setattr(container_guard, "ANSWER_TIMEOUT", 0.1)
+    state, _reason = guard._look("box")
+    assert state is not None
+    runtimes.mark("denied")
+    with pytest.raises(container_guard.Unknown, match="permission denied"):
+        guard._finally(state)
+
+
+def test_docker_may_remove_a_container_after_its_stop(runtimes: Runtimes) -> None:
+    runtimes.mark("removes-later")
+    session = Session(DOCKER, "new", image="debian", remove=True)
+    session.once()
+    assert session.said[-1].startswith("removed") and not session.warned
+    assert runtimes.names(DOCKER) == ["box"]
+
+
+def test_a_session_that_joins_also_waits_for_the_system(
+    runtimes: Runtimes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtimes.put(LXC, "box", status="exited")
+    monkeypatch.setattr("elsewindow.container.WAIT_FOR_SYSTEM", "true # waits")
+
+    async def run() -> None:
+        owner, guest = Session(LXC, "box"), Session(LXC, "box")
+        await owner.start()
+        await guest.start()
+        await guest.close()
+        await owner.close()
+
+    asyncio.run(run())
+    assert runtimes.calls().count("true # waits") == 2
+    # One that runs by itself has done that long ago.
+    runtimes.put(LXC, "box")
+    Session(LXC, "box").once()
+    assert runtimes.calls().count("true # waits") == 2
 
 
 def test_sessions_that_start_together_start_it_once(runtimes: Runtimes) -> None:
@@ -353,8 +445,8 @@ def test_a_container_that_does_not_stop_is_named(runtimes: Runtimes) -> None:
         await session.start()
         runtimes.mark("stuck")
         await session.close()
-        assert "cannot stop" in session.said[-1]
-        assert "docker stop box" in session.said[-1]
+        (warning,) = session.warned
+        assert "cannot stop" in warning and "docker stop box" in warning
 
     asyncio.run(run())
 
@@ -363,14 +455,16 @@ def test_a_container_that_does_not_stop_is_named(runtimes: Runtimes) -> None:
 def test_only_abandoned_temporary_containers_are_removed(
     runtime: str, runtimes: Runtimes
 ) -> None:
-    mine = {"session": "0" * 32, **TEMPORARY}
+    mine = {"session": "0" * 32, "name": "abandoned", **TEMPORARY}
     gone = {"status": "exited", "temporary": True}
     runtimes.put(runtime, "abandoned", marks=mine, **gone)
     kept = {
-        "runs": {"marks": mine, "temporary": True},
-        "foreign": {"marks": mine | {"owner": "1"}, **gone},
-        "permanent": {"marks": mine | {"temporary": "no"}, **gone},
-        "copied": {"marks": mine, "status": "exited"},
+        "runs": {"marks": mine | {"name": "runs"}, "temporary": True},
+        "foreign": {"marks": mine | {"name": "foreign", "owner": "1"}, **gone},
+        "permanent": {"marks": mine | {"name": "permanent", "temporary": "no"}, **gone},
+        # From an image that was made of such a container.
+        "copied": {"marks": mine, **gone},
+        "renamed": {"marks": mine | {"name": "renamed"}, "status": "exited"},
         "plain": gone,
     }
     for name, fields in kept.items():
@@ -484,6 +578,7 @@ def test_an_interrupted_creation_ends_soon(runtimes: Runtimes) -> None:
         *("--init", "--user=root", "--workdir=/", "--pod=x", "--ephemeral", "--vm"),
         *("--label=elsewindow.session=x", "--label-file=x", "--url=x", "--target=x"),
         *("--config=user.elsewindow.owner=1", "--config=boot.autostart=true", "--help"),
+        *("--requires=db", "--storage-driver=vfs", "--tmpdir=/x"),
         "--env=A=\0",
     ],
 )
@@ -497,6 +592,7 @@ def test_options_that_elsewindow_decides_are_refused(option: str) -> None:
     [
         *("--memory=4g", "--gpus=all", "--volume=/a:/b:ro", "--env=A=1", "--label=a=b"),
         *("--env-file=x", "--privileged", "--config=environment.A=1", "--network=none"),
+        "--type=t3.micro",
         *("--config=limits.memory=4GiB", "--profile=gui", "--userns=keep-id"),
     ],
 )
@@ -535,6 +631,8 @@ def test_options_reach_only_the_creation(runtime: str, runtimes: Runtimes) -> No
     assert entry is not None
     options = [item for item in entry["options"] if item != "--init"]
     options = [item for item in options if not item.startswith("--entrypoint")]
+    if runtime == LXC:  # nor does LXD start it at boot
+        assert options.pop(0) == "--config=boot.autostart=false"
     assert options == ["--memory=4g", "--env=A=b c"]
     assert runtimes.calls().count("--memory=4g") == 1
 
@@ -545,6 +643,7 @@ def test_options_reach_only_the_creation(runtime: str, runtimes: Runtimes) -> No
         *((runtime, "--volume", "after '='") for runtime in RUNTIMES),
         *((runtime, "--volume=/a:/run", "/run") for runtime in RUNTIMES),
         *((runtime, "--volume=/a:/run/elsewindow/1", "/run") for runtime in RUNTIMES),
+        *((runtime, "--volume=/a:/var/run", "/run") for runtime in RUNTIMES),
         (PODMAN, "--entry", "main process"),
     ],
 )
@@ -554,12 +653,12 @@ def test_the_result_counts_and_not_only_the_names_of_options(
     error = Session(runtime, "new", image="debian", options=(option,)).refused()
     assert error.code == "container_create_failed" and text in error.message
     assert "start" not in runtimes.calls()
-    if option != "--volume":
-        assert runtimes.names(runtime) == ["box"]
+    assert runtimes.names(runtime) == ["box"]
 
 
 def lxd_state(**changes: object) -> dict[str, object]:
     marks = {"session": "1", "owner": "2", "temporary": "no", "check": "1"}
+    marks["name"] = "new"
     config = {f"user.elsewindow.{name}": value for name, value in marks.items()}
     return {
         "name": "new",

@@ -206,6 +206,10 @@ def main() -> None:
     words = sys.argv[1:]
     with Path(os.environ["FAKE_LOG"]).open("a") as log:
         log.write("".join(f"{word}\n" for word in words))
+    with suppress(FileNotFoundError):  # a service that restarts
+        silent = home() / "marks/restarting"
+        if time.time() < float(silent.read_text()):
+            fail("cannot connect to the service")
     if (home() / "marks/denied").exists():
         fail("dial unix /x/unix.socket: connect: permission denied")
     match words:
@@ -215,7 +219,12 @@ def main() -> None:
             print('{"Version": "29.1"}')
         case ["context", *_]:
             print(os.environ.get("DOCKER_HOST", "unix:///var/run/docker.sock"))
+        case ["remote", "get-default"]:
+            print(os.environ.get("FAKE_REMOTE", "local"))
         case ["container", "inspect", name]:
+            entry = need(name)
+            if entry["status"] == "removing" and time.time_ns() > int(entry["started"]):
+                remove(entry)
             print(json.dumps([describe(need(name))]))
         case ["query", path] if path.startswith("/1.0/instances/"):
             print(json.dumps(describe(need(path.rpartition("/")[2]))))
@@ -243,7 +252,10 @@ def main() -> None:
                 fail("cannot stop")
             put(**entry | {"status": "exited"})
             # Podman sometimes leaves the removal to somebody else.
-            if entry["temporary"] and RUNTIME != "podman":
+            if (home() / "marks/removes-later").exists():
+                later = str(time.time_ns() + 700_000_000)
+                put(**entry | {"status": "removing", "started": later})
+            elif entry["temporary"] and RUNTIME != "podman":
                 remove(entry)
         case ["rm" | "delete", *_, name]:
             remove(need(name))

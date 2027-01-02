@@ -25,7 +25,9 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import tempfile
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -35,11 +37,16 @@ from .container_lifecycle import Guard
 # Xpra drops an update that finds no room, so several 4K windows must fit at once.
 AREA_SIZE = 256 * 1024 * 1024
 FILE_NAME = "pixels"
+DIRECTORY_PREFIX = "elsewindow-shared-"
+# Older than any file that its session has not locked yet.
+STALE_SECONDS = 60.0
 # In the container. Only its root can write there.
 PLACES = "/run/elsewindow"
 DEVICE_PREFIX = "elsewindow-"
 DEVICE_NAME = re.compile(rf"{DEVICE_PREFIX}[0-9a-f]{{32}}")
 STEP_TIMEOUT = 20.0
+# The fork's release 8.0-r44916-8 is the first whose server handles a full area.
+FIRST_REVISION = (44916, 8)
 MAX_ERROR = 512
 # The bundled interpreter is built for an older C library and lacks these names of the
 # kernel's interface, which every supported system has.
@@ -136,6 +143,21 @@ exit "$status"
 """
 
 
+def release_reason(versions: Sequence[str]) -> str | None:
+    """Return why these releases of Xpra must not share memory.
+
+    Before this release a window could keep an old picture after its client had hung.
+    """
+    for version in versions:
+        found = re.search(r"-r([0-9]+)-([0-9]+)$", version)
+        if found is None or tuple(map(int, found.groups())) < FIRST_REVISION:
+            return (
+                f"Xpra {version} can leave old pictures in a window with it; "
+                "--xpra-upgrade updates both sides"
+            )
+    return None
+
+
 class SharedMemoryError(RuntimeError):
     """Why this connection has no shared memory; the session works without it."""
 
@@ -202,6 +224,37 @@ def _abandoned(source: str) -> bool:
     return True
 
 
+def _open_sealed(place: Path, token: str) -> int | None:
+    """Open memory with this word at its start, and nothing else.
+
+    A file can have any name, so its kind is known before it is really opened.
+    """
+    found = os.open(place, os.O_PATH | os.O_CLOEXEC)
+    try:
+        if not stat.S_ISREG(os.fstat(found).st_mode):
+            return None
+        descriptor = os.open(
+            f"/proc/self/fd/{found}", os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK
+        )
+    finally:
+        os.close(found)
+    wanted = F_SEAL_SHRINK | F_SEAL_GROW
+    try:
+        # Only memory has seals; any other file is an error here.
+        if (
+            fcntl.fcntl(descriptor, F_GET_SEALS) & wanted == wanted
+            and os.fstat(descriptor).st_size == AREA_SIZE
+            and os.pread(descriptor, len(token), 0) == token.encode()
+        ):
+            os.pwrite(descriptor, bytes(len(token)), 0)
+            return descriptor
+    except OSError:
+        os.close(descriptor)
+        raise
+    os.close(descriptor)
+    return None
+
+
 def _adopt(token: str, container: str) -> int:
     """Find the holder among this machine's processes and open its area.
 
@@ -222,18 +275,11 @@ def _adopt(token: str, container: str) -> int:
             place = entry / "fd/5"
             if not os.readlink(place).startswith("/memfd:"):
                 continue
-            descriptor = os.open(place, os.O_RDWR | os.O_CLOEXEC)
+            descriptor = _open_sealed(place, token)
         except OSError:
             continue
-        seals = fcntl.fcntl(descriptor, F_GET_SEALS)
-        if (
-            seals & (F_SEAL_SHRINK | F_SEAL_GROW) == F_SEAL_SHRINK | F_SEAL_GROW
-            and os.fstat(descriptor).st_size == AREA_SIZE
-            and os.pread(descriptor, len(token), 0) == token.encode()
-        ):
-            os.pwrite(descriptor, bytes(len(token)), 0)
+        if descriptor is not None:
             return descriptor
-        os.close(descriptor)
     raise SharedMemoryError(
         "this machine does not show the memory of the container, for example because "
         "Docker runs in a virtual machine or with other user numbers"
@@ -244,11 +290,12 @@ class SharedPixels:
     """The area of one connection, from its creation to its end."""
 
     def __init__(
-        self, container: ContainerMaster, link: str, runtime: str | None
+        self, container: ContainerMaster, link: str, directory: str | None
     ) -> None:
         self.container = container
         self.link = link
-        self.runtime = runtime
+        # The private directory of this user, for the file that LXD needs.
+        self.private = directory
         self.descriptor: int | None = None
         self._holder: asyncio.subprocess.Process | None = None
         self._guard: Guard | None = None
@@ -318,14 +365,14 @@ class SharedPixels:
         self.descriptor = _adopt(token, self.container.target)
 
     async def _attach(self) -> None:
-        if self.runtime is None:
+        if self.private is None:
             raise SharedMemoryError("XDG_RUNTIME_DIR is not a private directory")
         await self._remove_abandoned()
         token = secrets.token_hex(16)
         place = f"{PLACES}/shared-{token}"
         names = {"file": FILE_NAME}
         self._directory = Path(
-            tempfile.mkdtemp(prefix="elsewindow-shared-", dir=self.runtime)
+            tempfile.mkdtemp(prefix=DIRECTORY_PREFIX, dir=self.private)
         )
         self.descriptor = _named_area(self._directory)
         holder = shlex.join(
@@ -409,7 +456,7 @@ class SharedPixels:
         return None if process.returncode else stdout.decode(errors="replace").strip()
 
     async def _remove_abandoned(self) -> None:
-        """Remove the devices of sessions whose guard was killed or lost its power."""
+        """Remove the devices and files of sessions that died together with their guard."""
         device = ("config", "device")
         name = self.container.name
         for entry in (await self._lxc(*device, "list", name) or "").splitlines():
@@ -419,12 +466,22 @@ class SharedPixels:
             path = Path(source or "")
             if (
                 path.name != FILE_NAME
-                or not path.parent.name.startswith("elsewindow-shared-")
+                or not path.parent.name.startswith(DIRECTORY_PREFIX)
                 or not _abandoned(str(path))
             ):
                 continue
             await self._lxc(*device, "remove", name, entry)
             shutil.rmtree(path.parent, ignore_errors=True)
+        # A session that was killed before its guard ran has left only the file.
+        assert self.private is not None
+        for path in Path(self.private).glob(f"{DIRECTORY_PREFIX}*"):
+            with contextlib.suppress(OSError):
+                if (
+                    time.time() - path.lstat().st_mtime > STALE_SECONDS
+                    and (path / FILE_NAME).exists()
+                    and _abandoned(str(path / FILE_NAME))
+                ):
+                    shutil.rmtree(path, ignore_errors=True)
 
     async def _detach(self) -> str | None:
         """End the guard, which removes the device and the name of the file."""

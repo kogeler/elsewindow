@@ -141,7 +141,8 @@ alone, and `PULSE_SERVER`, which names the local sound server for `--audio`.
   shares a socket or opens a port. The configuration of a container stays untouched except for the shared memory
   of its pixels: LXD gets one new file, never a directory, as an optional disk device, only
   until a process inside has opened it, and a process that outlives Elsewindow removes it. Podman
-  gets an open descriptor and no mount, and Docker's own account with the operator's numbers
+  gets an open descriptor and no mount. `shared_memory.py` owns the first release of the fork that may
+  share memory; it is a limit of the product and no pin. Docker's own account with the operator's numbers
   creates the memory. Without shared memory, warn and use the pipes. Enter it as
   root only for the wait after a start, the runtime directory, this file, a consented account, consented
   packages and consented linger; the

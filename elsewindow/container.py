@@ -27,7 +27,7 @@ from ssh_wrapper.errors import SSHError
 from ssh_wrapper.remote_process import BoundedTail
 
 from .container_guard import LXC
-from .container_lifecycle import ContainerLifecycle, Entered
+from .container_lifecycle import ContainerLifecycle, Entered, private_runtime
 from .container_options import validate_image, validate_option
 from .terminal import confirm
 
@@ -51,6 +51,7 @@ COMMAND_TIMEOUT = 60.0
 NO_ACCOUNT = 67
 ROOT_ACCOUNT = 68
 NO_USERADD = 69
+NO_APPLICATION = 66
 ACCOUNT_TAKEN = 70
 GREETING = "elsewindow-container"
 ENTERED = f"{GREETING}-entered"
@@ -119,13 +120,27 @@ if test "$(cat /proc/1/comm)" = systemd; then
 fi
 true
 """
+# Finds the application $1 as its start will. ``command -v`` would also accept words of
+# the shell.
+FIND_APPLICATION = f"""\
+case $1 in
+*/*) test -x "$1" && ! test -d "$1" && exit 0;;
+*)
+    IFS=:
+    for place in $PATH; do
+        test -x "${{place:-.}}/$1" && ! test -d "${{place:-.}}/$1" && exit 0
+    done;;
+esac
+exit {NO_APPLICATION}
+"""
 # Podman copies the standard streams of an exec session through two processes.
 # Extra descriptors reach the container directly, so the channel uses those.
 OUTSIDE = 'exec 3<&0 4>&1 </dev/null >/dev/null; exec "$@"'
 INSIDE = 'exec <&3 >&4 3<&- 4>&-; exec /bin/sh -c "$1"'
 # The same with one open file of this process, which becomes descriptor 5.
+# That comes first, because its own number here can be 3 or 4.
 OUTSIDE_WITH_FILE = (
-    'exec 3<&0 4>&1 5<>"/dev/fd/$1" </dev/null >/dev/null; shift; exec "$@"'
+    'exec 5<>"/dev/fd/$1" 3<&0 4>&1 </dev/null >/dev/null; shift; exec "$@"'
 )
 
 
@@ -237,11 +252,13 @@ class ContainerMaster:
         connect_timeout: float,
         persistent: bool = False,
         say: Callable[[str], None] = lambda _message: None,
+        warn: Callable[[str], None] = lambda _message: None,
     ) -> None:
         self.spec = spec
         self.connect_timeout = connect_timeout
         self.persistent = persistent
         self.say = say
+        self.warn = warn
         self.process: asyncio.subprocess.Process | None = None
         self.runtime_dir: Path | None = None
         # OpenSSH only; the session removes both paths from its messages.
@@ -391,13 +408,29 @@ class ContainerMaster:
         self.runtime_dir = Path(tempfile.mkdtemp(prefix="elsewindow-container-"))
         if self.spec.runtime == DOCKER:
             await self._require_local_docker()
+        elif self.spec.runtime == LXC:
+            await self._require_local_lxd()
         self._lifecycle = ContainerLifecycle(
             self.spec.runtime, str(self.program), persistent=self.persistent
         )
         entered = await self._enter(self._lifecycle)
-        if entered.started:
+        if entered.started or entered.borrowed:
             await self._run_as_root(WAIT_FOR_SYSTEM, timeout=SYSTEM_TIMEOUT)
-        await self._open_account(entered.user.partition(":")[0])
+        await self._open_account(self._configured_user(entered.user))
+
+    def _configured_user(self, value: str) -> str:
+        """Return the container's own user, whose name the image can choose freely."""
+        user = value.partition(":")[0]
+        if user and not user.isdecimal() and self.spec.user is None:
+            try:
+                validate_ssh_user(user)
+            except SSHError:
+                raise SSHError(
+                    "container_account_required",
+                    f"{self.title()} names an invalid user of its own; select an account "
+                    "with --user",
+                ) from None
+        return user
 
     async def _enter(self, lifecycle: ContainerLifecycle) -> Entered:
         spec = self.spec
@@ -418,17 +451,22 @@ class ContainerMaster:
         self.target = entered.name if spec.runtime == LXC else entered.identity
         if entered.created:
             self.say(
-                f"created {self.title()}; it will be "
+                f"created {self.title()}; "
                 + (
-                    "removed when this session ends"
+                    "it will be removed when this session ends"
                     if spec.remove
-                    else f"stopped when this session ends. Start it again with "
-                    f"--{spec.runtime} {self.name}"
+                    else "once the application has started, it is kept and only stopped "
+                    f"at the end. Start it again with --{spec.runtime} {self.name}"
                 )
             )
         elif entered.started:
             self.say(
                 f"started {self.title()}; it will be stopped when this session ends"
+            )
+        elif private_runtime() is None:
+            self.warn(
+                "XDG_RUNTIME_DIR is not a private directory, so other Elsewindow sessions "
+                f"do not see this one. {self.title().capitalize()} can stop with them"
             )
         return entered
 
@@ -456,6 +494,19 @@ class ContainerMaster:
     ) -> tuple[int, bytes, bytes]:
         words = shlex.join(("set", "--", *arguments)) if arguments else ":"
         return await self._tool(*self.root_argv(f"{words}\n{program}"), timeout=timeout)
+
+    async def _require_local_lxd(self) -> None:
+        """Refuse the LXD of another machine, which ``lxc remote switch`` selects."""
+        status, name, _stderr = await self._tool(
+            str(self.program), "remote", "get-default"
+        )
+        remote = name.decode(errors="replace").strip()
+        if status == 0 and remote not in {"", "local"}:
+            raise SSHError(
+                "container_unavailable",
+                f"the default LXD server is {_shown(remote)}, and only the local one is "
+                "supported; select it with 'lxc remote switch local'",
+            )
 
     async def _require_local_docker(self) -> None:
         """Refuse another machine's Docker, and Podman under Docker's name."""
@@ -532,14 +583,25 @@ class ContainerMaster:
         missing = f"{self.title()} has no account " + (
             f"with the number {number}" if number else name
         )
+        numbers = (
+            ", with your own user and group number if they are free"
+            if self.spec.runtime == DOCKER and not number
+            else ""
+        )
         answer = await confirm(
             f"elsewindow: {missing}, which would run the application\n"
-            f"Create the account {name} there? It stays in the container. [y/N] "
+            f"Create the account {name} there{numbers}? It stays as long as the "
+            "container. [y/N] "
         )
         if not answer:
+            remedy = (
+                f"create it: {command}"
+                if self.spec.image is None
+                else "agree to its creation in a terminal, or use an image that has it"
+            )
             raise SSHError(
                 "container_account_missing",
-                f"{missing}; select an existing one with --user, or create it: {command}",
+                f"{missing}; select an existing one with --user, or {remedy}",
             )
         own = (
             (str(os.getuid()), str(os.getgid()))
@@ -609,17 +671,27 @@ class ContainerMaster:
         """Find the application as its account will, before anything is installed."""
         assert self.account is not None
         words = [f"{name}={value}" for name, value in environment.items()]
-        found = 'command -v -- "$1" >/dev/null'
         program = shlex.join(
-            ("env", *words, "/bin/sh", "-c", found, "elsewindow", application)
+            ("env", *words, "/bin/sh", "-c", FIND_APPLICATION, "sh", application)
         )
-        status, _stdout, _stderr = await self._tool(*self.command_argv(program))
+        status, _stdout, stderr = await self._tool(*self.command_argv(program))
         await self.ensure_ready()
-        if status:
+        if status == NO_APPLICATION:
+            remedy = (
+                "install the application there first"
+                if self.spec.image is None
+                else "use an image that has the application"
+            )
             raise SSHError(
                 "application_missing",
                 f"{self.title()} has no {_shown(application)} that its account "
-                f"{self.account.name} can run; install the application there first",
+                f"{self.account.name} can run; {remedy}",
+            )
+        if status:
+            raise SSHError(
+                "container_failed",
+                f"cannot look for the application in {self.title()}: "
+                f"{_printable(stderr) or f'status {status}'}",
             )
 
     def application_started(self) -> None:
@@ -639,11 +711,11 @@ class ContainerMaster:
         title, runtime = self.title(), self.spec.runtime
         detail = error.message
         if error.code == "absent":
-            if re.search("no such|not found", detail, re.IGNORECASE):
-                return SSHError(
-                    "container_unavailable",
-                    f"{title} does not exist; --image IMAGE creates it",
-                )
+            return SSHError(
+                "container_unavailable",
+                f"{title} does not exist; --image IMAGE creates it",
+            )
+        if error.code == "unknown":
             return self._failure(detail.encode())
         if error.code == "container_exists":
             return SSHError(
@@ -724,7 +796,7 @@ class ContainerMaster:
             )
         )
         if end == "failed":
-            self.say(
+            self.warn(
                 f"cannot stop or remove {self.title()}: {reason}; check it with: "
                 f"{self.spec.runtime} stop {self.name}"
             )

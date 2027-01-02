@@ -23,7 +23,7 @@ OWN_OPTIONS: Mapping[str, frozenset[str]] = {
     "--rm decides about the removal, and Elsewindow starts and stops the container": (
         frozenset({"rm", "rmi", "restart", "ephemeral"})
     ),
-    "the image follows --image": frozenset({"rootfs", "empty", "vm", "type"}),
+    "the image follows --image": frozenset({"rootfs", "empty", "vm"}),
     "--user selects the account": frozenset({"user"}),
     "the application starts in the home of its account": frozenset({"workdir"}),
     "the main process of the container belongs to Elsewindow": frozenset(
@@ -37,9 +37,11 @@ OWN_OPTIONS: Mapping[str, frozenset[str]] = {
         {
             *("remote", "url", "connection", "context", "host", "identity", "ssh"),
             *("target", "project", "root", "runroot", "imagestore", "module"),
-            *("transient-store", "out", "noout"),
+            *("transient-store", "out", "noout", "storage-driver", "tmpdir"),
+            *("volumepath", "cgroup-manager"),
         }
     ),
+    "nobody would stop the other container": frozenset({"requires"}),
     "it creates nothing": frozenset({"help", "version"}),
 }
 OWN_MARKS = "the marks of Elsewindow are its own"
@@ -118,10 +120,13 @@ def create_argv(
     """
     lxc = runtime == LXC
     mark = f"--config=user.{MARK}" if lxc else f"--label={MARK}"
-    ours = [f"{mark}{name}={marks[name]}" for name in ("session", "owner", "temporary")]
+    names = ("name", "session", "owner", "temporary")
+    ours = [f"{mark}{name}={marks[name]}" for name in names]
     temporary = marks["temporary"] == "yes"
     check = f"{mark}check={marks['check']}"
     if lxc:
+        # LXD would otherwise start at boot what ran when the machine failed.
+        ours.append("--config=boot.autostart=false")
         return [
             *(program, "init", *(("--ephemeral",) if temporary else ())),
             *(*ours, *options, check, "--", image, marks["name"]),

@@ -343,6 +343,8 @@ class Provisioner:
         self.running_sessions = running_sessions
         self.stop_sessions = stop_sessions
         self.audio = audio
+        # The releases of both hosts once this has run.
+        self.versions: tuple[str, ...] = ()
         self._release: xpra_release.ForkRelease | None = None
         self._privileges: dict[str, str] = {}
 
@@ -375,6 +377,12 @@ class Provisioner:
             await self._provide_packages(host, state, installing=host in targets)
         if targets:
             await self._install(states, targets)
+        self.versions = tuple(
+            self._release.version
+            if host in targets and self._release is not None
+            else (usable_build(state) or {}).get("version", "")
+            for host, state in zip(self.hosts, states, strict=True)
+        )
 
     async def _privilege(self, host: Host) -> str:
         """Ask a host only when it lacks something: a refusing sudo may log that."""

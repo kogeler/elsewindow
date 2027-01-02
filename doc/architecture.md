@@ -169,7 +169,10 @@ options of a creation can hold secrets, and imports only the standard library, b
 
 - A container is known by its identity, `volatile.uuid` in LXD, and by the time of its start. One that
   somebody started again or replaced meanwhile is left alone. Only a container with the random mark of
-  this session is ever removed, or an abandoned temporary one of the same user.
+  this session is ever removed, or an abandoned temporary one of the same user. Its marks include its name,
+  because an image made of a container passes the marks on.
+- A runtime that gives no answer says nothing about its container. At the end of a session the guard asks again for
+  half a minute and then reports a failure, never a removal.
 - One lock file in the private runtime directory holds all locks, as kernel locks of single bytes, so
   nothing has to be cleaned up. Every session holds a shared `use` lock of its container. Starts and the decision to stop
   happen under its exclusive `gate`. The guard that started the container waits for the last
