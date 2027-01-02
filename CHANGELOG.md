@@ -51,6 +51,11 @@ All notable changes to Elsewindow are documented here.
   a new option, so a session of 0.6.0 keeps running but is refused with
   `persistent_configuration_mismatch`. Persistent sessions of SSH hosts are not affected.
 
+### Fixed
+
+- Let the container test itself end the changes of its 4K window while the client is stopped. Before, a slow
+  start of the window could fail the test and with it the release. Elsewindow itself did not change.
+
 ## [0.6.0] - 2026-12-30
 
 ### Added
