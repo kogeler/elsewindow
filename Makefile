@@ -99,7 +99,7 @@ include $(MAKEFILE_DIR)make/github.mk
 	validate-actions compatibility-python test-network-block confinement-test \
 	doctor image-key image-save-governance image-load-governance \
 	xpra-release-status xpra-pin-check xpra-images xpra-provision-test \
-	container-test container-test-host live-preflight live-test live-repeat \
+	container-test container-test-host docker-facts live-preflight live-test live-repeat \
 	clean-containers check ci clean
 
 help:
@@ -437,6 +437,10 @@ CONTAINER_RUNTIME ?= podman
 container-test: standalone
 	@$(SYSTEM_PYTHON) tests/container_acceptance.py \
 		--runtime '$(CONTAINER_RUNTIME)' --standalone '$(LIVE_EXECUTABLE)'
+
+# What the runtime offers to a session; it prints facts and judges nothing.
+docker-facts:
+	@$(SYSTEM_PYTHON) tests/docker_facts.py --runtime '$(CONTAINER_RUNTIME)'
 
 # Only for the disposable runners of GitHub: it installs packages and LXD.
 container-test-host:
