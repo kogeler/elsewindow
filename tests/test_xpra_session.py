@@ -371,11 +371,10 @@ def assert_remote_capability_probe(calls: list[str]) -> None:
     assert len(calls) == 1
     argv = shlex.split(calls[0])
     assert argv[:2] == ["python3", "-c"]
-    assert json.loads(base64.b64decode(argv[-1])) == [
-        XPRA_LOCATION,
-        "seamless",
-        "--help",
-    ]
+    command = (XPRA_LOCATION, "seamless", "--help")
+    assert json.loads(base64.b64decode(argv[-1])) == list(command)
+    level, session = argv[-3:-1]
+    assert tuple(argv) == journal.remote_argv(command, level, session, probe=True)
 
 
 def test_session_name_uses_the_normalized_application_basename(tmp_path: Path) -> None:

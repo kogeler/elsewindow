@@ -516,15 +516,20 @@ def remote_argv(
     with_session_bus: bool = False,
     quic_request: dict[str, Any] | None = None,
     with_audio: bool = False,
+    probe: bool = False,
 ) -> tuple[str, ...]:
-    """Run argv under the remote relay; a QUIC request lets it choose the port."""
+    """Run argv under the remote relay; a QUIC request lets it choose the port.
+
+    The output of a probe is an answer to the caller and no log.
+    """
     return (
         "python3",
         "-c",
         REMOTE_LOADER,
         remote_source(
             "from elsewindow.journal import remote_main\n"
-            f"raise SystemExit(remote_main(sys.argv[2:], with_session_bus={with_session_bus!r}))"
+            f"raise SystemExit(remote_main(sys.argv[2:], with_session_bus={with_session_bus!r}, "
+            f"probe={probe!r}))"
         ),
         level,
         session,
@@ -538,7 +543,9 @@ def remote_argv(
     )
 
 
-def remote_main(arguments: list[str], *, with_session_bus: bool = False) -> int:
+def remote_main(
+    arguments: list[str], *, with_session_bus: bool = False, probe: bool = False
+) -> int:
     """Relay ordinary remote output inside the already owned process group."""
     level, session, encoded, *extra = arguments
     journal = Journal(level, "server", session)
@@ -561,8 +568,10 @@ def remote_main(arguments: list[str], *, with_session_bus: bool = False) -> int:
         exited_at = None
         with selectors.DefaultSelector() as selector:
             for stream, is_error in ((process.stdout, False), (process.stderr, True)):
-                log = XpraLogStream(journal, stderr=is_error, pid=process.pid)
-                streams.append(log)
+                log = None
+                if is_error or not probe:
+                    log = XpraLogStream(journal, stderr=is_error, pid=process.pid)
+                    streams.append(log)
                 selector.register(stream, selectors.EVENT_READ, log)
             while selector.get_map():
                 forwarding.flush()
@@ -575,11 +584,13 @@ def remote_main(arguments: list[str], *, with_session_bus: bool = False) -> int:
                 for event, _mask in selector.select(timeout=0.2):
                     data = os.read(event.fd, 4096)
                     if data:
-                        event.data.feed(data)
+                        if event.data is not None:
+                            event.data.feed(data)
                         destination = 2 if event.fileobj is process.stderr else 1
                         forwarding.feed(destination, data)
                     else:
-                        event.data.finish()
+                        if event.data is not None:
+                            event.data.finish()
                         selector.unregister(event.fileobj)
                 if process.poll() is not None:
                     exited_at = exited_at or time.monotonic()
@@ -631,7 +642,8 @@ def remote_main(arguments: list[str], *, with_session_bus: bool = False) -> int:
                 stderr=subprocess.PIPE,
                 env=environment,
             )
-            journal.emit(PRIORITIES["info"], "remote Xpra process started")
+            if not probe:
+                journal.emit(PRIORITIES["info"], "remote Xpra process started")
             status = relay(child)
             for pipe in (child.stdout, child.stderr):
                 if pipe is not None:
@@ -656,10 +668,11 @@ def remote_main(arguments: list[str], *, with_session_bus: bool = False) -> int:
                 PRIORITIES["error"],
                 "quic_listener_failed: Xpra could not create its QUIC listener",
             )
-        journal.emit(
-            PRIORITIES["error" if status else "info"],
-            f"remote Xpra process exited with status {status}",
-        )
+        if status or not probe:
+            journal.emit(
+                PRIORITIES["error" if status else "info"],
+                f"remote Xpra process exited with status {status}",
+            )
         return status if status >= 0 else 128 - status
     except (
         OSError,

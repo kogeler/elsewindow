@@ -554,6 +554,7 @@ class Acceptance:
         self.box.root(f"rm -f {RAN}")
         process = self.window(log)
         require(SHARED in read(log), f"the pixels used no shared memory:\n{tail(log)}")
+        require("show this help message" not in read(log), "the log has Xpra's help")
         spot = self.screen.find(COLOUR)
         assert spot is not None
         self.screen.click(*spot)

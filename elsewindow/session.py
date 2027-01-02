@@ -996,6 +996,7 @@ class XpraSession:
                     (self.config.server_xpra, "seamless", "--help"),
                     self.config.log_level,
                     self.session_id,
+                    probe=True,
                 )
             ),
             XPRA_START_TIMEOUT,
