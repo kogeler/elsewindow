@@ -99,7 +99,7 @@ include $(MAKEFILE_DIR)make/github.mk
 	validate-actions compatibility-python test-network-block confinement-test \
 	doctor image-key image-save-governance image-load-governance \
 	xpra-release-status xpra-pin-check xpra-images xpra-provision-test \
-	container-test container-test-host live-preflight live-test live-repeat \
+	container-test container-test-host container-lifecycle-test live-preflight live-test live-repeat \
 	clean-containers check ci clean
 
 help:
@@ -122,7 +122,8 @@ help:
 		'make standalone-outdated Name older inputs of the standalone executable' \
 		'make xpra-pin-check     Fail before the fork deletes the pinned Xpra' \
 		'make xpra-provision-test Let Elsewindow set up two bare hosts' \
-		'make container-test CONTAINER_RUNTIME=podman|lxc Use bare local containers' \
+		'make container-test CONTAINER_RUNTIME=podman|docker|lxc Use bare local containers' \
+		'make container-lifecycle-test CONTAINER_RUNTIME=... Create, start, stop, and remove containers' \
 		'make release-notes      Render the current changelog section' \
 		'make github-...         GitHub workflow adapters (make/github.mk)' \
 		'make live-test          Run the automatic Xpra lifecycle matrix' \
@@ -431,12 +432,17 @@ xpra-provision-test: standalone
 	@PODMAN='$(PODMAN)' $(SYSTEM_PYTHON) tests/xpra_provision_acceptance.py \
 		--standalone '$(LIVE_EXECUTABLE)'
 
-# The client is this machine, because its Podman or LXD is a part of the test. It
+# The client is this machine, because its container system is a part of the test. It
 # needs Xvfb and the client packages of Xpra, and never changes the machine.
 CONTAINER_RUNTIME ?= podman
 container-test: standalone
 	@$(SYSTEM_PYTHON) tests/container_acceptance.py \
 		--runtime '$(CONTAINER_RUNTIME)' --standalone '$(LIVE_EXECUTABLE)'
+
+# Creates, starts, stops and removes real containers; needs neither Xpra nor a screen.
+container-lifecycle-test: test-venv
+	@$(TEST_PYTHON) tests/container_lifecycle_acceptance.py \
+		--runtime '$(CONTAINER_RUNTIME)'
 
 # Only for the disposable runners of GitHub: it installs packages and LXD.
 container-test-host:

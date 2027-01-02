@@ -36,6 +36,8 @@ def _default(action: argparse.Action) -> str:
         return NONE
     if value is False:
         return "disabled"
+    if value is True:
+        return "enabled"
     if isinstance(value, float):
         return f"`{value:g}` s"
     return f"`{value}`"

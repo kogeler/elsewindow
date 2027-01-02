@@ -31,7 +31,7 @@ from ssh_wrapper.errors import SSHError
 from elsewindow import cli, quic
 from elsewindow.config import (
     DEFAULT_CLIPBOARD_POLICY,
-    DEFAULT_GRACE_TIMEOUT,
+    GRACE_TIMEOUT,
     XpraConfig,
 )
 from elsewindow.journal import XPRA_LOCATION, xpra_executable
@@ -165,12 +165,10 @@ def session_config(arguments: argparse.Namespace) -> XpraConfig:
         clipboard=DEFAULT_CLIPBOARD_POLICY,
         connect_timeout=30,
         ready_timeout=45,
-        probe_timeout=8,
-        poll_interval=1,
         heartbeat_interval=2,
         lease_timeout=8,
         # Never tighter than the product: Xpra needs it to remove its files.
-        grace_timeout=DEFAULT_GRACE_TIMEOUT,
+        grace_timeout=GRACE_TIMEOUT,
         ssh_path=arguments.ssh_path,
         false_path=arguments.false_path,
         xpra_path=xpra_executable(),
@@ -194,18 +192,13 @@ def agent_session_config(arguments: argparse.Namespace) -> XpraConfig:
         cli.parse_arguments(
             cli.build_parser(),
             [
-                "--ssh-alias",
+                "--ssh",
                 TARGET_ALIAS,
                 *AGENT_OPERATOR_OPTIONS,
                 f"--transport={arguments.transport}",
                 f"--log-level={timing.log_level}",
                 f"--connect-timeout={timing.connect_timeout}",
                 f"--ready-timeout={timing.ready_timeout}",
-                f"--probe-timeout={timing.probe_timeout}",
-                f"--poll-interval={timing.poll_interval}",
-                f"--heartbeat-interval={timing.heartbeat_interval}",
-                f"--lease-timeout={timing.lease_timeout}",
-                f"--cleanup-grace={timing.grace_timeout}",
                 "--",
                 AGENT_PROBE,
                 case_marker(AGENT_CASE, arguments.transport),
@@ -220,7 +213,13 @@ def agent_session_config(arguments: argparse.Namespace) -> XpraConfig:
         timing.xpra_path,
     ):
         raise RuntimeError("the production parser resolved different local programs")
-    return config
+    return with_live_timing(config, timing)
+
+
+def with_live_timing(config: XpraConfig, timing: XpraConfig) -> XpraConfig:
+    """Shorten what an operator cannot set; only this process can."""
+    names = ("heartbeat_interval", "lease_timeout")
+    return replace(config, **{name: getattr(timing, name) for name in names})
 
 
 def case_marker(case: str, transport: str) -> str:
@@ -1104,17 +1103,12 @@ def production_config(
         cli.parse_arguments(
             cli.build_parser(),
             [
-                "--ssh-alias",
+                "--ssh",
                 TARGET_ALIAS,
                 *options,
                 f"--log-level={timing.log_level}",
                 f"--connect-timeout={timing.connect_timeout}",
                 f"--ready-timeout={timing.ready_timeout}",
-                f"--probe-timeout={timing.probe_timeout}",
-                f"--poll-interval={timing.poll_interval}",
-                f"--heartbeat-interval={timing.heartbeat_interval}",
-                f"--lease-timeout={timing.lease_timeout}",
-                f"--cleanup-grace={timing.grace_timeout}",
                 "--",
                 REMOTE_APP,
                 marker,
@@ -1124,7 +1118,10 @@ def production_config(
     )
     if config.xpra_path != timing.xpra_path:
         raise RuntimeError("the production parser resolved a different local Xpra")
-    return replace(config, application_environment=APPLICATION_ENVIRONMENT)
+    return replace(
+        with_live_timing(config, timing),
+        application_environment=APPLICATION_ENVIRONMENT,
+    )
 
 
 async def run_quic_case(arguments: argparse.Namespace) -> dict[str, object]:

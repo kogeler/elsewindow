@@ -26,7 +26,7 @@ follow a redirect with credentials, and refuse any repository other than
 | CI version | `make github-version-check` | `github_workflows.py version-gate` |
 | CI provision | `make xpra-provision-test` | `tests/xpra_provision_acceptance.py` |
 | CI live | `make live-test` | `tests/live_harness.py` |
-| CI container (Podman and LXD, amd64 and arm64) | `make container-test-host`, `make container-test` | `tools/container_test_host.py`, `tests/container_acceptance.py` |
+| CI container (Podman, Docker and LXD, amd64 and arm64) | `make container-test-host`, `make container-lifecycle-test`, `make container-test` | `tools/container_test_host.py`, `tests/container_lifecycle_acceptance.py`, `tests/container_acceptance.py` |
 | Scheduled Xpra pin check | `make xpra-pin-check` | `tools/xpra_test_release.py` |
 | CI gate | `make github-ci-result` | `github_workflows.py ci-result` |
 | Release state | `make github-release-state` | `github_workflows.py release-state` |
@@ -60,7 +60,7 @@ follow a redirect with credentials, and refuse any repository other than
   executable, over both transports, on a runner of each architecture. It resolves
   the same pinned release with the job token, because runners share the anonymous
   API limit of their addresses;
-- applications of bare local Podman and LXD containers, Debian 13 and Ubuntu 26.04, on a
+- applications of bare local Podman, Docker and LXD containers, Debian 13 and Ubuntu 26.04, on a
   runner of each architecture. The runner itself is the client, so a step before
   installs Xpra's client packages, Xvfb and LXD there; that step refuses any machine
   that is not a GitHub runner.

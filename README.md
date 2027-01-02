@@ -27,7 +27,7 @@ latest published Python release (CPython 3.13 or 3.14) with pip or pipx:
 python3.14 -m pip install elsewindow
 # or: pipx install elsewindow
 elsewindow --diagnose
-elsewindow --ssh-alias workstation -- xterm
+elsewindow --ssh workstation -- xterm
 ```
 
 The version prepared by this source tree is recorded only in [`.version`](.version).
@@ -54,25 +54,28 @@ Use a direct authority when an OpenSSH alias is not appropriate:
 
 ```bash
 elsewindow \
-  --host host.example \
-  --user desktop-user \
+  --ssh desktop-user@host.example \
   --port 2222 \
   -- /opt/application/bin/application
 ```
 
-A running Podman or LXD container on this machine works without SSH, ports, or any
-preparation of its own; see [local containers](doc/cli.md#local-containers):
+A Podman, Docker or LXD container on this machine works without SSH, ports, or any
+preparation of its own. A stopped one is started and stopped again, and `--image` creates a new one; see [local containers](doc/cli.md#local-containers):
 
 ```bash
-elsewindow --podman toolbox --user app -- xterm
-elsewindow --lxc workstation --user app -- xterm
+elsewindow --podman toolbox -- xterm
+elsewindow --lxc workstation -- xterm
+elsewindow --docker --image my-apps --rm -- xterm
 ```
+
+Their pixels go through [shared memory](doc/cli.md#shared-memory) without any encoding, which saves much
+CPU time.
 
 Add [`--audio`](doc/cli.md#sound) to hear the application, of an SSH host or a container. The option
 gives the remote account the whole local sound server, including the microphone:
 
 ```bash
-elsewindow --ssh-alias workstation --audio -- spotify
+elsewindow --ssh workstation --audio -- spotify
 ```
 
 See the [CLI reference](doc/cli.md) for every option, default, and allowed

@@ -102,23 +102,34 @@ never changes the machine it runs on. Later cases reuse the first downloads.
 ### Local containers
 
 ```bash
+make container-lifecycle-test CONTAINER_RUNTIME=podman
 make container-test CONTAINER_RUNTIME=podman
-make container-test CONTAINER_RUNTIME=lxc
 ```
 
-This starts one bare Debian 13 and one bare Ubuntu 26.04 container and adds an account, a
+`CONTAINER_RUNTIME` is `podman`, `docker` or `lxc`. `make container-lifecycle-test` needs only the runtime. It
+creates, starts, stops and removes real containers of both systems with the production code: options,
+accounts, two sessions at once, a killed Elsewindow, refused containers and abandoned ones.
+`make container-test` uses the built executable and real windows.
+
+The latter starts one bare Debian 13 and one bare Ubuntu 26.04 container and adds an account, a
 runtime directory of another owner, as mounted sockets leave it, and for rootless Podman an
 APT setting. The built standalone Elsewindow then provides Python, the libraries and the
 [pinned Xpra](#pinned-xpra-test-release), shows a real window on a private Xvfb, and
 clicks it. Its sound has to arrive in a private PulseAudio byte by byte, for a persistent
 session of LXD also after the client was killed. Further cases cover refused names and accounts, a killed client, a stopped
 container, and persistence: LXD containers run systemd and keep the application, while
-the Podman ones do not and fall back to an ordinary session.
+the others do not and fall back to an ordinary session. At the end the stopped container is started by a
+session again, and an image of it shows its window in a temporary container without any question.
 
-Podman or LXD is a part of the tested path, so unlike the other gates this one uses the
+The pixels have to use shared memory. A 4K window then changes as fast as it can while its client is
+stopped for three seconds, and its last picture has to be complete. After every session, also a killed one,
+no device, link or file of the area may remain, and a planted abandoned device has to
+disappear while a foreign one stays.
+
+The container system is a part of the tested path, so unlike the other gates this one uses the
 machine itself as the client. It needs Xvfb, PulseAudio, Xpra's client packages and the selected
 runtime, names missing packages, and changes nothing outside its own containers and a
-temporary directory. CI runs it for both runtimes on both architectures;
+temporary directory. CI runs both targets for all three runtimes on both architectures;
 `make container-test-host` prepares only the disposable runners. Unlike every other image,
 those of LXD and its snap follow a channel: the image server keeps only the latest builds, so a
 pinned one would soon be gone. A new LXD can therefore break this gate without a change here.
@@ -461,7 +472,7 @@ Before changing production Xpra arguments, compare
 [`elsewindow/live-cli.yml`](../elsewindow/live-cli.yml) and
 [`elsewindow/profiles.yml`](../elsewindow/profiles.yml) byte-for-byte with
 the current `fork-maintenance/` files on the live `kogeler/xpra:develop`
-branch. Synchronize drift first; [one difference](xpra.md#reviewed-xpra-profiles) is deliberate. Do not restate canonical option or numeric
+branch. Synchronize drift first. Do not restate canonical option or numeric
 values in Python or tests.
 
 Update user and maintainer documentation in the same change as behavior. Run a

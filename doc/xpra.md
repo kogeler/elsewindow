@@ -60,10 +60,10 @@ allowed value, and combination rule. A basic invocation uses a trusted
 OpenSSH alias:
 
 ```bash
-elsewindow --ssh-alias workstation -- xterm
+elsewindow --ssh workstation -- xterm
 ```
 
-An application of a [local Podman or LXD container](cli.md#local-containers) works the
+An application of a [local Podman, Docker or LXD container](cli.md#local-containers) works the
 same way without SSH.
 
 The compositor atomically chooses a free `wayland-N` socket and publishes it
@@ -93,9 +93,7 @@ live version, server-info, and detach commands, translating only the selected
 Wayland display, owned runtime paths, SSH URI, and mux wrapper. Before changing
 or reviewing an Xpra argument, first read both current `develop` files and
 compare the mirrors byte-for-byte; synchronize drift before changing the
-assembler. One difference is deliberate until the fork adopts it: the `strict-opengl` policy
-of the `rgb` transport, with which the client paints through OpenGL. Keep it when you copy the
-file, and drop this exception once the fork has it.
+assembler.
 
 The CLI reference owns the [encoding profiles](cli.md#encoding-profile) and
 [network profiles](cli.md#network-profile), including the tables checked
@@ -146,7 +144,8 @@ when changing the consumed Xpra version.
 | `audio`, `webcam`, `gstreamer`, `bell` | Keep disabled; no device forwarding or system bell. The opt-in [`--audio`](cli.md#sound) does not use Xpra: it forwards a PulseAudio socket through SSH. |
 | `xsettings`, `gsettings-sync` | Keep desktop-settings synchronization disabled; do not copy the local desktop's configuration into the remote account. |
 | `start-new-commands`, `mdns`, `ssl-upgrade`, `websocket-upgrade`, `ssh-upgrade`, `rfb-upgrade`, `rdp-upgrade` | Keep disabled; no extra command startup, discovery, or transport upgrades. |
-| `mmap`, `sharing`, `lock`, `remote-logging` | Keep the minimal policy; use the selected transport and the product's own labeled journal stream, without enabling Xpra sharing or extra session locking. |
+| `mmap` | Keep disabled for SSH hosts. For a local container give both peers one explicit path to the [shared memory](cli.md#shared-memory) of the connection; Xpra never chooses a file itself. |
+| `sharing`, `lock`, `remote-logging` | Keep the minimal policy; use the selected transport and the product's own labeled journal stream, without enabling Xpra sharing or extra session locking. |
 | `system-tray` | Load the client tray helper required by the current notification presenter; explicitly disable application tray forwarding on the server. |
 | `tray`, `splash`, `headerbar`, `border` | Keep Xpra's extra UI disabled. Native window decorations are unaffected. |
 | `key-shortcut`, `keyboard-raw` | Keep Xpra hotkeys and raw keycodes disabled, preserving application shortcuts and translated keyboard input. |
@@ -270,7 +269,7 @@ executable name or modifies an unrelated Xpra session.
 In persistent mode, those local disconnect paths leave the remote service
 alone. Only the foreground application's exit ends the normal remote lifetime, and so does
 [replacing the remote Xpra](cli.md#releases-and-updates).
-See [timeouts and intervals](cli.md#timeouts-and-intervals) for the timing
+See [timeouts](cli.md#timeouts) for the timing
 controls that apply to each mode.
 
 Applications that double-fork, move to another cgroup or session, or delegate

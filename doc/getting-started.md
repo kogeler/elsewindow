@@ -91,7 +91,7 @@ hosts may have different architectures.
 ```bash
 chmod 0755 ./elsewindow-linux-amd64
 ./elsewindow-linux-amd64 --diagnose
-./elsewindow-linux-amd64 --ssh-alias workstation -- xterm
+./elsewindow-linux-amd64 --ssh workstation -- xterm
 ```
 
 ## Start An Application
@@ -99,23 +99,25 @@ chmod 0755 ./elsewindow-linux-amd64
 With a trusted OpenSSH alias:
 
 ```bash
-elsewindow --ssh-alias workstation -- xterm
+elsewindow --ssh workstation -- xterm
 ```
 
 With a direct host:
 
 ```bash
-elsewindow --host host.example --user desktop-user -- /usr/bin/xterm
+elsewindow --ssh desktop-user@host.example -- /usr/bin/xterm
 ```
 
-From a running container on this machine, without SSH:
+From a container on this machine, without SSH:
 
 ```bash
-elsewindow --podman toolbox --user app -- xterm
-elsewindow --lxc workstation --user app -- xterm
+elsewindow --podman toolbox -- xterm
+elsewindow --docker toolbox -- xterm
+elsewindow --lxc workstation -- xterm
+elsewindow --podman --image my-apps --rm -- xterm
 ```
 
-[Local containers](cli.md#local-containers) describes what the container needs.
+[Local containers](cli.md#local-containers) describes what the container needs, and when it is started, created, stopped and removed.
 
 Application arguments begin after `--`. To request the reviewed adaptive-alpha
 H.264 profile on the default gigabit LAN network profile while allowing only
@@ -123,7 +125,7 @@ local-to-remote clipboard synchronization:
 
 ```bash
 elsewindow \
-  --ssh-alias workstation \
+  --ssh workstation \
   --encoding-profile h264 \
   --network-profile gigabit_lan \
   --clipboard=to-server \

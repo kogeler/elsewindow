@@ -145,18 +145,19 @@ class Pair:
         self.stopped_at.append(self.server.version)
 
     def run(self, upgrade: str | None = None) -> None:
-        asyncio.run(
-            provision.Provisioner(
-                self.client,
-                self.server,
-                upgrade=upgrade,
-                say=self.said.append,
-                warn=self.warned.append,
-                running_sessions=self.sessions,
-                stop_sessions=self.stop,
-                audio=self.audio,
-            ).run()
+        provisioner = provision.Provisioner(
+            self.client,
+            self.server,
+            upgrade=upgrade,
+            say=self.said.append,
+            warn=self.warned.append,
+            running_sessions=self.sessions,
+            stop_sessions=self.stop,
+            audio=self.audio,
         )
+        asyncio.run(provisioner.run())
+        # What the session decides by is what the hosts have now.
+        assert provisioner.versions == tuple(item or "" for item in self.versions)
 
     @property
     def versions(self) -> tuple[str | None, str | None]:

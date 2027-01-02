@@ -44,5 +44,7 @@ def test_a_runner_gets_the_client_packages_and_only_the_wanted_runtime(
     assert not any("lxd" in part for command in podman for part in command)
     for docker in (False, True):
         lxc = host.commands("lxc", architecture, docker=docker)
-        assert lxc[: len(podman)] == podman and len(lxc) > len(podman)
+        # Docker is a part of GitHub's machines already.
+        plain = host.commands("docker", architecture, docker=docker)
+        assert lxc[: len(plain)] == plain and len(lxc) > len(plain)
         assert any("iptables" in command for command in lxc) is docker

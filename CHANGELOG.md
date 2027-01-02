@@ -6,6 +6,51 @@ All notable changes to Elsewindow are documented here.
 
 ## Unreleased
 
+## [0.7.0] - 2027-01-02
+
+### Added
+
+- Add `--docker` for local Docker containers, which work like those of Podman and LXD.
+- Start a stopped container that `--podman`, `--docker` or `--lxc` names, and stop it again at the end, also
+  after Elsewindow was killed. If other Elsewindow sessions use it, it stops after the last one. A
+  container that ran before keeps running.
+- Add `--image IMAGE`, which creates a new container and stops it at the end. The name is optional then. With
+  `--rm` the container is removed at the end, and so is any new one whose application never started. An existing
+  container is never replaced or removed.
+- Add `--container-option=OPTION`, which passes an option of `podman create`, `docker create` or `lxc init` to
+  a new container, for example `--container-option=--gpus=all`. Options for what Elsewindow decides itself are refused.
+- Offer to create the account for the application if the container lacks it.
+- Name an application that the container does not have before anything is installed there.
+- Pass the pixels of local containers through shared memory, without any encoding.
+  The picture is exact, and large windows that change often need much less CPU time. It is on by
+  default, and no encoding profile applies then, not even an explicit `h264`.
+  `--no-shared-memory` or `ELSEWINDOW_SHARED_MEMORY=no` brings back the encoded way. SSH hosts
+  are not affected.
+  - Each attached session takes 256 MB of memory.
+  - Podman hands the memory over as an open file, without a change of the container.
+  - Docker shares memory with an account that has your user and group ID, which a newly created account gets.
+    Other accounts use the encoding profile, with a warning.
+  - LXD attaches one file, never a directory, as a disk device and detaches it as soon as a process in the
+    container has opened it, before a window appears. The device is removed also if Elsewindow is
+    killed meanwhile. After a power failure at that moment the next session removes it.
+  - If shared memory is not available, the session warns and uses the encoding profile.
+  - Both sides need the fork's Xpra `8.0-r44916-8` or newer, which `--xpra-upgrade` brings. With an older one the
+    session warns and uses the encoding profile.
+
+### Changed
+
+- **Replace `--ssh-alias`, `--host` and `--user` for SSH by `--ssh [USER@]HOST`.** Use `--ssh NAME` instead of
+  `--ssh-alias NAME`, and `--ssh USER@HOST` instead of `--host HOST --user USER`. In the environment
+  `ELSEWINDOW_SSH` replaces `ELSEWINDOW_SSH_ALIAS` and `ELSEWINDOW_HOST`. `--user` now belongs to containers alone.
+- **Remove `--probe-timeout`, `--poll-interval`, `--heartbeat-interval`, `--lease-timeout` and
+  `--cleanup-grace`** with their environment variables. Their defaults are fixed now.
+- Refuse `--lxc` if the default server of the `lxc` command is not `local`.
+- Use the account `app` of a container if neither `--user` nor the container names an ordinary one. Before, that
+  was an error with a list of accounts.
+- Exit the applications of persistent sessions in containers before this update. Their server has
+  a new option, so a session of 0.6.0 keeps running but is refused with
+  `persistent_configuration_mismatch`. Persistent sessions of SSH hosts are not affected.
+
 ## [0.6.0] - 2026-12-30
 
 ### Added

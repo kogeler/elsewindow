@@ -23,8 +23,7 @@ def test_help_is_english_and_documents_both_authority_forms(
 
     output = capsys.readouterr().out
     assert raised.value.code == 0
-    assert "--ssh-alias" in output
-    assert "--host" in output
+    assert "--ssh" in output
     assert "--backend" not in output
     assert "--encoding-profile" in output
     assert "--network-profile" in output
@@ -158,7 +157,7 @@ def test_unreviewed_policy_is_rejected_before_session_start(
     with pytest.raises(SystemExit) as raised:
         cli.main(
             [
-                "--ssh-alias",
+                "--ssh",
                 "workstation",
                 option,
                 value,
@@ -191,7 +190,7 @@ def test_main_returns_session_status(
     assert (
         cli.main(
             [
-                "--ssh-alias",
+                "--ssh",
                 "workstation",
                 "--network-profile",
                 network_profile,
@@ -218,7 +217,7 @@ def test_main_sanitizes_expected_runtime_failure(
 
     monkeypatch.setattr(cli, "_run_with_signals", failed)
 
-    assert cli.main(["--ssh-alias", "workstation", "--", "xterm"]) == 1
+    assert cli.main(["--ssh", "workstation", "--", "xterm"]) == 1
     output = capsys.readouterr().err
     prefix, message = output.split("] ", 1)
     assert prefix.startswith("elsewindow-local: [session=")

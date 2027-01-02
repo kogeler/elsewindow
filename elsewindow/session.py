@@ -27,6 +27,7 @@ from ssh_wrapper.remote_process import BoundedTail, OwnedRemoteProcess
 from . import audio, quic
 from .config import DEFAULT_ENCODING_PROFILE, SUPPORTED_CLIPBOARD_POLICIES, XpraConfig
 from .container import ContainerMaster, ContainerSpec
+from .container_lifecycle import private_runtime
 from .desktop import NOTIFICATION_PACKAGES, application_argv, probe_argv, probe_result
 from .journal import (
     PRIORITIES,
@@ -53,6 +54,7 @@ from .log_transport import LogTransportError, RemoteLogChannel
 from .persistent import ERRORS as PERSISTENT_ERRORS
 from .persistent import PersistentSession
 from .provision import LocalHost, MuxHost, Provisioner, provide_python, terminal
+from .shared_memory import SharedMemoryError, SharedPixels, release_reason
 
 LOCAL_PROCESS_STOP_TIMEOUT = 5.0
 # A stopping container ends all its processes, but not in a fixed order.
@@ -302,6 +304,7 @@ def build_server_argv(
     application_environment: tuple[tuple[str, str], ...] = (),
     xpra: str = XPRA_LOCATION,
     sound: dict[str, str] | None = None,
+    pixels: str | None = None,
 ) -> tuple[str, ...]:
     """Build one production Wayland server command from the mirrored profile."""
     child = application_argv(
@@ -323,6 +326,7 @@ def build_server_argv(
         *clipboard_options(clipboard),
         *gui_options("server", notifications),
         *SERVER_SECURITY_OPTIONS,
+        *(() if pixels is None else (f"--mmap={pixels}",)),
     )
 
 
@@ -526,18 +530,6 @@ async def _terminate_local(process: asyncio.subprocess.Process | None) -> None:
         await process.wait()
 
 
-def _private_runtime() -> str | None:
-    """Prefer the user's private runtime directory for local QUIC files."""
-    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
-    try:
-        info = os.lstat(runtime) if os.path.isabs(runtime) else None
-    except OSError:
-        info = None
-    if info is None or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        return None
-    return runtime
-
-
 class ReportedSSHError(SSHError):
     """A runtime failure already sent to the journal and filtered terminal sink."""
 
@@ -558,7 +550,11 @@ class XpraSession:
         self.container: ContainerMaster | None = None
         if isinstance(config.connection, ContainerSpec):
             self.container = ContainerMaster(
-                config.connection, connect_timeout=config.connect_timeout
+                config.connection,
+                connect_timeout=config.connect_timeout,
+                persistent=config.persistent,
+                say=self._say,
+                warn=lambda message: self.journal.emit(PRIORITIES["warning"], message),
             )
             # It has every member that a session and its channels use.
             self.master = cast(OpenSSHMaster, self.container)
@@ -604,6 +600,8 @@ class XpraSession:
         self._audio_forwarded = False
         self._audio_channel: asyncio.subprocess.Process | None = None
         self._audio_service: asyncio.Task[None] | None = None
+        self._pixels: SharedPixels | None = None
+        self._xpra_versions: tuple[str, ...] = ()
 
     @property
     def quic(self) -> bool:
@@ -838,7 +836,7 @@ class XpraSession:
 
     async def _provide_xpra(self) -> None:
         """Make both hosts run one release of the standalone Xpra."""
-        await Provisioner(
+        provisioner = Provisioner(
             LocalHost(self.config.client_xpra_directory),
             MuxHost(
                 self.config.server_xpra_directory,
@@ -852,7 +850,9 @@ class XpraSession:
             running_sessions=self._replaced_sessions,
             stop_sessions=self._stop_replaced_sessions,
             audio=self.config.audio,
-        ).run()
+        )
+        await provisioner.run()
+        self._xpra_versions = provisioner.versions
 
     async def _check_local_capabilities(self) -> None:
         # Both start the whole Xpra, so they run at the same time.
@@ -1029,7 +1029,47 @@ class XpraSession:
             application_environment=self.config.application_environment,
             xpra=self.config.server_xpra,
             sound=self._audio_environment,
+            pixels=self._pixels_link(),
         )
+
+    def _pixels_link(self) -> str | None:
+        """Return where a container's server looks for the area of its client.
+
+        It is there also for a client without an area, because a later one of a
+        persistent server may have one.
+        """
+        if self.container is None:
+            return None
+        return f"{self.container.xdg_runtime_dir}/elsewindow-pixels-{self.session_id}"
+
+    async def _open_shared_memory(self) -> None:
+        """Give a container's pixels a shared area; without one they take the pipe."""
+        link = self._pixels_link()
+        if link is None or not self.config.shared_memory:
+            return
+        assert self.container is not None
+        self._pixels = SharedPixels(self.container, link, private_runtime())
+        try:
+            if (reason := release_reason(self._xpra_versions)) is not None:
+                raise SharedMemoryError(reason)
+            await self._pixels.open()
+        except SharedMemoryError as error:
+            self.journal.emit(
+                PRIORITIES["warning"],
+                f"Shared memory is not available: {error}. The session continues "
+                "without it and needs more CPU time; --no-shared-memory avoids the "
+                "attempt.",
+            )
+            await self._close_shared_memory()
+        else:
+            self.journal.emit(
+                PRIORITIES["info"], "the pixels of the container use shared memory"
+            )
+
+    async def _close_shared_memory(self) -> None:
+        pixels, self._pixels = self._pixels, None
+        if pixels is not None and (warning := await pixels.close()) is not None:
+            self.journal.emit(PRIORITIES["warning"], warning)
 
     def _capture_remote_display(self) -> None:
         """Capture the selected display published by Xpra."""
@@ -1131,6 +1171,7 @@ class XpraSession:
                 "client", self.local_notifications and self.remote_notifications
             ),
             *CLIENT_SECURITY_OPTIONS,
+            *(() if self._pixels is None else (f"--mmap={self._pixels.client_path}",)),
             *transport,
         ]
 
@@ -1334,6 +1375,7 @@ class XpraSession:
                     persistent=True,
                     application_environment=self.config.application_environment,
                     xpra=self.config.server_xpra,
+                    pixels=self._pixels_link(),
                 ),
                 server_features=features,
                 quic_listener=None
@@ -1788,7 +1830,7 @@ class XpraSession:
             )
         self.quic_port = port
         self.quic_local = Path(
-            tempfile.mkdtemp(prefix="elsewindow-quic-", dir=_private_runtime())
+            tempfile.mkdtemp(prefix="elsewindow-quic-", dir=private_runtime())
         )
         token = secrets.token_hex(quic.SECRET_BYTES).encode("ascii")
         for name, content in (
@@ -2029,8 +2071,15 @@ class XpraSession:
                 else "opening the container",
             )
             await self.master.start()
-            if self.container is not None and not self.container.python:
-                await provide_python(self.container.system, self._run_mux_interactive)
+            if self.container is not None:
+                await self.container.require_application(
+                    self.config.application[0],
+                    dict(self.config.application_environment),
+                )
+                if not self.container.python:
+                    await provide_python(
+                        self.container.system, self._run_mux_interactive
+                    )
             self._wrapper = self.master.create_mux_wrapper("xpra-ssh")
             await self._subscribe_logs(self.session_id)
             await self._provide_xpra()
@@ -2135,6 +2184,9 @@ class XpraSession:
                 await self._prepare_quic_attach()
             elif self.persistent is not None and self.persistent.record.get("quic"):
                 self._resume_notices(self.persistent.record["quic"])
+            await self._open_shared_memory()
+            if self.container is not None:
+                self.container.application_started()
             await self._start_client()
             if self.quic:
                 await self._confirm_quic_attach()
@@ -2154,6 +2206,7 @@ class XpraSession:
         finally:
             await _terminate_local(self.client)
             await self._finish_client_drains()
+            await self._close_shared_memory()
             if self.remote is not None:
                 await self.remote.close()
             if self.quic:

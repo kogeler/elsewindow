@@ -11,12 +11,19 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from ssh_wrapper.connection import ConnectionSpec, resolve_program, validate_ssh_host
+from ssh_wrapper.connection import (
+    ConnectionSpec,
+    resolve_program,
+    validate_ssh_alias,
+    validate_ssh_host,
+    validate_ssh_user,
+)
 from ssh_wrapper.errors import SSHError
 
 from . import live_config, quic
 from .audio import VARIABLES as AUDIO_VARIABLES
-from .container import LXC, PODMAN, ContainerSpec
+from .container import DOCKER, PODMAN, ContainerSpec
+from .container_guard import LXC
 from .desktop import validate_application_environment
 from .journal import (
     DEFAULT_LOG_LEVEL,
@@ -30,11 +37,12 @@ from .xpra_release import LATEST, OFF, release_version
 
 DEFAULT_CONNECT_TIMEOUT = 120.0
 DEFAULT_READY_TIMEOUT = 45.0
-DEFAULT_PROBE_TIMEOUT = 8.0
-DEFAULT_POLL_INTERVAL = 1.0
-DEFAULT_HEARTBEAT_INTERVAL = 10.0
-DEFAULT_LEASE_TIMEOUT = 45.0
-DEFAULT_GRACE_TIMEOUT = 5.0
+# Not operator parameters. The lease covers several lost heartbeats.
+PROBE_TIMEOUT = 8.0
+POLL_INTERVAL = 1.0
+HEARTBEAT_INTERVAL = 10.0
+LEASE_TIMEOUT = 45.0
+GRACE_TIMEOUT = 5.0
 MIN_TIMEOUT = 0.1
 MAX_TIMEOUT = 900.0
 MAX_APPLICATION_ARGUMENTS = 256
@@ -59,6 +67,21 @@ def _bounded_float(name: str, value: float, minimum: float = MIN_TIMEOUT) -> flo
 def parse_upgrade(value: str) -> str:
     """Accept the newest release, the version of one release, or no upgrade."""
     return value if value in {LATEST, OFF} else release_version(value)
+
+
+def parse_ssh(value: str) -> tuple[str | None, str]:
+    """Split ``[USER@]HOST``; without a user, OpenSSH's settings name all the rest."""
+    user, separator, host = value.rpartition("@")
+    if separator:
+        return validate_ssh_user(user), validate_ssh_host(host)
+    try:
+        return None, validate_ssh_alias(value)
+    except SSHError:
+        raise SSHError(
+            "invalid_connection",
+            "must be [USER@]HOST: a name of your OpenSSH settings, or a user with a "
+            "host name or an unbracketed address",
+        ) from None
 
 
 def _application_environment(entries: list[str] | None) -> tuple[tuple[str, str], ...]:
@@ -91,14 +114,14 @@ class XpraConfig:
     clipboard: str
     connect_timeout: float
     ready_timeout: float
-    probe_timeout: float
-    poll_interval: float
-    heartbeat_interval: float
-    lease_timeout: float
-    grace_timeout: float
     ssh_path: Path
     false_path: Path
     xpra_path: Path
+    probe_timeout: float = PROBE_TIMEOUT
+    poll_interval: float = POLL_INTERVAL
+    heartbeat_interval: float = HEARTBEAT_INTERVAL
+    lease_timeout: float = LEASE_TIMEOUT
+    grace_timeout: float = GRACE_TIMEOUT
     client_xpra_directory: str = XPRA_DIRECTORY
     server_xpra_directory: str = XPRA_DIRECTORY
     xpra_upgrade: str | None = None
@@ -112,6 +135,8 @@ class XpraConfig:
     audio: bool = False
     # Whether only the environment asked for it, which is easily forgotten.
     audio_by_alias: bool = False
+    # Only for the pixels of a local container.
+    shared_memory: bool = True
 
     @classmethod
     def from_namespace(cls, args: argparse.Namespace) -> XpraConfig:
@@ -119,16 +144,20 @@ class XpraConfig:
         connection: ConnectionSpec | ContainerSpec
         containers = [
             (runtime, name)
-            for runtime, name in ((PODMAN, args.podman), (LXC, args.lxc))
+            for runtime, name in (
+                (PODMAN, args.podman),
+                (DOCKER, args.docker),
+                (LXC, args.lxc),
+            )
             if name is not None
         ]
+        if not containers and (args.image or args.rm or args.container_option):
+            raise SSHError(
+                "invalid_connection",
+                "--image, --rm and --container-option need --podman, --docker or --lxc",
+            )
         if containers:
-            if (
-                len(containers) > 1
-                or args.ssh_alias is not None
-                or args.host is not None
-                or args.port != 22
-            ):
+            if len(containers) > 1 or args.ssh is not None or args.port != 22:
                 raise SSHError(
                     "invalid_connection",
                     "a container cannot be combined with another container, an SSH "
@@ -140,24 +169,51 @@ class XpraConfig:
                     "a container has its own local data path; QUIC needs an SSH host, "
                     "so use --transport=ssh",
                 )
+            if args.image is not None and args.application[:1] != ["--"]:
+                # The optional name would otherwise take the application's place.
+                raise SSHError(
+                    "invalid_application",
+                    "with --image, put -- before the application",
+                )
+            if args.image is not None and args.persistent:
+                raise SSHError(
+                    "invalid_connection",
+                    "--persistent needs a container that runs by itself; one from "
+                    "--image is stopped together with the session",
+                )
+            runtime, name = containers[0]
             try:
-                connection = ContainerSpec(*containers[0], args.user)
+                connection = ContainerSpec(
+                    runtime,
+                    name or None,
+                    args.user,
+                    image=args.image,
+                    remove=args.rm,
+                    options=tuple(args.container_option or ()),
+                )
             except ValueError as error:
                 raise SSHError("invalid_connection", str(error)) from error
-        elif args.ssh_alias is not None:
-            if args.host is not None or args.user is not None or args.port != 22:
+        elif args.ssh is not None:
+            user, host = parse_ssh(args.ssh)
+            if args.user is not None:
                 raise SSHError(
                     "invalid_connection",
-                    "ssh alias cannot be combined with host, user, or a direct port",
+                    "--user is the account of a container; for an SSH host use "
+                    "--ssh USER@HOST",
                 )
-            connection = ConnectionSpec.from_alias(args.ssh_alias)
+            if user is None and args.port != 22:
+                raise SSHError(
+                    "invalid_connection",
+                    "--port needs --ssh USER@HOST; without a user, the port comes "
+                    "from your OpenSSH settings",
+                )
+            connection = (
+                ConnectionSpec.from_alias(host)
+                if user is None
+                else ConnectionSpec.from_direct(host, user, args.port)
+            )
         else:
-            if args.host is None or args.user is None:
-                raise SSHError(
-                    "invalid_connection",
-                    "provide a container, an ssh alias, or both host and user",
-                )
-            connection = ConnectionSpec.from_direct(args.host, args.user, args.port)
+            raise SSHError("invalid_connection", "provide an SSH host or a container")
 
         application = tuple(args.application)
         if application and application[0] == "--":
@@ -244,15 +300,6 @@ class XpraConfig:
             local_executable = xpra_path(f"{client_xpra}/{XPRA_NAME}")
         except (ValueError, OSError) as error:
             raise SSHError("invalid_configuration", f"Xpra: {error}") from error
-        heartbeat_interval = _bounded_float(
-            "heartbeat interval", args.heartbeat_interval
-        )
-        lease_timeout = _bounded_float("lease timeout", args.lease_timeout)
-        if lease_timeout <= heartbeat_interval * 2:
-            raise SSHError(
-                "invalid_configuration",
-                "lease timeout must be greater than twice the heartbeat interval",
-            )
         return cls(
             connection=connection,
             application=application,
@@ -261,11 +308,6 @@ class XpraConfig:
             clipboard=args.clipboard,
             connect_timeout=_bounded_float("connect timeout", args.connect_timeout),
             ready_timeout=_bounded_float("ready timeout", args.ready_timeout),
-            probe_timeout=_bounded_float("probe timeout", args.probe_timeout),
-            poll_interval=_bounded_float("poll interval", args.poll_interval),
-            heartbeat_interval=heartbeat_interval,
-            lease_timeout=lease_timeout,
-            grace_timeout=_bounded_float("cleanup grace", args.cleanup_grace),
             ssh_path=resolve_program("ssh"),
             false_path=resolve_program("false"),
             xpra_path=local_executable,
@@ -280,6 +322,7 @@ class XpraConfig:
             quic_binds=quic_binds,
             quic_host=quic_host,
             audio=args.audio,
+            shared_memory=args.shared_memory,
         )
 
     @property

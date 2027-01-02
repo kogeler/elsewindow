@@ -5,7 +5,7 @@
 
 """Run applications of bare local containers through the built Elsewindow.
 
-The client is this machine itself, because Podman or LXD is a part of the tested
+The client is this machine itself, because Podman, Docker or LXD is a part of the tested
 path. Each supported system gets one new container with nothing prepared but an
 account. Elsewindow brings its Python, its libraries and Xpra, shows a real window
 on a private display and has to leave nothing behind.
@@ -25,6 +25,7 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from pathlib import Path
 from shutil import which
 from typing import Final
@@ -44,6 +45,7 @@ from tests.xpra_provision_acceptance import SYSTEMS, base_image, drive, require
 from tools.xpra_test_release import pinned_release_name
 
 PODMAN: Final = "podman"
+DOCKER: Final = "docker"
 LXC: Final = "lxc"
 ACCOUNT: Final = "app"
 # Free in both images; Podman's container names it as its own user from the start.
@@ -76,6 +78,43 @@ window.connect("destroy", Gtk.main_quit)
 window.show_all()
 Gtk.main()
 """
+OTHER: Final = (96, 96, 18)
+FINAL: Final = (171, 18, 96)
+# A 4K window that changes completely and as often as it can, then keeps one picture.
+LARGE: Final = f"""
+import time
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import GdkPixbuf, GLib, Gtk
+width, height = 3840, 2160
+def picture(colour):
+    return GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(bytes(colour) * (width * height)),
+        GdkPixbuf.Colorspace.RGB, False, 8, width, height, width * 3)
+pictures = [picture({COLOUR!r}), picture({OTHER!r})]
+last = picture({FINAL!r})
+window, image = Gtk.Window(title="elsewindow-large"), Gtk.Image()
+window.set_decorated(False)
+window.add(image)
+window.connect("destroy", Gtk.main_quit)
+end = time.monotonic() + 10
+count = 0
+def draw():
+    global count
+    count += 1
+    if time.monotonic() > end:
+        image.set_from_pixbuf(last)
+        with open("{RAN}", "w") as stream:
+            stream.write(str(count))
+        return False
+    image.set_from_pixbuf(pictures[count % 2])
+    return True
+draw()
+window.show_all()
+GLib.timeout_add(20, draw)
+Gtk.main()
+"""
+# What Xpra's client says once both peers have verified the area.
+SHARED: Final = "enabled fast read mmap transfers"
 # Every process of a session names Xpra or the application in its command line.
 PROCESSES: Final = """
 import os
@@ -97,6 +136,11 @@ class Box:
         self.runtime = runtime
         self.system = system
         self.name = f"elsewindow-accept-{secrets.token_hex(4)}"
+        # Docker shares memory only with an account that has this user's numbers.
+        own = runtime == DOCKER
+        self.uid = str(os.getuid()) if own else ACCOUNT_ID
+        self.gid = str(os.getgid()) if own else ACCOUNT_ID
+        self.image = f"localhost/{self.name}"
 
     def tool(self, *arguments: str, check: bool = True) -> str:
         completed = run_process([self.runtime, *arguments], capture_output=True)
@@ -108,18 +152,18 @@ class Box:
         return completed.stdout.decode(errors="replace").strip()
 
     def create(self) -> None:
-        if self.runtime == PODMAN:
-            self.tool(
-                "run",
-                "--detach",
-                "--pull=missing",
-                f"--name={self.name}",
+        if self.runtime != LXC:
+            podman = (
                 "--userns=auto:size=4096",
                 "--systemd=false",
-                "--init",
-                f"--user={ACCOUNT_ID}",
                 # Podman would otherwise add an entry of its own for this number.
                 "--passwd=false",
+            )
+            self.tool(
+                *("run", "--detach", "--pull=missing", f"--name={self.name}"),
+                *(podman if self.runtime == PODMAN else ()),
+                "--init",
+                f"--user={self.uid}",
                 "--pids-limit=2048",
                 "--memory=2g",
                 base_image(SYSTEMS[self.system], self.system),
@@ -140,7 +184,8 @@ class Box:
                 "the network of the container",
             )
         self.root(
-            f"useradd --create-home --shell /bin/bash --uid {ACCOUNT_ID} {ACCOUNT}"
+            f"groupadd --gid {self.gid} {ACCOUNT}; useradd --create-home "
+            f"--shell /bin/bash --uid {self.uid} --gid {self.gid} {ACCOUNT}"
         )
         # As after mounting a socket of the host there: it belongs to root.
         self.root(f"mkdir -p /run/user/$(id -u {ACCOUNT})")
@@ -157,7 +202,7 @@ class Box:
         """Run a program as the account, for the shared sound checks."""
         enter = (
             ("--interactive", f"--user={ACCOUNT}", self.name)
-            if self.runtime == PODMAN
+            if self.runtime != LXC
             else (
                 self.name,
                 *("--", "setpriv", f"--reuid={ACCOUNT}", f"--regid={ACCOUNT}"),
@@ -185,13 +230,38 @@ class Box:
 
     def stop(self) -> None:
         # Podman can report an error of its own bookkeeping although it stopped.
-        options = ("--time=2",) if self.runtime == PODMAN else ("--force",)
+        options = ("--time=2",) if self.runtime != LXC else ("--force",)
         self.tool("stop", *options, self.name, check=False)
 
     def remove(self) -> None:
-        options = ("--force", "--time=1") if self.runtime == PODMAN else ("--force",)
-        command = "rm" if self.runtime == PODMAN else "delete"
-        self.tool(command, *options, self.name, check=False)
+        command = "delete" if self.runtime == LXC else "rm"
+        self.tool(command, "--force", self.name, check=False)
+        images = ("image", "delete") if self.runtime == LXC else ("rmi", "--force")
+        self.tool(*images, self.image_name(), check=False)
+
+    def image_name(self) -> str:
+        """Return the image of this container, as the operator names it."""
+        return self.name if self.runtime == LXC else self.image
+
+    def publish(self) -> None:
+        """Make an image with the account, the packages and Xpra of this container."""
+        if self.runtime == LXC:
+            self.tool(
+                *("publish", self.name, f"--alias={self.name}", "--compression=none")
+            )
+        else:
+            self.tool("commit", self.name, self.image)
+
+    def status(self, name: str) -> str:
+        """Return ``running``, ``stopped``, or nothing for an absent container."""
+        if self.runtime == LXC:
+            lines = self.tool("list", "--format=csv", "--columns=ns").splitlines()
+            return dict(line.split(",")[:2] for line in lines).get(name, "").lower()
+        shown = self.tool(
+            *("container", "inspect", "--format", "{{.State.Status}}", name),
+            check=False,
+        )
+        return shown if shown in {"", "running"} else "stopped"
 
 
 def wait(ready: Callable[[], bool], what: str, timeout: float = STEP_TIMEOUT) -> None:
@@ -229,7 +299,7 @@ class Acceptance:
     ) -> list[str]:
         return [
             str(self.standalone),
-            f"--{self.box.runtime}={name or self.box.name}",
+            f"--{self.box.runtime}={self.box.name if name is None else name}",
             f"--client-xpra-dir={self.directory}",
             *options,
             "--",
@@ -275,6 +345,7 @@ class Acceptance:
         *application: str,
         options: Sequence[str] = (),
         environment: Mapping[str, str] | None = None,
+        name: str | None = None,
     ) -> subprocess.Popen[bytes]:
         with log.open("wb") as stream:
             return subprocess.Popen(
@@ -283,6 +354,7 @@ class Acceptance:
                     "--log-level=info",
                     *options,
                     application=application,
+                    name=name,
                 ),
                 stdin=subprocess.DEVNULL,
                 stdout=stream,
@@ -291,9 +363,13 @@ class Acceptance:
                 start_new_session=True,
             )
 
-    def window(self, log: Path) -> subprocess.Popen[bytes]:
+    def window(
+        self, log: Path, *options: str, name: str | None = None
+    ) -> subprocess.Popen[bytes]:
         """Start the window and return once its pixels are on the screen."""
-        process = self.background(log, "python3", "-c", WINDOW)
+        process = self.background(
+            log, "python3", "-c", WINDOW, options=options, name=name
+        )
         try:
             wait(
                 lambda: (
@@ -312,6 +388,130 @@ class Acceptance:
         while left := self.box.processes():
             require(time.monotonic() < deadline, f"processes remained:\n{left}")
             time.sleep(0.5)
+        wait(lambda: not self.shared(), f"shared memory remained: {self.shared()}")
+
+    def shared(self) -> list[str]:
+        """Return every trace of shared memory outside open files."""
+        found = self.box.root(
+            "ls -d /run/elsewindow/shared-* /run/elsewindow/*/elsewindow-pixels-* "
+            "/run/user/*/elsewindow-pixels-* 2>/dev/null || true"
+        ).split()
+        if self.box.runtime == LXC:
+            devices = self.box.tool("config", "device", "list", self.box.name)
+            found += [name for name in devices.split() if "elsewindow-" in name]
+        return found
+
+    @staticmethod
+    def xpra_client(process: subprocess.Popen[bytes]) -> list[int]:
+        """Return the attached Xpra, which is a child of this Elsewindow."""
+        found = []
+        for path in Path("/proc").glob("[0-9]*"):
+            try:
+                command = (path / "cmdline").read_bytes()
+                parent = (path / "stat").read_text().rpartition(")")[2].split()[1]
+            except OSError:
+                continue
+            # Xpra rewrites its command line with spaces.
+            words = command.replace(b"\0", b" ").split(b" ")
+            if b"attach" in words and int(parent) == process.pid:
+                found.append(int(path.name))
+        return found
+
+    def last_picture(self) -> bool:
+        """Whether the last picture is there and nothing of the earlier ones."""
+        seen = self.screen.colours()
+        return FINAL in seen and not {COLOUR, OTHER} & set(seen)
+
+    def large_window(self, log: Path, *, stall: bool, shared: bool) -> bool:
+        """Show quick changes of a 4K window; return whether the last one arrived."""
+        self.box.root(f"rm -f {RAN}")
+        options = () if shared else ("--no-shared-memory",)
+        process = self.background(log, "python3", "-c", LARGE, options=options)
+        clients: list[int] = []
+        try:
+            wait(
+                lambda: (
+                    process.poll() is not None or self.screen.find(COLOUR) is not None
+                ),
+                "the large window did not appear",
+            )
+            clients = self.xpra_client(process)
+            require(bool(clients), "the attached Xpra was not found")
+            started = time.monotonic()
+            stopped = False
+            while not (drawn := self.box.root(f"cat {RAN}", check=False)):
+                elapsed = time.monotonic() - started
+                require(elapsed < STEP_TIMEOUT, "the updates did not end")
+                if stall and not stopped and elapsed > 6:
+                    # Until after the last change, which nothing would repair.
+                    stopped = True
+                    for client in clients:
+                        os.kill(client, signal.SIGSTOP)
+                time.sleep(1)
+            if stall:
+                require(stopped, "the updates ended too early")
+                time.sleep(1)
+                for client in clients:
+                    os.kill(client, signal.SIGCONT)
+            started = time.monotonic()
+            try:
+                wait(self.last_picture, "incomplete", 40)
+                complete = True
+            except LiveFailure:
+                complete = False
+            elapsed = time.monotonic() - started
+            require((SHARED in read(log)) is shared, "the wrong way of the pixels")
+            self.say(
+                f"4K window, {'shared memory' if shared else 'pipes'}, "
+                f"{'stalled' if stall else 'running'} client: {drawn} pictures, last picture "
+                f"{'complete' if complete else 'INCOMPLETE'} after {elapsed:.1f} s: "
+                f"{self.screen.colours()}"
+            )
+        except LiveFailure as error:
+            raise LiveFailure(f"{error}:\n{tail(log)}") from error
+        finally:
+            kill(process)
+            for client in clients:  # a stopped one could not notice that
+                with suppress(ProcessLookupError):
+                    os.kill(client, signal.SIGCONT)
+        self.nothing_left()
+        return complete
+
+    def shared_memory(self, log: Path) -> list[str]:
+        self.say("a 4K window shows its last picture, also after its client stalled")
+        problems = []
+        for shared, stall in ((True, False), (True, True), (False, True)):
+            if self.large_window(log, stall=stall, shared=shared):
+                continue
+            problems.append(
+                f"the last picture is incomplete (shared={shared}, stalled={stall})"
+            )
+
+        self.say("a session works without shared memory")
+        kill(self.window(log, "--no-shared-memory"))
+        require(
+            SHARED not in read(log),
+            "the option did not disable shared memory",
+        )
+        self.nothing_left()
+
+        if self.box.runtime == LXC:
+            self.say("the device of a lost session is removed, and no other")
+            lost = f"elsewindow-{'0' * 32}"
+            for name, source in (
+                (lost, "/nonexistent/elsewindow-shared-lost/pixels"),
+                ("other", "/etc/hostname"),
+            ):
+                self.box.tool(
+                    *("config", "device", "add", self.box.name, name, "disk"),
+                    *(f"source={source}", f"path=/mnt/{name}", "required=false"),
+                )
+            kill(self.window(log))
+            self.nothing_left()
+            devices = self.box.tool("config", "device", "list", self.box.name).split()
+            require("other" in devices, f"a foreign device was removed: {devices}")
+            self.box.tool("config", "device", "remove", self.box.name, "other")
+        return problems
 
     def accept(self) -> None:
         user = f"--user={ACCOUNT}"
@@ -324,15 +524,7 @@ class Acceptance:
         output = self.refused("--user=nobody-here")
         require("container_account_missing" in output, output)
         output = self.refused("--user=root")
-        require(
-            "container_account_required" in output
-            and f"({ACCOUNT}" in output.replace("(ubuntu, ", "(")
-            and "useradd" in output,
-            output,
-        )
-        if self.box.runtime == LXC:
-            output = self.refused()
-            require("container_account_required" in output, output)
+        require("container_account_required" in output and "--user" in output, output)
 
         self.say("the first start brings everything a bare container lacks")
         python = self.box.root("command -v python3 || true")
@@ -358,6 +550,7 @@ class Acceptance:
         self.say("a window appears and takes a click")
         self.box.root(f"rm -f {RAN}")
         process = self.window(log)
+        require(SHARED in read(log), f"the pixels used no shared memory:\n{tail(log)}")
         spot = self.screen.find(COLOUR)
         assert spot is not None
         self.screen.click(*spot)
@@ -374,10 +567,11 @@ class Acceptance:
             "the runtime directory did not become private again",
         )
 
+        problems = self.shared_memory(log)
+
         self.say("an application that gives up at once is explained")
-        # Podman's container names its own account, so nobody has to select it.
-        selected = (user,) if self.box.runtime == LXC else ()
-        _status, output = self.run(*selected, application=("/bin/sh", "-c", "exit 3"))
+        # The container names its own account, or root, which means this account.
+        _status, output = self.run(application=("/bin/sh", "-c", "exit 3"))
         require("has a Wayland display and no X11" in output, output[-6000:])
 
         self.persistence(user)
@@ -402,6 +596,38 @@ class Acceptance:
             status == 1 and "stopped or closed the session" in tail(log),
             f"the lost container was not reported ({status}):\n{tail(log)}",
         )
+        self.lifecycle(log)
+        # Last, so that the other results are known too.
+        require(not problems, "; ".join(problems))
+
+    def lifecycle(self, log: Path) -> None:
+        """Show a window of a stopped container, and of one that did not exist."""
+        box = self.box
+        self.say("a stopped container is started, and stopped after a killed client")
+        require(box.status(box.name) == "stopped", "the container still runs")
+        kill(self.window(log))
+        wait(lambda: box.status(box.name) == "stopped", "the stop of the container")
+
+        self.say("a prepared image shows its window without a question and disappears")
+        box.publish()
+        name = f"{box.name}-new"
+        bounded = (
+            ("--container-option=--userns=auto:size=4096",)
+            if box.runtime == PODMAN
+            else ()
+        )
+        process = self.window(
+            log, f"--image={box.image_name()}", "--rm", *bounded, name=name
+        )
+        try:
+            require(SHARED in read(log), f"no shared memory:\n{tail(log)}")
+            require(box.status(name) == "running", "the new container does not run")
+            process.terminate()
+            process.wait(STEP_TIMEOUT)
+            require(not box.status(name), f"the container stayed:\n{tail(log)}")
+            require("removed the " in read(log), f"no end:\n{tail(log)}")
+        finally:
+            kill(process)
 
     async def sound(self, log: Path, *, persistent: bool) -> None:
         """Hear exactly what an application plays, also after a lost client."""
@@ -466,7 +692,7 @@ class Acceptance:
     def persistence(self, user: str) -> None:
         application = ("/bin/sh", "-c", f"echo $$ > {RAN}; exec sleep 3600")
         options = (user, "--persistent", "--log-level=info")
-        if self.box.runtime == PODMAN:
+        if self.box.runtime != LXC:
             self.say("without a user manager a persistent session becomes ordinary")
             _status, output = self.run(
                 *options, application=application, until=b"Xpra client attached"
@@ -501,8 +727,12 @@ def kill(process: subprocess.Popen[bytes]) -> None:
         process.wait()
 
 
+def read(log: Path) -> str:
+    return log.read_text(encoding="utf-8", errors="replace")
+
+
 def tail(log: Path) -> str:
-    text = log.read_text(encoding="utf-8", errors="replace")
+    text = read(log)
     return re.sub(r"[A-Za-z0-9+/=]{200,}", "<payload>", text)[-6000:]
 
 
@@ -524,12 +754,14 @@ def accept(runtime: str, system: str, standalone: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runtime", choices=(PODMAN, LXC), required=True)
+    parser.add_argument("--runtime", choices=(PODMAN, DOCKER, LXC), required=True)
     parser.add_argument("--standalone", type=Path, required=True)
     arguments = parser.parse_args()
     state = xpra_host.state("client", "~/.local/bin")
     lacking = [*state["missing"], *state["optional"]]
     lacking += [name for name in ("Xvfb", "pulseaudio", "pacat") if not which(name)]
+    if arguments.runtime == PODMAN and not which("catatonit"):
+        lacking.append("catatonit")  # for the first process of a new container
     if lacking:
         print(
             "container: this machine is the client and lacks: " + " ".join(lacking),

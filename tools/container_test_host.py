@@ -41,6 +41,7 @@ def commands(runtime: str, architecture: str, *, docker: bool) -> list[tuple[str
             "--no-install-recommends",
             *required,
             *optional,
+            *(("catatonit",) if runtime == "podman" else ()),
             "pulseaudio",
             "pulseaudio-utils",
             "xvfb",
@@ -62,7 +63,7 @@ def commands(runtime: str, architecture: str, *, docker: bool) -> list[tuple[str
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runtime", choices=("podman", "lxc"), required=True)
+    parser.add_argument("--runtime", choices=("podman", "docker", "lxc"), required=True)
     arguments = parser.parse_args()
     # A self-hosted runner is somebody's machine, too.
     if (

@@ -17,7 +17,7 @@ same SSH connection.
 
 - [Install and run Elsewindow](getting-started.md) between Debian 13 and Ubuntu
   26.04 hosts, amd64 or arm64.
-- Run an application of a [local Podman or LXD container](cli.md#local-containers)
+- Run an application of a [local Podman, Docker or LXD container](cli.md#local-containers)
   without SSH.
 - Hear the remote application with [`--audio`](cli.md#sound).
 - See how it provides [Xpra on both hosts](cli.md#xpra-on-both-hosts) at the start

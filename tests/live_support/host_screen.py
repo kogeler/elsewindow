@@ -12,6 +12,7 @@ import struct
 import subprocess
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 from types import TracebackType
 from typing import Self
@@ -88,6 +89,13 @@ class HostScreen:
             if self.colour(x, y) == colour
         ]
         return found[len(found) // 2] if len(found) >= 16 else None
+
+    def colours(self) -> dict[tuple[int, int, int], int]:
+        """Return the most frequent colours of the screen with their frequency."""
+        found = Counter(
+            self.colour(x, y) for y in range(0, HEIGHT, 8) for x in range(0, WIDTH, 8)
+        )
+        return dict(found.most_common(6))
 
     def click(self, x: int, y: int) -> None:
         x11 = ctypes.CDLL("libX11.so.6")

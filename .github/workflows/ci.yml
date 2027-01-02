@@ -305,6 +305,7 @@ jobs:
           - arm64
         runtime:
           - podman
+          - docker
           - lxc
         include:
           - architecture: amd64
@@ -322,6 +323,8 @@ jobs:
           python-version: "3.14"
       - name: Turn the runner into a client
         run: make container-test-host SYSTEM_PYTHON=python
+      - name: Create, start, stop, and remove containers
+        run: make container-lifecycle-test SYSTEM_PYTHON=python
       - name: Run applications of bare containers
         env:
           GITHUB_TOKEN: ${{ github.token }}

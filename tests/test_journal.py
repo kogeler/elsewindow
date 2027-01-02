@@ -29,7 +29,7 @@ import pytest
 from elsewindow import _persistent_agent as agent
 from elsewindow import journal
 from elsewindow import log_transport as transport
-from elsewindow.config import DEFAULT_GRACE_TIMEOUT
+from elsewindow.config import GRACE_TIMEOUT
 from tests.live_support import journal as live_journal
 from tests.live_support.journal import select_records
 from tests.live_support.process import LiveFailure
@@ -198,7 +198,7 @@ def test_public_environment_keeps_level_selection_out_of_xpra_internals(
 def test_xpra_waits_for_its_application_within_the_cleanup_grace() -> None:
     environment = journal.xpra_environment("warning")
     patience = int(environment["XPRA_TERMINATE_DELAY"]) / 1000
-    assert 1 < patience < DEFAULT_GRACE_TIMEOUT
+    assert 1 < patience < GRACE_TIMEOUT
 
 
 def test_client_terminal_uses_the_identical_filter_and_severity_stream(

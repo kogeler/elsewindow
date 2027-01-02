@@ -19,7 +19,12 @@ application's source tree.
   `session_bus.py` owns the private foreground remote notification bus.
   `quic.py` owns the opt-in QUIC data plane shared by both hosts: listener
   policy, TLS material, the one-time secret and the remote listener checks.
-  `container.py` owns local Podman and LXD containers in the place of an SSH host.
+  `container.py` owns local Podman, Docker and LXD containers in the place of an SSH host.
+  `container_guard.py` is the process that creates, starts, stops and removes them; it
+  imports only the standard library. `container_lifecycle.py` is the session's side of it,
+  and `container_options.py` owns the creation command and the refused options.
+  `shared_memory.py` owns the shared area of a container's pixels, and with it the one
+  device that an LXD container gets for a moment.
   `audio.py` owns the opt-in sound path on both hosts: the relay, the one forwarding
   request, the container's channel, and the remote directory.
   `desktop.py` owns optional desktop prerequisites and foreground portal helpers.
@@ -109,9 +114,10 @@ can override its alias, and a repeatable flag documents one list separator
 for its alias. Commands (`--help`, `--version`, `--diagnose`)
 and the application argv are not parameters and have no
 alias. A variable that Elsewindow sets for its own processes never uses an
-alias name. One exception keeps two hosts apart: an explicit `--ssh-alias` or
-`--host` drops the aliases of every option that describes the remote host.
-`--podman` and `--lxc` count as such a host.
+alias name. One exception keeps two hosts apart: an explicit `--ssh` drops the aliases of
+every option that describes the remote host. `--podman`, `--docker` and `--lxc` count as
+such a host. A flag never changes the meaning of another one, and behavior that is clear
+without a flag gets none.
 `elsewindow/cli.py` `parse_arguments` is the only reader of aliases. Add a
 flag, its alias, its default, and its `doc/cli.md` entry in one change. The only
 other environment inputs are the standard `GITHUB_TOKEN`, which goes to the GitHub API
@@ -127,10 +133,20 @@ alone, and `PULSE_SERVER`, which names the local sound server for `--audio`.
   a silent fallback to SSH. Control commands, logs, the heartbeat and
   persistent operations stay on the master in both transports.
 - A local container replaces the SSH host only through `ContainerMaster`, one `exec`
-  process for each channel. The container must exist and run. Never create, start, stop or
-  reconfigure it, mount anything, share a socket or open a port. Enter it as root only for the
-  runtime directory, consented packages and consented linger; the application never runs
-  as root. A container without systemd gets ordinary sessions only.
+  process for each channel. Only `container_guard.py` creates, starts, stops or removes one:
+  it stops only what its session started, and removes only what carries its session's mark
+  or an abandoned temporary container of the same user. `--image` only creates, an existing
+  container is never removed or configured anew, and the operator's creation options never
+  replace what Elsewindow decides. Elsewindow itself never
+  shares a socket or opens a port. The configuration of a container stays untouched except for the shared memory
+  of its pixels: LXD gets one new file, never a directory, as an optional disk device, only
+  until a process inside has opened it, and a process that outlives Elsewindow removes it. Podman
+  gets an open descriptor and no mount. `shared_memory.py` owns the first release of the fork that may
+  share memory; it is a limit of the product and no pin. Docker's own account with the operator's numbers
+  creates the memory. Without shared memory, warn and use the pipes. Enter it as
+  root only for the wait after a start, the runtime directory, this file, a consented account, consented
+  packages and consented linger; the
+  application never runs as root. A container without systemd gets ordinary sessions only.
 - Forward sound only with `--audio`: one Unix socket through the owned master, never through
   Xpra, TCP or another connection. Only `audio.control_argv` may omit `ClearAllForwardings`,
   and only together with `-F none`, since the operator's configuration can name forwardings of
@@ -257,8 +273,8 @@ alone, and `PULSE_SERVER`, which names the local sound server for `--audio`.
   that version and those code paths in the probe, instead of shipping the
   application into an image.
 - `make container-test` is the one gate whose client is the machine itself, because its
-  Podman or LXD is a part of the tested path. It names missing packages and never
-  installs them; `make container-test-host` does, and only on a GitHub runner. LXD is
+  container system is a part of the tested path, like `make container-lifecycle-test`, which needs no screen. It names missing packages and never
+  installs them; `make container-test-host` does, and only on a GitHub runner. Docker and LXD are
   tested only in CI, on both architectures like Podman. Its snap and images follow
   channels: the image server keeps only the latest builds, so a pinned one would soon be gone.
 - Provisioning acceptance and image preparation resolve exactly the release
@@ -376,6 +392,7 @@ make smoke
 make reproducibility-standalone
 make live-preflight
 make live-test
+make container-lifecycle-test
 make container-test
 ```
 

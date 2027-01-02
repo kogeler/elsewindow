@@ -13,13 +13,13 @@ Choose one SSH host or one [local container](#local-containers), then put the re
 executable and its arguments after `--`:
 
 ```bash
-elsewindow [OPTIONS] --ssh-alias ALIAS -- APP [ARG ...]
-elsewindow [OPTIONS] --host HOST --user USER [--port PORT] -- APP [ARG ...]
-elsewindow [OPTIONS] --podman CONTAINER [--user USER] -- APP [ARG ...]
-elsewindow [OPTIONS] --lxc CONTAINER [--user USER] -- APP [ARG ...]
+elsewindow [OPTIONS] --ssh [USER@]HOST [--port PORT] -- APP [ARG ...]
+elsewindow [OPTIONS] --podman NAME [--user USER] -- APP [ARG ...]
+elsewindow [OPTIONS] --podman [NAME] --image IMAGE [--rm] [--user USER] -- APP [ARG ...]
 ```
 
-For a container, "remote host" in this reference means the container.
+`--docker` and `--lxc` stand in the place of `--podman` in the same way. For a container,
+"remote host" in this reference means the container.
 
 All Elsewindow options go before the application. Values after `--` belong to
 the application, even when they look like Elsewindow flags. Quote arguments
@@ -44,21 +44,25 @@ are checked against the current CLI parser by the test suite.
 | `-h`, `--help` | — | — | Print help and exit without starting a session. |
 | `--version` | — | — | Print the Elsewindow version and exit. |
 | `--diagnose` | — | disabled | Report packaged identities and local prerequisites without connecting. |
-| `--ssh-alias` | `ELSEWINDOW_SSH_ALIAS` | — | Select a trusted OpenSSH host alias. |
-| `--host` | `ELSEWINDOW_HOST` | — | Select a direct remote hostname or IP address; requires `--user`. |
-| `--podman` | `ELSEWINDOW_PODMAN` | — | Select a running [local Podman container](#local-containers) instead of an SSH host. |
-| `--lxc` | `ELSEWINDOW_LXC` | — | Select a running [local LXD container](#local-containers) instead of an SSH host. |
-| `--user` | `ELSEWINDOW_USER` | — | Select the remote login user for `--host`, or the account inside a container. |
-| `--port` | `ELSEWINDOW_PORT` | `22` | Select the direct SSH port; alias ports come from OpenSSH configuration. |
+| `--ssh` | `ELSEWINDOW_SSH` | — | Select an [SSH host](#ssh-host): a name of your OpenSSH settings, or `USER@HOST`. |
+| `--podman` | `ELSEWINDOW_PODMAN` | — | Select a [local Podman container](#local-containers) instead of an SSH host. The name is optional with `--image`. |
+| `--docker` | `ELSEWINDOW_DOCKER` | — | Select a [local Docker container](#local-containers) in the same way. |
+| `--lxc` | `ELSEWINDOW_LXC` | — | Select a [local LXD container](#local-containers) in the same way. |
+| `--image` | `ELSEWINDOW_IMAGE` | — | [Create a new container](#new-containers) from this image and stop it at the end. |
+| `--rm`, `--no-rm` | `ELSEWINDOW_RM` | disabled | Remove the container that `--image` created at the end. |
+| `--container-option` | `ELSEWINDOW_CONTAINER_OPTION` | — | Pass one [option of the container system](#container-options) to the creation; repeat as needed. |
+| `--user` | `ELSEWINDOW_USER` | — | Select the [account](#accounts) inside a container. |
+| `--port` | `ELSEWINDOW_PORT` | `22` | Select the SSH port of `--ssh USER@HOST`. Without a user the port comes from your OpenSSH settings. |
 | `--env` | `ELSEWINDOW_ENV` | — | Set an application variable with `NAME=VALUE`, or copy a named local variable; repeat as needed. |
-| `--encoding-profile` | `ELSEWINDOW_ENCODING_PROFILE` | `rgb` | Select a reviewed pixel transport profile. |
+| `--encoding-profile` | `ELSEWINDOW_ENCODING_PROFILE` | `rgb` | Select a reviewed pixel transport profile. A container with [shared memory](#shared-memory) needs none. |
 | `--network-profile` | `ELSEWINDOW_NETWORK_PROFILE` | `gigabit_lan` | Select the attaching client's quality and network policy. |
 | `--clipboard` | `ELSEWINDOW_CLIPBOARD` | `both` | Select clipboard synchronization on both peers. |
 | `--transport` | `ELSEWINDOW_TRANSPORT` | `ssh` | Select the Xpra data transport: the owned SSH master or a QUIC listener. |
 | `--quic-ports` | `ELSEWINDOW_QUIC_PORTS` | `14600-14615` | Select the remote UDP ports a new QUIC listener tries in order. |
 | `--quic-bind` | `ELSEWINDOW_QUIC_BIND` | — | Restrict a new QUIC listener to literal remote addresses; repeat as needed. Without it, every IPv4 and IPv6 address. |
-| `--quic-host` | `ELSEWINDOW_QUIC_HOST` | — | Select the host the client reaches over QUIC instead of the SSH host or alias `HostName`. |
+| `--quic-host` | `ELSEWINDOW_QUIC_HOST` | — | Select the host the client reaches over QUIC instead of the SSH host or its OpenSSH `HostName`. |
 | `--audio`, `--no-audio` | `ELSEWINDOW_AUDIO` | disabled | [Play the application's sound](#sound) here. Gives the remote account the whole local sound server, including the microphone. |
+| `--shared-memory`, `--no-shared-memory` | `ELSEWINDOW_SHARED_MEMORY` | enabled | Pass the pixels of a local container through [shared memory](#shared-memory). Without effect for an SSH host. |
 | `--client-xpra-dir` | `ELSEWINDOW_CLIENT_XPRA_DIR` | `~/.local/bin` | [Directory](#directories) of the standalone Xpra on the client. |
 | `--server-xpra-dir` | `ELSEWINDOW_SERVER_XPRA_DIR` | `~/.local/bin` | [Directory](#directories) of the standalone Xpra on the remote host. |
 | `--xpra-upgrade` | `ELSEWINDOW_XPRA_UPGRADE` | — | Put the newest Xpra release, or the one named by the value, [on both hosts](#releases-and-updates). |
@@ -66,11 +70,6 @@ are checked against the current CLI parser by the test suite.
 | `--log-level` | `ELSEWINDOW_LOG_LEVEL` | `warning` | Select one Elsewindow/Xpra logging policy on both hosts and for local terminal output. |
 | `--connect-timeout` | `ELSEWINDOW_CONNECT_TIMEOUT` | `120` s | Limit startup of the owned SSH master, including authentication. |
 | `--ready-timeout` | `ELSEWINDOW_READY_TIMEOUT` | `45` s | Limit waiting for the owned remote Xpra session to become ready. |
-| `--probe-timeout` | `ELSEWINDOW_PROBE_TIMEOUT` | `8` s | Limit an individual remote session-metadata readiness probe. |
-| `--poll-interval` | `ELSEWINDOW_POLL_INTERVAL` | `1` s | Set the readiness and persistent-service observation interval. |
-| `--heartbeat-interval` | `ELSEWINDOW_HEARTBEAT_INTERVAL` | `10` s | Set the ordinary session's ownership-heartbeat interval. |
-| `--lease-timeout` | `ELSEWINDOW_LEASE_TIMEOUT` | `45` s | Set how long an ordinary remote supervisor may wait without a valid heartbeat. |
-| `--cleanup-grace` | `ELSEWINDOW_CLEANUP_GRACE` | `5` s | Allow graceful termination of the ordinary remote process group before forced cleanup. |
 
 ## Environment Aliases
 
@@ -80,13 +79,13 @@ upper case, with dashes replaced by underscores. An explicit option always
 wins over its alias, and the alias wins over the built-in default:
 
 ```bash
-export ELSEWINDOW_SSH_ALIAS=workstation ELSEWINDOW_ENCODING_PROFILE=h264
+export ELSEWINDOW_SSH=workstation ELSEWINDOW_ENCODING_PROFILE=h264
 elsewindow -- xterm
 elsewindow --encoding-profile rgb -- xterm
 ```
 
 An alias is validated exactly like its option, while the command line is
-parsed: an invalid value, including an empty one, is an error that names the
+parsed: an invalid value, mostly also an empty one, is an error that names the
 variable and the reason. A set alias is never treated as absent. `--help` also
 describes the alias rule.
 
@@ -97,12 +96,15 @@ describes the alias rule.
   the whole alias instead of adding to it.
 - `ELSEWINDOW_QUIC_BIND` holds one or more `--quic-bind` addresses separated
   by commas. Any `--quic-bind` option replaces the whole alias.
-- The remote host is replaced as a whole: if `--ssh-alias`, `--host`, `--podman` or
-  `--lxc` is given, the aliases of these four, `--user`, `--port`,
-  `--quic-host`, `--quic-bind`, and `--server-xpra-dir` are ignored without
-  validation, so an exported account, address, or directory for one host never
-  applies to another. Any other option of
-  this group replaces only its own alias.
+- `ELSEWINDOW_CONTAINER_OPTION` holds one option per line. Any `--container-option`
+  replaces the whole alias.
+- `ELSEWINDOW_PODMAN`, `ELSEWINDOW_DOCKER` and `ELSEWINDOW_LXC` may be empty, which
+  means the option without a name.
+- The remote host is replaced as a whole: if `--ssh`, `--podman`, `--docker` or
+  `--lxc` is given, the aliases of these four, `--image`, `--rm`, `--container-option`,
+  `--user`, `--port`, `--quic-host`, `--quic-bind`, and `--server-xpra-dir` are ignored
+  without validation, so an exported account, address, or directory for one host never
+  applies to another. Any other option of this group replaces only its own alias.
 - `--diagnose` does not read the aliases of those options,
   `ELSEWINDOW_ENV`, or `ELSEWINDOW_XPRA_UPGRADE`, so an exported session alias, even an invalid one, does not
   block it.
@@ -113,7 +115,7 @@ Repeat `--env NAME=VALUE` to set variables for the remote application, or use
 `--env NAME` to copy an existing local variable before opening SSH:
 
 ```bash
-elsewindow --ssh-alias workstation \
+elsewindow --ssh workstation \
   --env APP_MODE=debug --env 'APP_LABEL=one two' --env LANG -- xterm
 ```
 
@@ -217,7 +219,7 @@ Elsewindow creates it when needed. A directory is an absolute path or starts wit
 characters, or `..`. Quote a `~` for the server, because your own shell expands it otherwise:
 
 ```bash
-elsewindow --ssh-alias workstation --server-xpra-dir '~/tools' -- xterm
+elsewindow --ssh workstation --server-xpra-dir '~/tools' -- xterm
 ```
 
 The account must be able to write there. `PATH` is not searched, so another Xpra on
@@ -249,21 +251,22 @@ to have a rule without a password.
 APT can only add packages here: an installation that would remove one is refused.
 Elsewindow adds no package sources and removes nothing.
 
-## SSH Authority
+## SSH Host
 
-`--ssh-alias ALIAS` uses a trusted OpenSSH configuration entry, including its
-user, port, identity, host-key policy, and supported authentication setup.
-Do not combine it with `--host`, `--user`, or a direct port override. Configure
-an alias's port in OpenSSH itself.
+| Value | Connection |
+|---|---|
+| `--ssh NAME` | OpenSSH itself finds the user, the port, the key and the address in your settings (`~/.ssh/config`). |
+| `--ssh USER@HOST` | This user on this host, at port 22 or at the one of `--port`. |
 
-Alternatively, use `--host HOST --user USER`. The host is a hostname or IP
-address, not an SSH URI or a combined `user@host` string. `--port PORT` accepts
-an integer from 1 through 65,535 and defaults to 22 in direct mode. IPv6
-addresses must be unbracketed.
+`HOST` is a hostname or an IP address, not an SSH URI. An IPv6 address has no brackets and needs
+the form with a user. `--port` accepts an integer from 1 through 65,535.
+
+With `USER@HOST` the port of your OpenSSH settings does not apply, even if `HOST` has an
+entry there, but other settings such as keys do. Use the name alone, or add `--port`.
 
 ```bash
-elsewindow --ssh-alias workstation -- xterm
-elsewindow --host host.example --user desktop-user --port 2222 -- xterm
+elsewindow --ssh workstation -- xterm
+elsewindow --ssh desktop-user@host.example --port 2222 -- xterm
 ```
 
 Both forms perform one deliberate authentication and use only channels backed
@@ -274,52 +277,197 @@ See the [security model](security.md) for the fixed SSH isolation policy.
 
 ## Local Containers
 
-`--podman CONTAINER` and `--lxc CONTAINER` run an application of a container on this
-machine and show its windows here. The container must exist and run already; Elsewindow
-neither creates, starts, stops nor reconfigures it. It needs no SSH server, open port,
-shared socket, or mounted directory:
+`--podman`, `--docker` and `--lxc` run an application of a container on this machine and show its
+windows here. The application has to be in the container already. It needs no SSH server, open
+port, shared socket, or mounted directory:
 
 ```bash
-elsewindow --podman toolbox --user app -- xterm
-elsewindow --lxc workstation --user app -- xterm
+elsewindow --podman toolbox -- xterm
+elsewindow --docker toolbox --user me -- xterm
+elsewindow --lxc workstation -- xterm
 ```
 
+| The container | `--podman NAME` | `--podman NAME --image IMAGE` |
+|---|---|---|
+| runs | is used, and keeps running afterwards | error: the name is taken |
+| is stopped | is started, and stopped at the end | error: the name is taken |
+| does not exist | error | is created, and stopped at the end |
+| is paused, or in another state | error | error: the name is taken |
+
+What Elsewindow starts, it also stops, even after it was killed. If other Elsewindow sessions of your
+account still use the container, it stops after the last one. Elsewindow cannot see your own
+`podman exec` or the sessions of other accounts of this machine; those end with the container.
+If the container cannot be stopped, a warning names it, in the system journal if Elsewindow has ended
+by then. Everything that starts with the container by itself starts here, too. If this machine shuts down during a
+session, LXD can take the started container for one that always runs, and start it at the next boot; stop it then. A container that its
+runtime would remove at its stop is not started.
+
 - **Runtimes.** `--podman` uses the `podman` command of your account, so a rootless
-  container must be your own. `--lxc` uses LXD's `lxc` command, for which your account
-  needs access to LXD, usually the `lxd` group. That access is equivalent to root on this
-  machine, with or without Elsewindow. Classic LXC (`lxc-attach`), Incus, LXD remotes and
-  remote Podman services are not supported.
+  container must be your own. `--docker` needs the group `docker`, and `--lxc`, which is LXD's
+  command, usually the group `lxd`. Either group is equivalent to root on this
+  machine, with or without Elsewindow. Only the local service is used: a Docker behind a network
+  address, LXD remotes and remote Podman services are refused or not supported, and so are classic
+  LXC (`lxc-attach`) and Incus.
 - **System.** The container runs Debian 13 or Ubuntu 26.04, like any
   [remote host](#xpra-on-both-hosts), and gets the same Xpra release as this machine.
   It downloads its own build and therefore needs network access for the first start and for
   updates, but not for later sessions.
-- **Account.** `--user` names an account of the container. Without it, Podman's
-  configured user of the container applies, and root for LXD. Root is refused with
-  `container_account_required`, because Xpra treats a server of root as a system service.
-  The message names the ordinary accounts of the container and the command that creates
-  one.
+- **Application.** Elsewindow looks for the application first. If its account cannot run it, the session
+  ends with `application_missing` before anything is installed.
 - **Packages.** Elsewindow asks before it installs [missing packages](#system-packages),
   as for any host, and does that as the container's root, without `sudo`. A bare container
   often lacks `python3` too, which is a question of its own before. The packages are lost
   when the container is created anew from its image.
-- **Changes.** Apart from these packages and Xpra, a session creates only the private
-  directory `/run/elsewindow/UID`, which serves as `XDG_RUNTIME_DIR` of the application.
-- **Persistence.** [`--persistent`](#persistent) needs a systemd user manager in the
-  container. LXD containers usually run systemd. Most Podman containers do not; there the
-  session warns and becomes an ordinary one.
-- **Transport.** The Xpra data travels through the standard streams of `podman exec` or
-  `lxc exec`. `--transport=quic` and `--port` are refused.
+- **Changes.** Apart from an [account](#accounts), these packages and Xpra, a session creates only
+  the private directory `/run/elsewindow/UID`, which serves as `XDG_RUNTIME_DIR` of the application. An
+  LXD container also gets a device for a moment at the start, for the [shared memory](#shared-memory).
+- **Persistence.** [`--persistent`](#persistent) needs a container that runs by itself: a stopped
+  one, one from `--image`, and one that runs only for another Elsewindow session are refused,
+  because their stop would end the application. It also needs a systemd user manager in the
+  container. LXD containers usually run systemd. Most Podman and Docker containers do not; there
+  the session warns and becomes an ordinary one.
+- **Transport.** The pixels go through [shared memory](#shared-memory), everything else
+  through the standard streams of the runtime's `exec`. `--transport=quic` and `--port`
+  are refused.
+
+Starting, stopping and creating a container, and `--persistent`, need a private `XDG_RUNTIME_DIR`, which
+every desktop session has. Without it a session in a running container warns that other ones do not see it.
+
+### Accounts
+
+Xpra cannot serve applications of root, so the application always runs as an ordinary account:
+
+| `--user` | The container's own user | Account |
+|---|---|---|
+| given | any | the given one; root is refused. For a number without an entry, `app` is created with it |
+| absent | an ordinary account | that one |
+| absent | a number without an entry | `app`, created with this number |
+| absent | root, which LXD always has | `app` |
+
+If the account does not exist, Elsewindow asks whether to create it. It gets a home and no
+password, and it stays as long as the container. After another answer than `y` or `yes`, or without a
+terminal, the session ends with `container_account_missing` and the command that creates the
+account, and the container is unchanged. Other accounts of the container are never tried.
+
+In Docker a new account gets the numeric user and group ID of your own one if both are free, because
+only then they can use [shared memory](#shared-memory).
+
+### New Containers
+
+`--image` always creates a new container; the image is downloaded if necessary. Nothing that exists is
+touched: a taken name ends the start with `container_exists`.
+
+```bash
+elsewindow --podman games --image my-games -- game    # created once, then stopped
+elsewindow --podman games -- game                     # started again
+elsewindow --docker --image my-games --rm -- game     # a new one each time, removed afterwards
+elsewindow --lxc --image ubuntu:26.04 -- xterm
+```
+
+- **Application.** `--` has to stand before it, because a word behind `--podman` is the name.
+- **Name.** Without a name the container gets a random one, `elsewindow-` and ten characters. Each start
+  creates another one then. The name and the option for its next start are printed.
+- **End.** The container is stopped and stays. With `--rm` it is removed, also after Elsewindow was
+  killed; what a power failure leaves, the next start with `--image` removes. Without `--rm` a
+  container whose application never started is removed as well, unless another session used it. LXD
+  does not start such containers at boot.
+- **Main process.** In Podman and Docker it is `sleep infinity` below a small init process. The image's own
+  command and entry point do not run, so services of the image do not start. Podman needs the package
+  `catatonit` on this machine for the init process. An LXD container starts its system as
+  always, and Elsewindow waits for it.
+- **Rights.** Elsewindow itself adds no mounts, ports, devices or privileges.
+
+A new container has no account, packages or Xpra, so with `--rm` every start would ask and download
+again. Prepare an image once: start without `--rm`, answer the questions, and save the stopped container.
+
+```bash
+elsewindow --podman setup --image my-games -- game
+podman commit setup my-games-ready      # docker commit; for LXD: lxc publish setup --alias=...
+elsewindow --podman --image my-games-ready --rm -- game
+```
+
+### Container Options
+
+`--container-option` passes an option of `podman create`, `docker create` or `lxc init` to the creation. It
+needs `--image`: the options of an existing container cannot change.
+
+```bash
+elsewindow --docker --image my-games --rm \
+  --container-option=--gpus=all \
+  --container-option=--volume=/data/games:/games:ro -- game
+elsewindow --lxc box --image my-apps \
+  --container-option=--config=limits.memory=4GiB -- xterm
+```
+
+Each one is a single long option, with its value behind `=`. Short options such as `-v` and values
+as separate words are refused. What Elsewindow decides itself is refused, too: the
+name, the image, the removal and restart, the user and working directory, the main process with its
+terminal and signals, other machines or storage of the runtime, containers that start along (`--requires`), and labels
+or LXD settings of the name `elsewindow`.
+
+Before its first start the new container is compared with what Elsewindow asked for. If an option or an
+LXD profile changed that, or mounts something at `/run` or `/run/elsewindow`, the container is removed and the
+session ends with `container_create_failed`.
+
+- **Variables.** `--container-option=--env=NAME=VALUE`, in LXD `--config=environment.NAME=VALUE`, sets a variable
+  for the whole container and for its life. [`--env`](#application-environment) sets one for the application of
+  this session, and wins if both name the same variable.
+- **Risks.** Options such as `--privileged` or `--volume=/:/host` are your decision. They give a
+  container the same rights as the command of its runtime would.
+- **Secrets.** Messages of Elsewindow and its journal name options without their values. The
+  runtime's own message appears in the terminal as it is.
 
 [`--audio`](#sound) works here as with an SSH host. These errors belong to containers alone:
 
 | Code | Meaning |
 |---|---|
-| `container_unavailable` | The container does not exist or run, or your account cannot use its runtime. |
-| `container_account_missing` | The container has no such account. |
+| `container_unavailable` | The container does not exist or cannot be started, or your account cannot use its runtime. |
+| `container_exists` | `--image` names a container that exists already. |
+| `container_create_failed` | The runtime did not create the container, or an option changed what Elsewindow decides. |
+| `container_start_failed` | The container did not start, or its main process ended at once. |
+| `container_persistence_refused` | `--persistent` needs a container that runs by itself. |
+| `container_account_missing` | The container has no such account, and it was not created. |
+| `application_missing` | The account cannot run the application, or the container does not have it. |
 | `container_account_required` | Root was selected, which cannot run applications here. |
 | `container_failed` | The container runs, but did not answer in time or could not prepare the session. |
 
 If the container stops, the session ends with `connection_lost`.
+
+### Shared Memory
+
+The container and your desktop are on the same machine, so its windows need no network encoding. By
+default Xpra in the container puts the finished pixels into memory that both sides share, and
+the local Xpra draws them from there. Nothing is compressed, and the picture is exact. In a test
+with a changing 4K window this took less than half of the CPU time of the compressed way.
+
+**No encoding profile applies then**, not even an explicit `--encoding-profile h264`.
+`--no-shared-memory` turns shared memory off, and the pixels go through the `exec` channel as the
+[encoding profile](#encoding-profile) says. The same happens, with a warning, if shared memory is not
+available, for example because a restricted LXD project forbids disk devices, or because the account
+in Docker's container has other numbers than yours. Both sides need the fork's Xpra `8.0-r44916-8` or
+newer: an older one could leave an old picture in a large window after the local Xpra had hung for a few
+seconds, so Elsewindow does not use shared memory with it. `--xpra-upgrade` updates both sides.
+
+Each attached session takes 256 MB of memory. Of this machine the container gets only this area, which
+holds nothing but the pixels of its own windows:
+
+- **Podman** receives it as an open file. The configuration of the container does not change.
+- **Docker** has no such way, but an account of the container with your own user and group ID can create
+  the memory, which Elsewindow then opens. The configuration does not change either. The memory
+  counts towards a limit of the container; if that leaves less than 512 MB, shared memory is not used. Docker Desktop,
+  rootless Docker and `userns-remap` work without shared memory.
+- **LXD** has other user numbers. Elsewindow attaches one file, never a directory, as a disk device named
+  `elsewindow-` and a random number. As soon as a process in the container has opened the file, before a
+  window appears, the device and the file's name are removed; an open file works without them. The
+  file lies in `XDG_RUNTIME_DIR`, whose size is often a tenth of this machine's memory. Without 256 MB of free space
+  there the session has no shared memory.
+
+The device is removed even if Elsewindow is killed at that moment. Only a power failure just then can leave
+it in the container's configuration. It does not keep the container from starting, and the next
+session removes it. If LXD refuses the removal, a warning names the command for it.
+
+The [architecture](architecture.md#shared-memory-of-the-pixels) and the
+[security model](security.md) explain the details.
 
 ## Profiles And Clipboard
 
@@ -340,7 +488,8 @@ zoom or extra Elsewindow CLI switch for these ordinary GUI features. See the
 ### Encoding Profile
 
 `--encoding-profile PROFILE` selects the pixel transport used by both peers.
-The default is `rgb`.
+The default is `rgb`. It applies to SSH hosts, and to a local container only without
+[shared memory](#shared-memory).
 
 <!-- BEGIN GENERATED XPRA ENCODING PROFILES -->
 | CLI value | Canonical transport and policy |
@@ -404,7 +553,7 @@ narrower policy when data must not cross that trust boundary. See the [security 
 [clipboard logging](#log-level) before debugging with sensitive data.
 
 ```bash
-elsewindow --ssh-alias workstation --encoding-profile h264 \
+elsewindow --ssh workstation --encoding-profile h264 \
   --network-profile mobile_5g --clipboard=to-server \
   -- /opt/application/bin/application
 ```
@@ -429,7 +578,7 @@ QUIC is opt-in. A failed QUIC connection is an error; Elsewindow never falls
 back to SSH silently. Choose `--transport=ssh` explicitly instead.
 
 ```bash
-elsewindow --transport quic --ssh-alias workstation -- xterm
+elsewindow --transport quic --ssh workstation -- xterm
 ```
 
 ### QUIC Listener
@@ -462,7 +611,7 @@ Each new QUIC session starts its own listener on the remote host:
   session fails with `quic_bind_unavailable`.
 - **Client host.** The client connects to `--quic-host` when it is given.
   Otherwise it connects to the `HostName` that OpenSSH resolves for the SSH
-  target (`ssh -G`, which does not connect), for `--ssh-alias` and `--host`
+  target (`ssh -G`, which does not connect), for both forms of `--ssh`
   alike, because OpenSSH configuration applies to both. A target that OpenSSH
   reaches through `ProxyJump` or `ProxyCommand`, or whose `HostName` is not a
   plain unscoped address or name, requires `--quic-host`; otherwise the
@@ -491,8 +640,7 @@ Before it attaches, Elsewindow requires the remote account's UDP sockets on the
 listener's port to be exactly the planned addresses; the verified server
 command binds no TCP port. QUIC keepalive packets travel every 10 seconds, so
 an idle session is not closed. Waiting for the attach to be listed uses
-`--ready-timeout`, `--probe-timeout` for each `xpra info` query, and
-`--poll-interval` between queries.
+`--ready-timeout`.
 
 QUIC needs UDP from the client to the selected remote port, through every
 firewall and NAT between the hosts. If the client cannot complete the QUIC
@@ -540,7 +688,7 @@ surface.
 this desktop. It is off by default:
 
 ```bash
-elsewindow --ssh-alias workstation --audio -- spotify
+elsewindow --ssh workstation --audio -- spotify
 elsewindow --podman toolbox --user app --audio -- spotify --ozone-platform=wayland
 ```
 
@@ -657,7 +805,7 @@ loss. In persistent mode, client exit and SSH loss leave the remote
 application running. Repeat the same invocation to resume it:
 
 ```bash
-elsewindow --persistent --ssh-alias workstation -- /opt/application/bin/application
+elsewindow --persistent --ssh workstation -- /opt/application/bin/application
 ```
 
 The session key uses the absolute remote executable invocation path and exact
@@ -747,7 +895,7 @@ identity is known, then writes them with that same ID. If startup fails before
 identification, its diagnostics use one unique invocation ID instead.
 
 ```bash
-elsewindow --log-level=debug-clipboard --ssh-alias workstation -- xterm
+elsewindow --log-level=debug-clipboard --ssh workstation -- xterm
 ```
 
 A persistent service retains its original level; reconnect with that same
@@ -757,30 +905,19 @@ logging protocol can be used; the client never silently replaces it. See
 [the system journal](xpra.md#system-journal) for reading records, session
 filters, availability requirements, and host-controlled retention.
 
-## Timeouts And Intervals
+## Timeouts
 
-All seven timing options in the [option table](#all-options) accept finite
-seconds from 0.1 through 900, inclusive. Fractional values are supported.
-`--lease-timeout` must be strictly greater than twice
-`--heartbeat-interval`. These values are validated before opening SSH.
+Both options accept finite seconds from 0.1 through 900, inclusive. Fractional values are supported.
 
-`--connect-timeout` applies to each new owned SSH master.
-`--ready-timeout` bounds the readiness-wait phase after the server or service
-has been started or selected; `--probe-timeout` limits each remote
-session-metadata query in that phase. They are not global launch deadlines:
-capability checks, persistent control operations, and linger consent have
-their own handling. `--poll-interval` controls readiness polling and repeated
-observation of a persistent service, not the Xpra frame rate.
+`--connect-timeout` applies to each new owned SSH master, including authentication, and to the
+entry into a running container. `--ready-timeout` bounds the wait for the remote Xpra after the server or
+service has been started or selected. They are not global launch deadlines:
+capability checks, persistent control operations, questions and the download of an image have
+their own handling. Neither enables reconnection.
 
-`--heartbeat-interval`, `--lease-timeout`, and `--cleanup-grace` govern the
-ordinary remote process group. Lease expiry leads to owned cleanup; the
-grace period allows termination before escalation. Within it the remote Xpra
-waits up to four seconds for the application and its desktop helpers, so a
-shorter grace can end a slow application by force. They do not configure
-the persistent service, although the same CLI validation still applies.
-Connection, readiness, and probe timeouts remain relevant to each persistent
-attach attempt. No timing option enables reconnection or extends ownership
-to unrelated resources.
+The other intervals are fixed. An ordinary session sends a heartbeat every 10 seconds; 45 seconds
+without one end the remote side, which then has 5 seconds before it is ended by force. Within
+them the remote Xpra waits up to four seconds for the application and its desktop helpers.
 
 See [errors and diagnostics](xpra.md#errors-and-diagnostics) for runtime
 failure codes and the [security model](security.md) for cleanup boundaries.
