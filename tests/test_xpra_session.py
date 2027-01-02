@@ -15,6 +15,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -554,6 +555,69 @@ async def test_readiness_uses_remote_metadata_without_an_xpra_client(
     monkeypatch.setattr(session, "_run_mux", wrong)
     with pytest.raises(SSHError, match="metadata does not match"):
         await session._wait_ready()
+
+
+def _answering_late(
+    session: XpraSession, monkeypatch: pytest.MonkeyPatch, seconds: float
+) -> list[float]:
+    """Let every remote command of the session take so long; return its limits."""
+    limits: list[float] = []
+
+    async def ready() -> None:
+        return None
+
+    async def run(_argv: list[str], timeout: float, _data: bytes | None = None) -> Any:
+        limits.append(timeout)
+        await asyncio.wait_for(asyncio.sleep(seconds), timeout)
+        return 0, b"", b""
+
+    session._remote_display = "wayland-3"
+    monkeypatch.setattr(session.master, "ensure_ready", ready)
+    monkeypatch.setattr(session.master, "command_argv", lambda program: [program])
+    monkeypatch.setattr(session, "_run_argv", run)
+    monkeypatch.setattr(session, "readiness_probe", lambda: "probe")
+    session.remote = SimpleNamespace(  # type: ignore[assignment]
+        returncode=None, stdout_head=b"", stdout_tail=session_module.BoundedTail()
+    )
+    return limits
+
+
+@pytest.mark.asyncio
+async def test_a_late_answer_does_not_end_the_wait_for_xpra(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = replace(_config(tmp_path), ready_timeout=10, probe_timeout=0.01)
+    session = XpraSession(config)
+    _answering_late(session, monkeypatch, 0.1)
+
+    await session._wait_ready()
+
+
+@pytest.mark.asyncio
+async def test_a_missing_answer_ends_the_wait_for_xpra_in_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = XpraSession(replace(_config(tmp_path), ready_timeout=0.1))
+    _answering_late(session, monkeypatch, 60)
+
+    with pytest.raises(SSHError) as raised:
+        await session._wait_ready()
+    assert raised.value.code == "xpra_ready_timeout"
+
+
+@pytest.mark.asyncio
+async def test_a_container_runtime_gets_more_time_for_its_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = XpraSession(_config(tmp_path))
+    limits = _answering_late(session, monkeypatch, 0)
+
+    await session._run_mux("true")
+    monkeypatch.setattr(session, "container", object())
+    await session._run_mux("true")
+    await session._run_mux("true", 3)
+    assert limits[0] < limits[1]
+    assert limits[2] == 3
 
 
 @pytest.mark.asyncio

@@ -289,7 +289,7 @@ class Remote:
             self.removed.append(data)
         return {}
 
-    async def attached(self) -> frozenset[str]:
+    async def attached(self, _timeout: float | None = None) -> frozenset[str]:
         return self.clients[0] if len(self.clients) == 1 else self.clients.pop(0)
 
 
@@ -869,7 +869,7 @@ async def test_attach_confirmation_survives_a_late_info_answer(
         frozenset({"b" * 32}),
     ]
 
-    async def attached() -> frozenset[str]:
+    async def attached(_timeout: float | None = None) -> frozenset[str]:
         answer = answers.pop(0)
         if isinstance(answer, SSHError):
             raise answer
