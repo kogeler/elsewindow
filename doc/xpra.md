@@ -93,9 +93,7 @@ live version, server-info, and detach commands, translating only the selected
 Wayland display, owned runtime paths, SSH URI, and mux wrapper. Before changing
 or reviewing an Xpra argument, first read both current `develop` files and
 compare the mirrors byte-for-byte; synchronize drift before changing the
-assembler. One difference is deliberate until the fork adopts it: the `strict-opengl` policy
-of the `rgb` transport, with which the client paints through OpenGL. Keep it when you copy the
-file, and drop this exception once the fork has it.
+assembler.
 
 The CLI reference owns the [encoding profiles](cli.md#encoding-profile) and
 [network profiles](cli.md#network-profile), including the tables checked

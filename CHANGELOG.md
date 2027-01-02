@@ -21,6 +21,8 @@ All notable changes to Elsewindow are documented here.
     container has opened it, before a window appears. The device is removed also if Elsewindow is
     killed meanwhile. After a power failure at that moment the next session removes it.
   - If shared memory is not available, the session warns and uses the encoding profile.
+  - Use the fork's Xpra `8.0-r44916-8` or newer, which `--xpra-upgrade` brings to both sides. With an
+    older one a large window can keep an old picture after the local Xpra has hung for a few seconds.
 
 ### Changed
 

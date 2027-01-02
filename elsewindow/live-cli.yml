@@ -62,6 +62,18 @@ server:
       - "--video-encoders=x264"
       - "--csc-modules=libyuv"
       - "--encodings=h264,webp,rgb"
+    # an encoder which accepts odd sizes:
+    video-vp9:
+      - "--video=yes"
+      - "--video-encoders=vpx"
+      - "--csc-modules=libyuv"
+      - "--encodings=vp9,webp,rgb"
+    # an encoder of pictures in the place of a video encoder:
+    video-webp:
+      - "--video=yes"
+      - "--video-encoders=webp"
+      - "--csc-modules=libyuv"
+      - "--encodings=webp,rgb"
     # the strict rgb transport for more than one client:
     shared:
       - "--sharing=yes"
@@ -70,6 +82,12 @@ server:
       - "--encodings=rgb"
     # its first update has to stay larger than what a client accepts at first:
     uncompressed:
+      - "--video-encoders=none"
+      - "--csc-modules=none"
+      - "--encodings=rgb"
+    # the strict rgb transport for a client on the same computer, which creates this file:
+    mmap:
+      - "--mmap=/dev/shm/xpra-mmap"
       - "--video-encoders=none"
       - "--csc-modules=none"
       - "--encodings=rgb"
@@ -153,6 +171,17 @@ client:
       - "--video-decoders=openh264"
       - "--csc-modules=libyuv"
       - "--encodings=h264,webp,rgb"
+    video-vp9:
+      - "--opengl=no"
+      - "--video=yes"
+      - "--video-decoders=vpx"
+      - "--csc-modules=libyuv"
+      - "--encodings=vp9,webp,rgb"
+    video-webp:
+      - "--opengl=no"
+      - "--video=yes"
+      - "--video-decoders=none"
+      - "--encodings=webp,rgb"
     shared:
       - "--sharing=yes"
       # The default: the client draws the title bars itself. It leaves them to the window manager when the size of the
@@ -164,6 +193,12 @@ client:
       - "--encodings=rgb"
     uncompressed:
       - "--compressors=none"
+      - "--opengl=no"
+      - "--video-decoders=none"
+      - "--csc-modules=none"
+      - "--encodings=rgb"
+    mmap:
+      - "--mmap=/dev/shm/xpra-mmap"
       - "--opengl=no"
       - "--video-decoders=none"
       - "--csc-modules=none"
