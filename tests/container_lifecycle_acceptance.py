@@ -390,10 +390,12 @@ async def interrupted_download(place: Place) -> None:
             stdout=asyncio.subprocess.DEVNULL,
             start_new_session=True,
         )
-        # No other step runs, so this is the server's work for this creation.
+        # LXD downloads the image within this operation. Others may run at any time.
         wait(
-            lambda: bool(place.tool("operation", "list", "--format=csv", check=False)),
-            "the download",
+            lambda: (
+                "Creating instance" in place.tool("operation", "list", "--format=csv")
+            ),
+            "the creation that downloads the image",
         )
         early = process.returncode is None and not place.status(name)
         process.kill()
