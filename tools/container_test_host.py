@@ -25,17 +25,20 @@ from elsewindow import xpra_host
 
 LXD_CHANNEL: Final = "6/stable"
 LXD_SOCKET: Final = "/var/snap/lxd/common/lxd/unix.socket"
+# A mirror may fail for a moment.
+APT_RETRIES: Final = ("-o", "Acquire::Retries=3")
 
 
 def commands(runtime: str, architecture: str, *, docker: bool) -> list[tuple[str, ...]]:
     """Return every command, each of which runs as root."""
     required, optional = xpra_host.packages("client", architecture)
     found: list[tuple[str, ...]] = [
-        ("apt-get", "update"),
+        ("apt-get", *APT_RETRIES, "update"),
         (
             "env",
             "DEBIAN_FRONTEND=noninteractive",
             "apt-get",
+            *APT_RETRIES,
             "install",
             "--yes",
             "--no-install-recommends",

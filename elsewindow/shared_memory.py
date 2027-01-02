@@ -31,7 +31,14 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 
-from .container import CLOSE_TIMEOUT, DOCKER, PODMAN, ContainerMaster, stop_process
+from .container import (
+    CLOSE_TIMEOUT,
+    COMMAND_TIMEOUT,
+    DOCKER,
+    PODMAN,
+    ContainerMaster,
+    stop_process,
+)
 from .container_lifecycle import Guard
 
 # Xpra drops an update that finds no room, so several 4K windows must fit at once.
@@ -44,7 +51,7 @@ STALE_SECONDS = 60.0
 PLACES = "/run/elsewindow"
 DEVICE_PREFIX = "elsewindow-"
 DEVICE_NAME = re.compile(rf"{DEVICE_PREFIX}[0-9a-f]{{32}}")
-STEP_TIMEOUT = 20.0
+DETACH_TIMEOUT = 20.0
 # The fork's release 8.0-r44916-8 is the first whose server handles a full area.
 FIRST_REVISION = (44916, 8)
 MAX_ERROR = 512
@@ -310,7 +317,7 @@ class SharedPixels:
     async def open(self) -> None:
         """Bring the area to both sides, or explain why that is impossible."""
         try:
-            async with asyncio.timeout(STEP_TIMEOUT):
+            async with asyncio.timeout(COMMAND_TIMEOUT):
                 runtime = self.container.spec.runtime
                 if runtime == PODMAN:
                     await self._hand_over()
@@ -494,7 +501,7 @@ class SharedPixels:
         command = f"lxc config device remove {self.container.name} {self._device}"
         try:
             # It goes on by itself if this is not enough, so it is never killed.
-            async with asyncio.timeout(STEP_TIMEOUT):
+            async with asyncio.timeout(DETACH_TIMEOUT):
                 reason = _printable(await guard.errors())
                 status = await guard.wait()
         except TimeoutError:

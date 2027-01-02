@@ -4,8 +4,8 @@
 
 set -euo pipefail
 
-apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install --yes \
+apt-get -o Acquire::Retries=3 update
+DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install --yes \
     --no-install-recommends \
     dbus-user-session \
     iproute2 \

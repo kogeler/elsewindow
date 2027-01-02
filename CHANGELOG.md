@@ -53,6 +53,10 @@ All notable changes to Elsewindow are documented here.
 
 ### Fixed
 
+- Wait for the remote Xpra as long as `--ready-timeout` allows. Before, one answer that took more than eight seconds
+  ended the start with `xpra_probe_timeout`, for example while `podman commit` of another container held up Podman.
+  Commands in local containers have a minute now instead of 15 seconds. So has the first question
+  to the remote Xpra with `--transport=quic`, instead of eight seconds.
 - Keep the complete help text of Xpra out of the log and the terminal with `--log-level=info` and the debug
   levels. Elsewindow reads it on both hosts at each start to check the options that it needs.
 - Let the container test itself end the changes of its 4K window while the client is stopped. Before, a slow

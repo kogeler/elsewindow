@@ -109,7 +109,8 @@ make container-test CONTAINER_RUNTIME=podman
 `CONTAINER_RUNTIME` is `podman`, `docker` or `lxc`. `make container-lifecycle-test` needs only the runtime. It
 creates, starts, stops and removes real containers of both systems with the production code: options,
 accounts, two sessions at once, a killed Elsewindow, refused containers and abandoned ones.
-`make container-test` uses the built executable and real windows.
+`make container-test` uses the built executable and real windows. Both targets test the two systems one
+after another: they share one runtime, and the load of one system must not meet a random step of the other.
 
 The latter starts one bare Debian 13 and one bare Ubuntu 26.04 container and adds an account, a
 runtime directory of another owner, as mounted sockets leave it, and for rootless Podman an

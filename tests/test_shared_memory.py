@@ -336,7 +336,7 @@ asyncio.run(pixels.open())
 def test_a_container_that_does_not_answer_is_given_up(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(shared_memory, "STEP_TIMEOUT", 0.5)
+    monkeypatch.setattr(shared_memory, "COMMAND_TIMEOUT", 0.5)
     monkeypatch.setattr(shared_memory, "HOLDER", "exec sleep 60")
     monkeypatch.setattr(shared_memory, "CLOSE_TIMEOUT", 0.1)
 

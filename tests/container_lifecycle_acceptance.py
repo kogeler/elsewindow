@@ -22,7 +22,6 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Coroutine
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, Final, Self
@@ -391,7 +390,13 @@ async def interrupted_download(place: Place) -> None:
             stdout=asyncio.subprocess.DEVNULL,
             start_new_session=True,
         )
-        await asyncio.sleep(2.5)
+        # LXD downloads the image within this operation. Others may run at any time.
+        wait(
+            lambda: (
+                "Creating instance" in place.tool("operation", "list", "--format=csv")
+            ),
+            "the creation that downloads the image",
+        )
         early = process.returncode is None and not place.status(name)
         process.kill()
         await process.wait()
@@ -468,21 +473,16 @@ def main() -> int:
     with suppress(KeyError):
         del os.environ["FACT"]
     failures = []
-    with ThreadPoolExecutor() as pool:
-        steps = [(system, accept) for system in SYSTEMS]
-        if runtime == LXC:
-            steps.append(("debian-13", interrupted_download))
-        for future in [
-            pool.submit(run, Place(runtime, system), step) for system, step in steps
-        ]:
-            try:
-                future.result()
-            except LiveFailure as error:
-                failures.append(str(error))
-    # Alone: any creation of the same user removes what this step leaves on purpose.
-    for system in SYSTEMS:
+    steps = [(system, accept) for system in SYSTEMS]
+    if runtime == LXC:
+        steps.append(("debian-13", interrupted_download))
+    # Last: any creation of the same user removes what this step leaves on purpose.
+    steps += [(system, leftovers) for system in SYSTEMS]
+    # One after another: they share the runtime, so a heavy step of one would hold up
+    # another at a different place each time.
+    for system, step in steps:
         try:
-            run(Place(runtime, system), leftovers)
+            run(Place(runtime, system), step)
         except LiveFailure as error:
             failures.append(str(error))
     for failure in failures:

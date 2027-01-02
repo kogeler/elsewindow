@@ -26,7 +26,7 @@ from ssh_wrapper.remote_process import BoundedTail, OwnedRemoteProcess
 
 from . import audio, quic
 from .config import DEFAULT_ENCODING_PROFILE, SUPPORTED_CLIPBOARD_POLICIES, XpraConfig
-from .container import ContainerMaster, ContainerSpec
+from .container import COMMAND_TIMEOUT, ContainerMaster, ContainerSpec
 from .container_lifecycle import private_runtime
 from .desktop import NOTIFICATION_PACKAGES, application_argv, probe_argv, probe_result
 from .journal import (
@@ -712,9 +712,12 @@ class XpraSession:
     async def _run_mux(
         self,
         remote_program: str,
-        timeout: float = CAPABILITY_TIMEOUT,
+        timeout: float | None = None,
         data: bytes | None = None,
     ) -> tuple[int, bytes, bytes]:
+        if timeout is None:
+            # A commit or a pull of another container can hold up this runtime.
+            timeout = CAPABILITY_TIMEOUT if self.container is None else COMMAND_TIMEOUT
         await self.master.ensure_ready()
         try:
             return await self._run_argv(
@@ -1180,7 +1183,7 @@ class XpraSession:
 
     async def _wait_ready(self) -> None:
         deadline = asyncio.get_running_loop().time() + self.config.ready_timeout
-        while asyncio.get_running_loop().time() < deadline:
+        while (left := deadline - asyncio.get_running_loop().time()) > 0:
             remote = self.remote
             if self.persistent is not None:
                 running = await self.persistent.refresh()
@@ -1212,9 +1215,15 @@ class XpraSession:
             if self._remote_display is None:
                 await asyncio.sleep(self.config.poll_interval)
                 continue
-            status, stdout, stderr = await self._run_mux(
-                self.readiness_probe(), self.config.probe_timeout
-            )
+            try:
+                # A busy host may answer late; only the whole wait has a limit.
+                status, stdout, stderr = await self._run_mux(
+                    self.readiness_probe(), left
+                )
+            except SSHError as error:
+                if error.code != "xpra_probe_timeout":
+                    raise
+                break
             if status == 0:
                 if self.quic and self.persistent is None:
                     # The server's own verified argv names its listener port.
@@ -1737,7 +1746,7 @@ class XpraSession:
             f"{message}: {diagnostic}" if diagnostic else message,
         )
 
-    async def _attached_clients(self) -> frozenset[str]:
+    async def _attached_clients(self, timeout: float | None = None) -> frozenset[str]:
         """Return the random session IDs of the clients attached to the server."""
         display = self._remote_display
         if display is None:
@@ -1748,7 +1757,7 @@ class XpraSession:
                     "server", "info", self.config.server_xpra, display=display
                 )
             ),
-            self.config.probe_timeout,
+            timeout or self.config.probe_timeout,
         )
         text = stdout.decode("utf-8", errors="replace")
         if status != 0 or CLIENT_COUNT.search(text) is None:
@@ -1847,7 +1856,8 @@ class XpraSession:
             )
             with os.fdopen(descriptor, "wb") as stream:
                 stream.write(content)
-        self._quic_clients = await self._attached_clients()
+        # It starts the whole Xpra, and nothing repeats this first question.
+        self._quic_clients = await self._attached_clients(XPRA_START_TIMEOUT)
         self._quic_secret_pending = True
         await self._quic_call("secret-write", self.quic_directory, data=token)
 

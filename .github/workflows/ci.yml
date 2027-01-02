@@ -25,7 +25,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: elsewindow-ci-${{ github.event.pull_request.number || github.ref }}
+  # With the name of the calling workflow, so that a push to main cannot cancel the
+  # gate of a running release, nor a release the run of its push.
+  group: elsewindow-ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 # A trigger, not a build system: every step is a pinned action or one make
