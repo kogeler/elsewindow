@@ -24,7 +24,6 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
 from shutil import which
@@ -60,6 +59,7 @@ LXD_IMAGES: Final = {
     "ubuntu-26.04": "ubuntu:26.04",
 }
 STEP_TIMEOUT: Final = 60.0
+DOWNLOAD_ATTEMPTS: Final = 3
 # A window of one colour, which a click closes.
 WINDOW: Final = f"""
 import gi
@@ -152,8 +152,25 @@ class Box:
             )
         return completed.stdout.decode(errors="replace").strip()
 
+    def download(self, *arguments: str) -> None:
+        """Run a command that needs a foreign server, which may fail for a moment."""
+        for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+            try:
+                self.tool(*arguments)
+            except LiveFailure as error:
+                if attempt == DOWNLOAD_ATTEMPTS:
+                    raise
+                print(f"container: attempt {attempt}: {error}", file=sys.stderr)
+                if self.runtime == LXC:
+                    self.tool("delete", "--force", self.name, check=False)
+                time.sleep(10 * attempt)
+            else:
+                return
+
     def create(self) -> None:
         if self.runtime != LXC:
+            image = base_image(SYSTEMS[self.system], self.system)
+            self.download("pull", "--quiet", image)
             podman = (
                 "--userns=auto:size=4096",
                 "--systemd=false",
@@ -161,13 +178,13 @@ class Box:
                 "--passwd=false",
             )
             self.tool(
-                *("run", "--detach", "--pull=missing", f"--name={self.name}"),
+                *("run", "--detach", "--pull=never", f"--name={self.name}"),
                 *(podman if self.runtime == PODMAN else ()),
                 "--init",
                 f"--user={self.uid}",
                 "--pids-limit=2048",
                 "--memory=2g",
-                base_image(SYSTEMS[self.system], self.system),
+                image,
                 "sleep",
                 "infinity",
             )
@@ -176,7 +193,7 @@ class Box:
                 "echo 'APT::Sandbox::User \"root\";' > /etc/apt/apt.conf.d/99-rootless"
             )
         else:
-            self.tool("launch", LXD_IMAGES[self.system], self.name)
+            self.download("launch", LXD_IMAGES[self.system], self.name)
             self.root("systemctl is-system-running --wait || true")
             wait(
                 lambda: bool(
@@ -636,8 +653,8 @@ class Acceptance:
     async def sound(self, log: Path, *, persistent: bool) -> None:
         """Hear exactly what an application plays, also after a lost client."""
         self.box.root(
-            "DEBIAN_FRONTEND=noninteractive apt-get install --yes "
-            "--no-install-recommends pulseaudio-utils"
+            "DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install "
+            "--yes --no-install-recommends pulseaudio-utils"
         )
         application = (
             "/bin/sh",
@@ -773,16 +790,13 @@ def main() -> int:
         )
         return 2
     failures = []
-    with ThreadPoolExecutor(max_workers=len(SYSTEMS)) as executor:
-        runs = [
-            executor.submit(accept, arguments.runtime, system, arguments.standalone)
-            for system in SYSTEMS
-        ]
-        for run in runs:
-            try:
-                run.result()
-            except LiveFailure as error:
-                failures.append(str(error))
+    # One after another: both use the same runtime, and a heavy step of one system, such
+    # as the commit of its image, would hold up the other at a different step each time.
+    for system in SYSTEMS:
+        try:
+            accept(arguments.runtime, system, arguments.standalone)
+        except LiveFailure as error:
+            failures.append(str(error))
     for failure in failures:
         print(f"container: failed: {failure}", file=sys.stderr)
     if not failures:
