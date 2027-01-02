@@ -52,6 +52,8 @@ ACCOUNT: Final = "app"
 ACCOUNT_ID: Final = "1001"
 HOME: Final = f"/home/{ACCOUNT}"
 RAN: Final = "/tmp/elsewindow-container-ran"
+# Asks the 4K window for its last picture.
+FINISH: Final = "/tmp/elsewindow-container-finish"
 COLOUR: Final = (18, 171, 156)
 LXD_IMAGES: Final = {
     "debian-13": "images:debian/13",
@@ -80,9 +82,9 @@ Gtk.main()
 """
 OTHER: Final = (96, 96, 18)
 FINAL: Final = (171, 18, 96)
-# A 4K window that changes completely and as often as it can, then keeps one picture.
+# A 4K window that changes completely and as often as it can, until it is asked to end.
 LARGE: Final = f"""
-import time
+import os
 import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GdkPixbuf, GLib, Gtk
@@ -96,12 +98,11 @@ window, image = Gtk.Window(title="elsewindow-large"), Gtk.Image()
 window.set_decorated(False)
 window.add(image)
 window.connect("destroy", Gtk.main_quit)
-end = time.monotonic() + 10
 count = 0
 def draw():
     global count
     count += 1
-    if time.monotonic() > end:
+    if os.path.exists("{FINISH}"):
         image.set_from_pixbuf(last)
         with open("{RAN}", "w") as stream:
             stream.write(str(count))
@@ -422,34 +423,36 @@ class Acceptance:
         seen = self.screen.colours()
         return FINAL in seen and not {COLOUR, OTHER} & set(seen)
 
+    def drawn(self) -> str:
+        """Return how many pictures the window drew, once it has drawn the last one."""
+        return self.box.root(f"cat {RAN}", check=False)
+
     def large_window(self, log: Path, *, stall: bool, shared: bool) -> bool:
         """Show quick changes of a 4K window; return whether the last one arrived."""
-        self.box.root(f"rm -f {RAN}")
+        self.box.root(f"rm -f {RAN} {FINISH}")
         options = () if shared else ("--no-shared-memory",)
         process = self.background(log, "python3", "-c", LARGE, options=options)
         clients: list[int] = []
         try:
             wait(
                 lambda: (
-                    process.poll() is not None or self.screen.find(COLOUR) is not None
+                    process.poll() is not None
+                    or any(map(self.screen.find, (COLOUR, OTHER)))
                 ),
                 "the large window did not appear",
             )
             clients = self.xpra_client(process)
             require(bool(clients), "the attached Xpra was not found")
-            started = time.monotonic()
-            stopped = False
-            while not (drawn := self.box.root(f"cat {RAN}", check=False)):
-                elapsed = time.monotonic() - started
-                require(elapsed < STEP_TIMEOUT, "the updates did not end")
-                if stall and not stopped and elapsed > 6:
-                    # Until after the last change, which nothing would repair.
-                    stopped = True
-                    for client in clients:
-                        os.kill(client, signal.SIGSTOP)
-                time.sleep(1)
+            time.sleep(6)
             if stall:
-                require(stopped, "the updates ended too early")
+                for client in clients:
+                    os.kill(client, signal.SIGSTOP)
+            time.sleep(3)
+            # Only now, so that nothing repairs what a stopped client missed.
+            self.box.root(f"touch {FINISH}")
+            wait(lambda: bool(self.drawn()), "the updates did not end")
+            drawn = self.drawn()
+            if stall:
                 time.sleep(1)
                 for client in clients:
                     os.kill(client, signal.SIGCONT)
@@ -551,6 +554,7 @@ class Acceptance:
         self.box.root(f"rm -f {RAN}")
         process = self.window(log)
         require(SHARED in read(log), f"the pixels used no shared memory:\n{tail(log)}")
+        require("show this help message" not in read(log), "the log has Xpra's help")
         spot = self.screen.find(COLOUR)
         assert spot is not None
         self.screen.click(*spot)

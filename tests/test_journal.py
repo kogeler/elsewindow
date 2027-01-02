@@ -270,6 +270,46 @@ def test_remote_payload_preserves_display_exit_and_separate_journal_records(
     assert b"status 23" in text
 
 
+@pytest.mark.parametrize("status", (0, 3))
+def test_the_answer_of_a_remote_probe_is_not_logged(
+    receiver: socket.socket, status: int
+) -> None:
+    program = (
+        "import sys;print('Options:\\n  --version',flush=True);"
+        f"print('a problem',file=sys.stderr,flush=True);sys.exit({status})"
+    )
+    main = (
+        "from elsewindow import journal as j\n"
+        f"j.JOURNAL_SOCKET={receiver.getsockname()!r}\n"
+        "raise SystemExit(j.remote_main(sys.argv[2:], probe=True))"
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            journal.REMOTE_LOADER,
+            journal.remote_source(main),
+            "debug",
+            "a" * 32,
+            base64.b64encode(
+                json.dumps([sys.executable, "-c", program]).encode()
+            ).decode(),
+        ],
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == status
+    assert result.stdout == b"Options:\n  --version\n"
+    assert message(receiver)[1] == b"a problem"
+    if status:
+        assert b"status 3" in message(receiver)[1]
+    receiver.setblocking(False)
+    with pytest.raises(BlockingIOError):
+        receiver.recv(1)
+
+
 def test_the_remote_side_finds_xpra_only_in_its_own_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

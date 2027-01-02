@@ -664,6 +664,7 @@ class XpraSession:
     async def _run_local(
         self, argv: list[str], timeout: float
     ) -> tuple[int, bytes, bytes]:
+        """Run a local probe; its output is an answer, and only its errors are logged."""
         try:
             process = await asyncio.create_subprocess_exec(
                 *argv,
@@ -687,7 +688,8 @@ class XpraSession:
                     output[index].extend(
                         chunk[: max(0, 128 * 1024 - len(output[index]))]
                     )
-                    log.feed(chunk)
+                    if index:
+                        log.feed(chunk)
             finally:
                 log.finish()
 
@@ -996,6 +998,7 @@ class XpraSession:
                     (self.config.server_xpra, "seamless", "--help"),
                     self.config.log_level,
                     self.session_id,
+                    probe=True,
                 )
             ),
             XPRA_START_TIMEOUT,

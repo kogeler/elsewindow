@@ -367,15 +367,31 @@ async def test_clipboard_debug_mirrors_the_filtered_client_tail(
     session.journal.close()
 
 
+@pytest.mark.asyncio
+async def test_the_answer_of_a_local_probe_is_not_logged(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    session = XpraSession(replace(_config(tmp_path), log_level="debug"))
+
+    answer = await session._run_local(
+        ["/bin/sh", "-c", "echo Options:; echo a problem >&2; exit 3"], 10
+    )
+
+    assert answer == (3, b"Options:\n", b"a problem\n")
+    captured = capsys.readouterr()
+    assert "Options:" not in captured.out + captured.err
+    assert "a problem" in captured.err
+    session.journal.close()
+
+
 def assert_remote_capability_probe(calls: list[str]) -> None:
     assert len(calls) == 1
     argv = shlex.split(calls[0])
     assert argv[:2] == ["python3", "-c"]
-    assert json.loads(base64.b64decode(argv[-1])) == [
-        XPRA_LOCATION,
-        "seamless",
-        "--help",
-    ]
+    command = (XPRA_LOCATION, "seamless", "--help")
+    assert json.loads(base64.b64decode(argv[-1])) == list(command)
+    level, session = argv[-3:-1]
+    assert tuple(argv) == journal.remote_argv(command, level, session, probe=True)
 
 
 def test_session_name_uses_the_normalized_application_basename(tmp_path: Path) -> None:

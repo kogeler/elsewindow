@@ -122,7 +122,8 @@ the others do not and fall back to an ordinary session. At the end the stopped c
 session again, and an image of it shows its window in a temporary container without any question.
 
 The pixels have to use shared memory. A 4K window then changes as fast as it can while its client is
-stopped for three seconds, and its last picture has to be complete. After every session, also a killed one,
+stopped. After three seconds the test asks the window for its last picture, lets the client
+continue, and that picture has to be complete. After every session, also a killed one,
 no device, link or file of the area may remain, and a planted abandoned device has to
 disappear while a foreign one stays.
 
